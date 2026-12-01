@@ -41,17 +41,10 @@ final class ProductionProjection {
         self.defaults = defaults
         self.setSampling = setSampling
         profile = FloatingHUDProjectionProfile.loadBundled() ?? FloatingHUDProjectionProfile()
-        var orb = OrbParameters()
-        orb.diameter = 48
-        orb.haloRadius = 10
-        engine = ProjectionAnimationController(orbParameters: orb, dataProvider: provider,
-            initialSnapshot: provider.sample(modules: Set(HUDModule.allCases), now: Date()))
-        engine.config = profile.projection
-        engine.backdropConfig = profile.backdrop
-        engine.hud.config = profile.hud
+        engine = Self.animation(provider: provider, profile: profile)
         dashboard = HUDDashboardView(controller: engine)
         dashboard.interactionEnabled = false
-        input.diameter = orb.diameter
+        input.diameter = engine.orbParameters.diameter
         let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
         input.language = chinese ? .simplifiedChinese : .english
         dashboard.language = chinese ? .simplifiedChinese : .english
@@ -72,6 +65,19 @@ final class ProductionProjection {
             guard let self else { return }
             self.render(self.engine.timeline)
         }.store(in: &subscriptions)
+    }
+
+    static func animation(provider: any HUDDataProviding, profile: FloatingHUDProjectionProfile,
+                          now: Date = Date()) -> ProjectionAnimationController {
+        var orb = OrbParameters()
+        orb.diameter = 48
+        orb.haloRadius = 10
+        let engine = ProjectionAnimationController(orbParameters: orb, dataProvider: provider,
+            initialSnapshot: provider.sample(modules: Set(HUDModule.allCases), now: now))
+        engine.config = profile.projection
+        engine.backdropConfig = profile.backdrop
+        engine.hud.config = profile.hud
+        return engine
     }
 
     func start() {
@@ -202,8 +208,11 @@ final class ProductionProjection {
         lastInside = Date()
         let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
-            if self.geometry?.containsRetentionPoint(NSEvent.mouseLocation) == true { self.lastInside = Date() }
-            else if Date().timeIntervalSince(self.lastInside) >= 0.7 { self.open(false) }
+            Task { @MainActor in
+                guard self.displayed, self.expanded, !self.pinned, !self.clickThrough, !self.suspended else { return }
+                if self.geometry?.containsRetentionPoint(NSEvent.mouseLocation) == true { self.lastInside = Date() }
+                else if Date().timeIntervalSince(self.lastInside) >= 0.7 { self.open(false) }
+            }
         }
         pointerTimer = timer
         RunLoop.main.add(timer, forMode: .common)

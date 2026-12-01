@@ -1,3 +1,4 @@
+import AppKit
 import CodexMeterCore
 import Foundation
 import ProjectionMotionKit
@@ -54,6 +55,36 @@ struct ProductionProjectionTests {
                     report: .init(provider: .deepseekHarness, status: .ready, snapshot: local, message: ""), system: nil)
         #expect(deep.coreContent?.value == "128" && deep.moduleContent[.controls]?.value == "4.5 TPS")
         #expect(deep.moduleContent[.activity]?.value == "3")
+    }
+
+    @Test func productionEngineStartsWithSuppliedDataAndReadsItAgainWhenTheDashboardOpens() throws {
+        final class Provider: HUDDataProviding {
+            var result: HUDDataSnapshot
+            init(_ result: HUDDataSnapshot) { self.result = result }
+            func sample(modules: Set<HUDModule>, now: Date) -> HUDDataSnapshot { result }
+        }
+        let empty = ProjectionMetrics.make(now: now, host: host, source: .codex, readings: CodexMetricReadings(),
+                                          quotaCached: false, report: nil, system: nil)
+        let source = Provider(empty)
+        let profile = try #require(FloatingHUDProjectionProfile.loadBundled())
+        let engine = ProductionProjection.animation(provider: source, profile: profile, now: now)
+        #expect(engine.hud.snapshot == empty)
+        source.result.coreContent = HUDTextContent(title: "Fresh source", value: "42")
+        engine.hud.setVisible(true)
+        defer { engine.hud.setVisible(false) }
+        #expect(engine.hud.snapshot.coreContent == source.result.coreContent)
+        let size = CGRect(x: 0, y: 0, width: 1450, height: 900)
+        let scene = HUDDashboardView(controller: engine)
+        scene.frame = size
+        scene.interactionEnabled = false
+        let geometry = FloatingHUDProjectionGeometry(orb: CGRect(x: 12, y: 250, width: 68, height: 68),
+                                                     visibleFrame: size, profile: profile)
+        var open = ProjectionTimeline()
+        open.scrub(to: 1)
+        scene.render(geometry: geometry.projection, timeline: open, reducedMotion: true)
+        let label = try #require(scene.accessibilityValue() as? String)
+        #expect(label.contains("Fresh source") && label.contains("42") && label.contains("Fixture Mac"))
+        #expect(!label.lowercased().contains("mock") && !label.lowercased().contains("simulated"))
     }
 
     @Test func restoresSideOfSelectedDisplayAndCropsDashboardInsideAnOffsetScreen() throws {
