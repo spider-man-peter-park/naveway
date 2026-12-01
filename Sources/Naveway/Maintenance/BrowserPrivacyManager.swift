@@ -31,11 +31,11 @@ struct BrowserPrivacyProfile: Identifiable {
             default: engine = .chrome
             }
             let folders = BrowserProfileCleanup.directoryNames(in: root, include: BrowserProfileCleanup.chromiumProfileName)
-            profiles.append(.init(name: family.name, bundleID: family.bundleID, engine: engine, directory: nil, root: nil))
             profiles += folders.sorted().compactMap { name in
                 guard let directory = InventoryItem(url: root.appendingPathComponent(name), directory: true) else { return nil }
                 return Self(name: family.name, bundleID: family.bundleID, engine: engine, directory: directory, root: root)
             }
+            profiles.append(.init(name: family.name, bundleID: family.bundleID, engine: engine, directory: nil, root: nil))
         }
         for (name, id) in [("Firefox", "org.mozilla.firefox"), ("Firefox Developer Edition", "org.mozilla.firefoxdeveloperedition"),
                            ("Firefox Nightly", "org.mozilla.nightly")] where installed(id) {
