@@ -157,6 +157,8 @@ final class MonitorModel: NSObject, NSWindowDelegate {
     private var showDetails = false
     private var threshold = CPUThreshold()
     private var hud: NSPanel?
+    private(set) var hudPreferences = MonitorHUDPreferences()
+    @ObservationIgnored private var hudSnap: Task<Void, Never>?
     @ObservationIgnored private var sampling: Task<Void, Never>?
 
     override init() {
@@ -166,6 +168,10 @@ final class MonitorModel: NSObject, NSWindowDelegate {
         if let data = defaults.data(forKey: "monitor.menuAppearance"),
            let appearance = try? JSONDecoder().decode(DisplayOptions.self, from: data) {
             menuAppearance = appearance
+        }
+        if let data = defaults.data(forKey: "monitor.hudPreferences"),
+           let settings = try? JSONDecoder().decode(MonitorHUDPreferences.self, from: data) {
+            hudPreferences = settings.normalized
         }
         enabledReadouts = Set(MonitorReadout.allCases.filter { defaults.bool(forKey: $0.preferenceKey) })
         demand.menu = enabledReadouts.contains(where: readoutEnabled)
@@ -248,10 +254,7 @@ final class MonitorModel: NSObject, NSWindowDelegate {
             hud.orderFrontRegardless()
             return
         }
-        demand.hud = true
-        reconcile()
         let usage = CodexMetricsModel.shared
-        usage.setHUDVisible(true)
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 310),
                             styleMask: [.titled, .closable, .resizable, .utilityWindow],
                             backing: .buffered, defer: false)
@@ -260,14 +263,61 @@ final class MonitorModel: NSObject, NSWindowDelegate {
         panel.title = "Naveway Monitor"
         panel.delegate = self
         panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.isMovableByWindowBackground = true
         panel.contentView = NSHostingView(rootView: MonitorHUD(model: self, usage: usage))
-        panel.center()
-        panel.orderFrontRegardless()
+        if !panel.setFrameUsingName("NavewayMonitorHUD") { panel.center() }
+        _ = panel.setFrameAutosaveName("NavewayMonitorHUD")
         hud = panel
+        applyHUDPreferences()
+        panel.orderFrontRegardless()
+    }
+
+    func updateHUDPreferences<Value>(_ keyPath: WritableKeyPath<MonitorHUDPreferences, Value>, to value: Value) {
+        var settings = hudPreferences
+        settings[keyPath: keyPath] = value
+        hudPreferences = settings.normalized
+        if let data = try? JSONEncoder().encode(hudPreferences) {
+            UserDefaults.standard.set(data, forKey: "monitor.hudPreferences")
+        }
+        applyHUDPreferences()
+    }
+
+    private func applyHUDPreferences() {
+        guard let hud else { return }
+        hud.alphaValue = CGFloat(hudPreferences.opacity)
+        hud.level = hudPreferences.floats ? .floating : .normal
+        hud.collectionBehavior = hudPreferences.allSpaces ? [.canJoinAllSpaces, .fullScreenAuxiliary] : []
+        demand.hud = hudPreferences.hardware
+        CodexMetricsModel.shared.setHUDVisible(hudPreferences.codex)
+        reconcile()
+        scheduleHUDSnap()
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        guard let panel = notification.object as? NSPanel, panel === hud else { return }
+        scheduleHUDSnap()
+    }
+
+    private func scheduleHUDSnap() {
+        hudSnap?.cancel()
+        guard hudPreferences.snapToEdge, let hud else { return }
+        hudSnap = Task { [weak self, weak hud] in
+            do {
+                try await Task.sleep(for: .milliseconds(180))
+                while NSEvent.pressedMouseButtons & 1 != 0 {
+                    try await Task.sleep(for: .milliseconds(80))
+                }
+            } catch { return }
+            guard !Task.isCancelled, let self, let hud, hud === self.hud,
+                  let screen = hud.screen ?? NSScreen.main else { return }
+            let frame = MonitorHUDPlacement.snapped(hud.frame, inside: screen.visibleFrame)
+            if frame != hud.frame { hud.setFrame(frame, display: true) }
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
+        hudSnap?.cancel()
+        hudSnap = nil
         hud?.contentView = nil
         hud = nil
         demand.hud = false
@@ -282,14 +332,16 @@ private struct MonitorHUD: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("This Mac").font(.headline)
-            LabeledContent("CPU", value: SystemMetricsFormatter.percent(model.snapshot?.cpuUsagePercent))
-            LabeledContent("GPU", value: SystemMetricsFormatter.percent(model.snapshot?.gpuUsagePercent))
-            LabeledContent("Memory", value: SystemMetricsFormatter.bytes(model.snapshot?.memoryUsedBytes))
-            if model.paused { Text("Hardware sampling paused").foregroundStyle(.secondary) }
-            if let alert = model.alert { Text(alert).foregroundStyle(.orange) }
-            Divider()
-            CodexMonitorHUD(model: usage)
+            if model.hudPreferences.hardware {
+                Text("This Mac").font(.headline)
+                LabeledContent("CPU", value: SystemMetricsFormatter.percent(model.snapshot?.cpuUsagePercent))
+                LabeledContent("GPU", value: SystemMetricsFormatter.percent(model.snapshot?.gpuUsagePercent))
+                LabeledContent("Memory", value: SystemMetricsFormatter.bytes(model.snapshot?.memoryUsedBytes))
+                if model.paused { Text("Hardware sampling paused").foregroundStyle(.secondary) }
+                if let alert = model.alert { Text(alert).foregroundStyle(.orange) }
+            }
+            if model.hudPreferences.hardware && model.hudPreferences.codex { Divider() }
+            if model.hudPreferences.codex { CodexMonitorHUD(model: usage) }
         }
         .monospacedDigit()
         .padding()
@@ -398,6 +450,7 @@ struct MonitorView: View {
                 if let alert = model.alert { Text(alert).foregroundStyle(.orange) }
                 if let notificationMessage { Text(notificationMessage).foregroundStyle(.secondary) }
                 Button("Show Floating Monitor", systemImage: "macwindow") { model.showHUD() }
+                MonitorHUDSettings(model: model)
             }
             Section {
                 if let date = model.snapshot?.sampledAt {
