@@ -70,7 +70,7 @@ struct MediaMigrationWorkspace: View {
         }
         .padding(20)
         .frame(minWidth: 550, minHeight: 420)
-        .onDisappear { work?.cancel(); discoveryTask?.cancel() }
+        .onDisappear { work?.cancel(); discoveryTask?.cancel(); discoveryTask = nil }
         .sheet(isPresented: $showingTrashReview) { trashConfirmation }
     }
 
@@ -90,7 +90,7 @@ struct MediaMigrationWorkspace: View {
                     if !discovered.isEmpty {
                         Menu("Select Account and Category") {
                             ForEach(discovered) { choice in
-                                Button(choice.account.lastPathComponent + " · " + choice.category.rawValue) {
+                                Button(choice.account.pathComponents.suffix(2).joined(separator: "/") + " · " + choice.category.rawValue) {
                                     scopedChoice = choice; source = choice.account; resetPreview()
                                 }
                             }

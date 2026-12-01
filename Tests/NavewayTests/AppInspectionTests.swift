@@ -103,6 +103,7 @@ struct AppInspectionTests {
         let qq = "com.tencent.qq/Data/Library/Application Support/QQ/"
         let first = try add(qq + "nt_qq_first/nt_data/Pic/first.png")
         _ = try add(qq + "nt_qq_first/nt_data/Video/example.mp4")
+        _ = try add(qq + "nt_qq_first/nt_data/Pic/misfiled.mp4")
         _ = try add(qq + "nt_qq_first/nt_data/File/report.pdf")
         _ = try add(qq + "nt_qq_first/nt_data/File/account.sqlite")
         _ = try add(qq + "nt_qq_second/nt_data/Pic/second.png")

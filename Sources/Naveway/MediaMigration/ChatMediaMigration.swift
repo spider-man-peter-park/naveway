@@ -155,10 +155,17 @@ enum ChatMediaMigration {
                 guard values.isSymbolicLink != true, values.isPackage != true, values.isDirectory != true else { continue }
                 guard names.allSatisfy(safeName), !names.isEmpty else { continue }
                 let ext = url.pathExtension.lowercased()
-                let media = UTType(filenameExtension: ext).map { $0.conforms(to: .image) || $0.conforms(to: .audio) || $0.conforms(to: .movie) } ?? false
-                let chatFormat = ["silk", "amr", "aud"].contains(ext)
-                let document = choice?.category == .documents && ["pdf","txt","rtf","doc","docx","xls","xlsx","ppt","pptx","odt","ods","odp","csv"].contains(ext)
-                guard media || document || chatFormat || (includeChatData && ext == "dat") else { continue }
+                let type = UTType(filenameExtension: ext)
+                let included: Bool
+                switch choice?.category {
+                case .images: included = type?.conforms(to: .image) == true
+                case .videos: included = type?.conforms(to: .movie) == true
+                case .documents: included = ["pdf","txt","rtf","doc","docx","xls","xlsx","ppt","pptx","odt","ods","odp","csv"].contains(ext)
+                case nil:
+                    included = type.map { $0.conforms(to: .image) || $0.conforms(to: .audio) || $0.conforms(to: .movie) } ?? false
+                        || ["silk","amr","aud"].contains(ext)
+                }
+                guard included || (includeChatData && ext == "dat") else { continue }
                 var info = stat()
                 guard lstat(url.path, &info) == 0 else { throw systemError(url.path) }
                 guard info.st_mode & S_IFMT == S_IFREG else { continue }
