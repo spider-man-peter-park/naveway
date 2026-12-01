@@ -26,6 +26,8 @@ struct SelectionInbox {
         pending = text
     }
 
+    func acceptsOCR(startedAt start: Int) -> Bool { revision == start }
+
     mutating func consume() -> String? {
         defer { pending = nil }
         return pending

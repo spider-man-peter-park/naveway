@@ -43,6 +43,7 @@ struct NavewayApplication: App {
     @ViewState private var reminders = QuotaReminders()
     @ViewState private var shortcut = SelectionShortcut()
     @ViewState private var shortcutAvailable = false
+    @ViewState private var copyingScreen = false
     @ViewState private var selectionInbox = SelectionInbox()
     @ViewState private var selectionMessage: String?
     @Environment(\.openWindow) private var openWindow
@@ -102,6 +103,8 @@ struct NavewayApplication: App {
         MenuBarExtra {
             Button(shortcutAvailable ? "Translate Selected Text (⌥⇧T)" : "Translate Selected Text",
                    systemImage: "character.cursor.ibeam", action: translateSelection)
+            Button("Copy Screen Text…", systemImage: "text.viewfinder", action: copyScreenText)
+                .disabled(copyingScreen)
             Divider()
             ForEach(ToolPage.allCases) { page in
                 Button { selection = page; show("workspace") } label: { Label(page.rawValue, systemImage: page.icon) }
@@ -148,6 +151,38 @@ struct NavewayApplication: App {
             ? (trusted ? "Select text in an app that exposes its selection to Accessibility."
                        : "Allow Naveway in System Settings → Privacy & Security → Accessibility, then try again.")
             : nil
+        selection = .text
+        show("workspace")
+    }
+
+    private func copyScreenText() {
+        guard !copyingScreen else { return }
+        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
+            showTextToolsError("Allow screen recording for Naveway in System Settings, then reopen the app.")
+            return
+        }
+        copyingScreen = true
+        let wasActive = NSApp.isActive
+        if wasActive { NSApp.hide(nil) }
+        Task {
+            defer {
+                if wasActive { NSApp.unhide(nil); NSApp.activate() }
+                copyingScreen = false
+            }
+            do {
+                if wasActive { try await Task.sleep(for: .milliseconds(200)) }
+                guard let data = try await ScreenCapture.capture(.region) else { return }
+                let text = try await ImageTextRecognition.recognize(data)
+                copyToClipboard(text)
+            } catch {
+                showTextToolsError(error.localizedDescription)
+            }
+        }
+    }
+
+    private func showTextToolsError(_ message: String) {
+        selectionInbox.submit(nil)
+        selectionMessage = message
         selection = .text
         show("workspace")
     }

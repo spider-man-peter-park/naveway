@@ -43,10 +43,15 @@ enum ScreenCapture {
                 continuation.resume(throwing: error)
             }
         }
-        if files.fileExists(atPath: destination.path) {
-            return try Data(contentsOf: destination)
+        return try captureResult(at: destination, status: status, mode: mode, hasAccess: CGPreflightScreenCaptureAccess)
+    }
+
+    static func captureResult(at destination: URL, status: Int32, mode: Mode, hasAccess: () -> Bool) throws -> Data? {
+        if FileManager.default.fileExists(atPath: destination.path) {
+            let image = try Data(contentsOf: destination)
+            if !image.isEmpty { return image }
         }
-        if status != 0 && !CGPreflightScreenCaptureAccess() {
+        if status != 0 && !hasAccess() {
             throw CaptureError.permission
         }
         if mode == .screen { throw CaptureError.noImage(status) }

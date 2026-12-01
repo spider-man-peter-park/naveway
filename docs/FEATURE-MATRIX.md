@@ -13,8 +13,8 @@ The references set product scope. Current guide pages can describe features from
 | Read the source and result | Read Aloud and Stop in OCR & Translate. Translation Workspace has the same controls for the result. | **Mac** listen to source and translated text and stop playback. |
 | Configure services and credentials | Translation Workspace offers Apple, DeepL Free and DeepL Pro on macOS 15 or newer. Each DeepL plan has its own Keychain item. | **Mac** verify Apple language downloads. **Account** save a valid key and translate against its plan, then test a rejected key. |
 | History and favorites | Enable local history in Translation Workspace. Favorite a result, filter favorites and reopen a result. | **Automated** retention and deduplication preserve favorites. **Mac** restart and verify history persistence and opt-in behavior. |
-| OCR, QR, repeated and auto-copy OCR | Use Recognize Image or Recognize Screen. Append OCR accumulates captures. Copy OCR Result updates the clipboard. | **Automated** generated text and QR images plus invalid input. **Mac** append and copy two screen selections. |
-| Service and workflow extensions | **Pending** simultaneous service results, additional engines, plugin loading, configurable hotkeys, PopClip/AppleScript/Raycast, Finder-selection OCR, silent background OCR and richer document formatting. | Compare independently against the corresponding guide workflows. |
+| OCR, QR, repeated and auto-copy OCR | Use Recognize Image or Recognize Screen. Append OCR accumulates captures. Copy OCR Result updates the clipboard. Menu-bar Copy Screen Text copies one successful capture without opening the editor. | **Automated** generated text and QR images plus invalid input. **Mac** append and copy two screen selections. |
+| Service and workflow extensions | **Pending** simultaneous service results, additional engines, plugin loading, configurable hotkeys, PopClip/AppleScript/Raycast, Finder-selection OCR and richer document formatting. | Compare independently against the corresponding guide workflows. |
 
 ## Longshot 1.5.3
 

@@ -7,7 +7,8 @@ struct SelectionInboxTests {
         let ocrRevision = inbox.revision
         inbox.submit("first")
         inbox.submit("latest")
-        #expect(inbox.revision != ocrRevision)
+        #expect(!inbox.acceptsOCR(startedAt: ocrRevision))
+        #expect(inbox.acceptsOCR(startedAt: inbox.revision))
         let delivered = inbox.consume()
         let replay = inbox.consume()
         #expect(delivered == "latest")

@@ -116,19 +116,19 @@ struct TextToolsView: View {
         let copy = autoCopy
         recognitionTask = Task {
             defer {
-                if !Task.isCancelled, inbox.revision == selectedAtStart { recognizing = false }
+                if !Task.isCancelled, inbox.acceptsOCR(startedAt: selectedAtStart) { recognizing = false }
             }
             do {
                 guard let data = try await load(), !Task.isCancelled else { return }
                 let result = try await ImageTextRecognition.recognize(data)
-                guard !Task.isCancelled, inbox.revision == selectedAtStart else { return }
+                guard !Task.isCancelled, inbox.acceptsOCR(startedAt: selectedAtStart) else { return }
                 text = append && !text.isEmpty ? text + "\n" + result : result
                 if copy {
                     copyToClipboard(text)
                     message = "OCR result copied."
                 }
             } catch {
-                if !Task.isCancelled, inbox.revision == selectedAtStart { message = error.localizedDescription }
+                if !Task.isCancelled, inbox.acceptsOCR(startedAt: selectedAtStart) { message = error.localizedDescription }
             }
         }
     }
