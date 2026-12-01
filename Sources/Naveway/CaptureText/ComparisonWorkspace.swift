@@ -193,6 +193,9 @@ struct ComparisonWorkspace: View {
                 ForEach(comparison.identities, id: \.id) { service in
                     VStack(alignment: .leading, spacing: 6) {
                         Text(service.title).font(.subheadline.weight(.semibold))
+                        if service.id.hasPrefix("bob.") {
+                            Text(String(service.id.dropFirst(4))).font(.caption).foregroundStyle(.secondary)
+                        }
                         if let result = results[service.id] {
                             resultRow(result)
                         } else {
@@ -216,10 +219,13 @@ struct ComparisonWorkspace: View {
             if let code = payload.detectedSourceLanguage, result.request.sourceLanguage == nil {
                 Text("Detected: \(languageName(code))").font(.caption).foregroundStyle(.secondary)
             }
+            if let code = payload.reportedTargetLanguage, code != result.request.targetLanguage {
+                Text("Returned target: " + languageName(code)).font(.caption).foregroundStyle(.secondary)
+            }
             Text(payload.text).textSelection(.enabled)
             HStack {
                 Button("Copy Result") { copyToClipboard(payload.text) }
-                SpeechActions(text: payload.text, language: result.request.targetLanguage, title: "Read Translation")
+                SpeechActions(text: payload.text, language: payload.reportedTargetLanguage ?? result.request.targetLanguage, title: "Read Translation")
             }
         case .failed(let error):
             Text(error).textSelection(.enabled).foregroundStyle(.secondary)
@@ -288,6 +294,7 @@ struct ComparisonWorkspace: View {
             }
         }
         if active?.request.id == comparison.request.id {
+            appleResult.cancel(comparison.request.id)
             active = nil
             operation = nil
         }

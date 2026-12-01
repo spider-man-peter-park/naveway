@@ -109,7 +109,7 @@ struct BobPluginTests {
     @Test func optionalVaultAndSessionFeedNormalWorkflowAdapters() async throws {
         let package = try Fixture(kind: .translate, script: """
             function supportLanguages(){return ['en','fr']}
-            function translate(q,done){done({result:{from:'en',toParagraphs:[$option.secret + ':' + q.text]}})}
+            function translate(q,done){done({result:{from:'en',to:'fr-CA',toParagraphs:[$option.secret + ':' + q.text]}})}
             """)
         defer { package.close() }
         let failure = try Fixture(kind: .translate, script: """
@@ -131,7 +131,7 @@ struct BobPluginTests {
         let request = TranslationComparisonRequest(text: "hi", sourceLanguage: nil, targetLanguage: "fr")
         let rows = await TranslationComparison.run(request, using: selected)
         #expect(rows.map(\.id) == ["bob." + other.id, "bob." + plugin.id])
-        #expect(rows.map(\.outcome) == [.failed("fixture unavailable"), .translated(.init(text: "fixture-private:hi", detectedSourceLanguage: "en"))])
+        #expect(rows.map(\.outcome) == [.failed("fixture unavailable"), .translated(.init(text: "fixture-private:hi", detectedSourceLanguage: "en", reportedTargetLanguage: "fr-CA"))])
         let reopened = BobPluginStore(file: file, vault: vault)
         #expect(try await reopened.runnable(id: plugin.id, kind: .translate).sessionOptions.isEmpty)
         try await store.configure(id: plugin.id, version: "1.0", enabled: true, options: ["secret": "fixture-private"], hosts: [], rememberSecrets: true)

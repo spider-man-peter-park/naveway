@@ -213,7 +213,7 @@ struct TranslationWorkspace: View {
             do {
                 let response = try await session.translate(request.context.text)
                 guard !Task.isCancelled else { return }
-                complete(response.targetText, for: request)
+                complete(response.targetText, for: request, detectedSource: response.sourceLanguage.minimalIdentifier)
             } catch {
                 guard !Task.isCancelled else { return }
                 fail(error, for: request)
@@ -314,7 +314,7 @@ struct TranslationWorkspace: View {
                     let reply = try await plugin.translate(.init(text: request.context.text,
                         sourceLanguage: request.context.sourceLanguage?.rawValue, targetLanguage: request.context.target.rawValue))
                     try Task.checkCancellation()
-                    complete(reply.text, for: request, detectedSource: reply.detectedSourceLanguage)
+                    complete(reply.text, for: request, detectedSource: reply.detectedSourceLanguage, reportedTarget: reply.reportedTargetLanguage)
                 } catch { if !Task.isCancelled { fail(error, for: request) } }
             }
         } else if request.context.provider == .apple {
@@ -330,7 +330,7 @@ struct TranslationWorkspace: View {
                 do {
                     let output = try await DeepLRequest.translate(request.context)
                     guard !Task.isCancelled else { return }
-                    complete(output.text, for: request)
+                    complete(output.text, for: request, detectedSource: output.detectedSourceLanguage)
                 } catch {
                     guard !Task.isCancelled else { return }
                     fail(error, for: request)
@@ -350,12 +350,12 @@ struct TranslationWorkspace: View {
         message = error.localizedDescription
     }
 
-    private func complete(_ output: String, for request: TranslationRequest, detectedSource: String? = nil) {
+    private func complete(_ output: String, for request: TranslationRequest, detectedSource: String? = nil, reportedTarget: String? = nil) {
         guard submitted?.id == request.id, context == request.context else { return }
         let submittedContext = request.context
         let entry = SavedTranslation(id: UUID(), source: submittedContext.text, result: output,
                                      provider: submittedContext.externalService.map { $0.title + " [" + $0.id + "]" } ?? submittedContext.provider.rawValue,
-                                     language: submittedContext.target.rawValue,
+                                     language: reportedTarget ?? submittedContext.target.rawValue,
                                      sourceLanguage: detectedSource ?? submittedContext.sourceLanguage?.rawValue, favorite: false)
         presentation = .current(entry, submittedContext)
         submittedTranslationEnded()

@@ -88,7 +88,8 @@ enum BobPluginBridge {
             if (kind === "translate") {
               const value = result.content ? result.content.text : (Array.isArray(result.toParagraphs) ? result.toParagraphs.join("\n") : null);
               if (typeof value !== "string" || !value.length) throw Error("Missing translated text.");
-              reply({text: value, sourceLanguage: typeof result.from === "string" ? result.from : undefined});
+              reply({text: value, sourceLanguage: typeof result.from === "string" ? result.from : undefined,
+                     targetLanguage: typeof result.to === "string" ? result.to : undefined});
             } else if (kind === "ocr") {
               const blocks = result.texts || (result.regionInfos || []).flatMap(r => (r.paragraphInfos || []).flatMap(p => p.texts || []));
               if (!Array.isArray(blocks) || !blocks.length || !blocks.every(x => x && typeof x.text === "string")) throw Error("Missing OCR lines.");

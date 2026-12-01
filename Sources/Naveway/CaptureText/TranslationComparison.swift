@@ -10,6 +10,7 @@ struct TranslationComparisonRequest: Equatable, Sendable {
 struct TranslationComparisonPayload: Equatable, Sendable {
     let text: String
     var detectedSourceLanguage: String? = nil
+    var reportedTargetLanguage: String? = nil
 }
 
 struct TranslationComparisonService: Sendable {
