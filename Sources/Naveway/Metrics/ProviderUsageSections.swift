@@ -1,6 +1,20 @@
 import CodexMeterCore
 import SwiftUI
 
+struct ProviderCheckpointRow: Identifiable {
+    let id: String
+    let label: String
+    let updatedAt: Date?
+    let tokens: Int?
+
+    init(_ session: ProviderSessionUsage) {
+        id = session.id
+        label = "Session " + String(session.id.prefix(8))
+        updatedAt = session.updatedAt
+        tokens = session.tokens
+    }
+}
+
 struct ProviderUsageSections: View {
     let provider: AssistantProvider
     let model: ProviderMetricsModel
@@ -47,10 +61,10 @@ struct ProviderUsageSections: View {
                     }
                     if !snapshot.sessions.isEmpty {
                         DisclosureGroup("Local session details") {
-                            ForEach(snapshot.sessions) { session in
+                            ForEach(snapshot.sessions.map(ProviderCheckpointRow.init)) { session in
                                 HStack {
                                     VStack(alignment: .leading) {
-                                        Text("Session " + String(session.id.prefix(8)))
+                                        Text(session.label)
                                         if let date = session.updatedAt {
                                             Text(date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
                                         }

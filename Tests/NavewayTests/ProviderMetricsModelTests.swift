@@ -11,6 +11,16 @@ struct ProviderMetricsModelTests {
         #expect(ProviderRefreshPolicy(provider: .deepseekHarness, optedIn: true, visible: true).permitsRefresh)
     }
 
+    @Test func checkpointRowsUseSourceTimeAndShowOnlyTheShortID() {
+        let time = Date(timeIntervalSince1970: 123)
+        let row = ProviderCheckpointRow(.init(id: "abcdefgh-rest-of-private-id", tokens: 7, updatedAt: time))
+        #expect(row.label == "Session abcdefgh")
+        #expect(row.updatedAt == time)
+        #expect(row.tokens == 7)
+        let missing = ProviderCheckpointRow(.init(id: "short"))
+        #expect(missing.updatedAt == nil && missing.tokens == nil)
+    }
+
     @MainActor
     @Test func alternativeMenusUseSeparateNativeMeasurements() async throws {
         actor Fixture {
