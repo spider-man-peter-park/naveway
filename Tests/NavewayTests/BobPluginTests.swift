@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Testing
@@ -9,16 +10,18 @@ struct BobPluginTests {
         let file: URL
         let executable: URL
 
-        init(kind: BobPluginKind, script: String, version: String = "1.0", helper: String? = nil, id: String? = nil, assets: [String: Data] = [:]) throws {
+        init(kind: BobPluginKind, script: String, version: String = "1.0", helper: String? = nil, id: String? = nil, assets: [String: Data] = [:], appcast:String? = nil, manifestOptions:[[String:Any]]? = nil) throws {
             root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             let contents = root.appendingPathComponent("contents")
             try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
             file = root.appendingPathComponent("fixture.bobplugin")
-            let manifest: [String: Any] = ["identifier": id ?? ("example.naveway." + kind.rawValue), "version": version,
+            var manifest: [String: Any] = ["identifier": id ?? ("example.naveway." + kind.rawValue), "version": version,
                 "category": kind.rawValue, "name": "Fixture", "sampleSource": "original", "options": [
                     ["identifier": "prefix", "type": "text", "title": "Prefix", "defaultValue": "default", "textConfig": ["type": "visible"]],
                     ["identifier": "secret", "type": "text", "title": "Token"]
                 ]]
+            manifest["appcast"] = appcast
+            if let manifestOptions { manifest["options"] = manifestOptions }
             try JSONSerialization.data(withJSONObject: manifest).write(to: contents.appendingPathComponent("info.json"))
             try script.write(to: contents.appendingPathComponent("main.js"), atomically: true, encoding: .utf8)
             if let helper { try helper.write(to: contents.appendingPathComponent("helper.js"), atomically: true, encoding: .utf8) }
@@ -590,5 +593,133 @@ extension BobPluginTests {
         running.cancel()
         await #expect(throws: CancellationError.self) { try await running.value }
         #expect(cancelStart.duration(to:clock.now) < .seconds(2))
+    }
+}
+
+extension BobPluginTests {
+    @Test func appcastRechecksGrantsHashesAndManifestsBeforePreservingServiceSettings() async throws {
+        let feed = URL(string:"https://updates.fixture.invalid/release.json")!
+        let download = URL(string:"https://releases.fixture.invalid/plugin.bobplugin")!
+        let mirror = URL(string:"https://assets.fixture.invalid/verified.bobplugin")!
+        let js = "function supportLanguages(){return ['en']} function translate(q){q.onCompletion({result:{toParagraphs:['ok']}})}"
+        let before = try Fixture(kind:.translate,script:js,version:"1.9",appcast:feed.absoluteString)
+        let after = try Fixture(kind:.translate,script:js,version:"1.10",appcast:feed.absoluteString)
+        defer { before.close(); after.close() }
+        let vault=FixtureVault()
+        let file=before.root.appendingPathComponent("state.json")
+        let store=BobPluginStore(file:file,vault:vault)
+        let base=try BobPluginArchive.read(before.file)
+        try await store.installNew(base)
+        try await store.configure(id:base.id,version:"1.9",enabled:true,options:["prefix":"kept","secret":"fixture-only"],
+                                  hosts:["runtime.fixture.invalid"],rememberSecrets:true)
+        func current() async throws -> BobService { try #require(try await store.list().first) }
+        let originally = try await current()
+        let cache=BobPrivateFiles(files:["cache":Data([13])])
+        try await store.savePrivateFiles(cache,for:originally)
+        let bytes=try Data(contentsOf:after.file)
+        let hash=SHA256.hash(data:bytes).map { String(format:"%02x",$0) }.joined()
+        let rows:[[String:Any]]=["1.9","1.10","4.0"].map { v in
+            var row:[String:Any]=["version":v,"desc":"Fixture notes","url":download.absoluteString,"sha256":hash]
+            if v=="4.0" {row["minBobVersion"]="9.0"}
+            return row
+        }
+        let manifest=try JSONSerialization.data(withJSONObject:["identifier":base.id,"versions":rows])
+        BobUpdateFixtureProtocol.serve(feed,.init(status:200,data:manifest))
+        BobUpdateFixtureProtocol.serve(download,.init(status:302,data:Data(),location:mirror.absoluteString))
+        BobUpdateFixtureProtocol.serve(mirror,.init(status:200,data:bytes))
+        let updates=BobPluginUpdates(protocols:[BobUpdateFixtureProtocol.self],executable:before.executable)
+        await #expect(throws:BobUpdateHostRequired.self) { try await updates.check(originally) }
+        #expect(BobUpdateFixtureProtocol.requested(feed).isEmpty)
+        try await store.setUpdateHost(feed,allowed:true,for:originally)
+        let checked=try await updates.check(current())
+        let offer=try #require(checked)
+        #expect(offer.release.version=="1.10")
+        await #expect(throws:BobUpdateHostRequired.self) {try await updates.download(offer,current:current())}
+        #expect(BobUpdateFixtureProtocol.requested(download).isEmpty)
+        try await store.setUpdateHost(download,allowed:true,for:originally)
+        await #expect(throws:BobUpdateHostRequired.self) {try await updates.download(offer,current:current())}
+        #expect(BobUpdateFixtureProtocol.requested(mirror).isEmpty)
+        try await store.setUpdateHost(mirror,allowed:true,for:originally)
+        var bad=BobUpdateRelease(version:"1.10",desc:"Fixture",sha256:String(repeating:"0",count:64),url:download)
+        await #expect(throws:BobPluginFailure.self) {
+            try await updates.download(.init(installed:originally,feed:feed,release:bad),current:current())
+        }
+        bad=BobUpdateRelease(version:"1.11",desc:"Fixture",sha256:hash,url:download)
+        await #expect(throws:BobPluginFailure.self) {
+            try await updates.download(.init(installed:originally,feed:feed,release:bad),current:current())
+        }
+        #expect(try await current().package.info.version=="1.9")
+        let review=try await updates.download(offer,current:current())
+        #expect(review.source==mirror.absoluteString && review.changes.isEmpty)
+        try await store.apply(review,confirmScopeChanges:false)
+        let saved=try await current()
+        #expect(saved.enabled && saved.package.info.version=="1.10" && saved.options==["prefix":"kept"])
+        #expect(saved.hosts==["runtime.fixture.invalid"])
+        #expect(saved.privateFiles?.files["cache"]==Data([13]))
+        #expect(saved.credentialsAccount==originally.credentialsAccount && saved.installationID != originally.installationID)
+        #expect(try await store.credentials(id:base.id,version:"1.10")==["secret":"fixture-only"])
+        #expect(!String(decoding:try Data(contentsOf:file),as:UTF8.self).contains("fixture-only"))
+        #expect(BobUpdateFixtureProtocol.requested(mirror).allSatisfy { $0.value(forHTTPHeaderField:"Cookie")==nil && $0.value(forHTTPHeaderField:"Authorization")==nil })
+        await #expect(throws:BobPluginFailure.self) {try await store.apply(review,confirmScopeChanges:true)}
+        #expect(try await updates.check(saved)==nil)
+    }
+
+    @Test func changedSecretClassificationAndFeedHostRequireConsentAndNeverExposeOldSecrets() async throws {
+        let js="function supportLanguages(){return ['en']} function translate(){}"
+        let first=try Fixture(kind:.translate,script:js,version:"1.0",appcast:"https://one.fixture.invalid/feed")
+        let second=try Fixture(kind:.translate,script:js,version:"2.0",appcast:"https://two.fixture.invalid/feed",manifestOptions:[
+            ["identifier":"secret","type":"text","title":"Now public","textConfig":["type":"visible"]],
+            ["identifier":"prefix","type":"text","title":"Prefix","textConfig":["type":"visible"]],
+            ["identifier":"token2","type":"text","title":"New credential"]])
+        defer { first.close(); second.close() }
+        let vault=FixtureVault(), state=first.root.appendingPathComponent("state.json")
+        let store=BobPluginStore(file:state,vault:vault), old=try BobPluginArchive.read(first.file)
+        try await store.installNew(old)
+        try await store.configure(id:old.id,version:"1.0",enabled:true,options:["prefix":"kept","secret":"must-not-migrate"],hosts:[],rememberSecrets:true)
+        let installed=try #require(try await store.list().first)
+        let review=BobUpdateReview(installed:installed,package:try BobPluginArchive.read(second.file),source:"local package")
+        #expect(review.changes.count==3)
+        await #expect(throws:BobPluginFailure.self) {try await store.apply(review,confirmScopeChanges:false)}
+        #expect(!vault.isEmpty)
+        try await store.apply(review,confirmScopeChanges:true)
+        let current=try #require(try await store.list().first)
+        #expect(current.options==["prefix":"kept"])
+        #expect(current.credentialsAccount==nil && current.hosts.isEmpty && (current.updateHosts ?? []).isEmpty)
+        #expect(vault.isEmpty)
+        #expect(!String(decoding:try Data(contentsOf:state),as:UTF8.self).contains("must-not-migrate"))
+    }
+
+    @Test func validationUsesSavedOptionsAndDeadlineHookReportsClampedDuration() async throws {
+        let js="""
+            function supportLanguages(){return ['en']}
+            function pluginTimeoutInterval(){return Number($option.prefix)}
+            function pluginValidate(done){
+              $timer.schedule({interval:0.01,handler:()=>done($option.secret==='ok'?{result:true}:{result:false,error:{
+                message:'missing token',troubleshootingLink:'https://fixture.invalid/help'}})});
+            }
+            function translate(q){q.onCompletion({result:{toParagraphs:['complete']}})}
+            """
+        let fixture=try Fixture(kind:.translate,script:js)
+        defer {fixture.close()}
+        let store=BobPluginStore(file:fixture.root.appendingPathComponent("hooks.json"),vault:FixtureVault())
+        let pack=try BobPluginArchive.read(fixture.file)
+        try await store.installNew(pack)
+        let inspected=try await BobPluginRunner.invoke(.init(service:.init(package:pack),inspect:true),timeout:3,executable:fixture.executable)
+        #expect(inspected.hasValidation==true && inspected.declaredTimeout==60)
+        let negative=try await BobPluginRunner.invoke(store.validationJob(id:pack.id,version:"1.0"),timeout:2,executable:fixture.executable)
+        #expect(negative.validation?.passed==false && negative.validation?.message=="missing token")
+        #expect(negative.validation?.helpURL?.host=="fixture.invalid")
+        try await store.configure(id:pack.id,version:"1.0",enabled:true,options:["secret":"ok","prefix":"120"],hosts:[])
+        let positive=try await BobPluginRunner.invoke(store.validationJob(id:pack.id,version:"1.0"),timeout:2,executable:fixture.executable)
+        #expect(positive.validation?.passed==true)
+        let job=try await store.runnable(id:pack.id,kind:.translate)
+        var deadline:Double?
+        #expect(try BobPluginWorker.evaluate(job,onTimeout:{deadline=$0}).text=="complete")
+        #expect(deadline==120)
+        var clipped=job
+        clipped.sessionOptions["prefix"]="999999"
+        _=try BobPluginWorker.evaluate(clipped,onTimeout:{deadline=$0})
+        #expect(deadline==300)
+        #expect(BobValidation(passed:false,troubleshootingLink:"file:///some-path").helpURL==nil)
     }
 }
