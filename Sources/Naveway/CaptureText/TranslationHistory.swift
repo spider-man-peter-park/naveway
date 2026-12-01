@@ -94,12 +94,18 @@ struct TranslationLanguage: RawRepresentable, CaseIterable, Hashable, Identifiab
             part.utf8.allSatisfy { (65...90).contains($0) || (97...122).contains($0) }
         }
         guard let base = parts.first, (2...3).contains(base.count), letters(base),
-              base.lowercased() != "und", parts.dropFirst().allSatisfy({ part in
-                (part.count == 2 || part.count == 4) && letters(part) ||
-                    part.count == 3 && part.utf8.allSatisfy { (48...57).contains($0) }
-              }), parts.count <= 3 else { return nil }
+              base.lowercased() != "und" else { return nil }
         var codes = [base.lowercased()]
-        for suffix in parts.dropFirst() { codes.append(suffix.count == 4 ? suffix.capitalized : suffix.uppercased()) }
+        var suffixes = parts.dropFirst()
+        if let script = suffixes.first, script.count == 4, letters(script) {
+            codes.append(script.capitalized)
+            suffixes = suffixes.dropFirst()
+        }
+        if let region = suffixes.first {
+            let numericRegion = region.utf8.count == 3 && region.utf8.allSatisfy { (48...57).contains($0) }
+            guard suffixes.count == 1, region.count == 2 && letters(region) || numericRegion else { return nil }
+            codes.append(region.uppercased())
+        }
         rawValue = codes.joined(separator: "-")
     }
 

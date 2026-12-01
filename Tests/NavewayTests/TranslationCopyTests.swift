@@ -14,6 +14,10 @@ struct TranslationCopyTests {
         #expect(TranslationLanguage(rawValue: "zh-Hant")?.deepLSourceCode == "ZH")
         #expect(TranslationLanguage(rawValue: "pt-br")?.rawValue == "pt-BR")
         #expect(TranslationLanguage(rawValue: "en-GB")?.deepLSourceCode == "EN")
+        #expect(TranslationLanguage(rawValue: "zh-hant-tw")?.rawValue == "zh-Hant-TW")
+        #expect(TranslationLanguage(rawValue: "es-419")?.rawValue == "es-419")
+        #expect(TranslationLanguage(rawValue: "en-US-GB") == nil)
+        #expect(TranslationLanguage(rawValue: "en-US-Latn") == nil)
         #expect(TranslationLanguage(rawValue: "auto") == nil)
         #expect(TranslationLanguage(rawValue: "en&bad") == nil)
     }

@@ -9,14 +9,14 @@ struct BundledServiceTests {
         .deletingLastPathComponent().appendingPathComponent("Integrations/ServicePlugins")
 
     private func exercise(_ folder: String, category: String = "translate", response: Any,
-                          key: String = "FAKE_TEST_KEY") throws -> [String: Any] {
+                          key: String = "FAKE_TEST_KEY", model: String = "fixture-model") throws -> [String: Any] {
         let js = try #require(JSContext())
         let files = ["./service": root.appendingPathComponent("shared/service.js"),
                      "./crypto-js": root.appendingPathComponent("vendor/crypto-js.js"),
                      "main": root.appendingPathComponent(folder + "/main.js")]
         let scripts = try files.mapValues { try String(contentsOf: $0, encoding: .utf8) }
         js.setObject(scripts, forKeyedSubscript: "scripts" as NSString)
-        js.setObject(["key":key, "appID":"sample", "secret":"secret", "region":"eastasia"],
+        js.setObject(["key":key, "model":model, "appID":"sample", "secret":"secret", "region":"eastasia"],
                      forKeyedSubscript: "$option" as NSString)
         js.setObject(response, forKeyedSubscript: "reply" as NSString)
         js.setObject(category, forKeyedSubscript: "category" as NSString)
@@ -62,6 +62,42 @@ struct BundledServiceTests {
         #expect((second["url"] as? String)?.contains("from=") == false)
         let missing = try exercise("google-translation", response: [:], key: "")
         #expect(missing["error"] != nil && missing["request"] == nil)
+    }
+
+    @Test func modelServicesSendSeparateInstructionsAndParseMarkdown() throws {
+        let fixtures: [(String, String, String, Any)] = [
+            ("openai-translation", "api.openai.com", "Authorization", ["choices":[["message":["content":"# 甲"]]]]),
+            ("anthropic-translation", "api.anthropic.com", "x-api-key", ["content":[["type":"thinking", "thinking":"skip"],["type":"text","text":"# 甲"]]]),
+            ("gemini-translation", "generativelanguage.googleapis.com", "x-goog-api-key",
+             ["candidates":[["content":["parts":[["thought":true, "text":"skip"], ["text":"# 甲"]]]]]])
+        ]
+        for (folder, host, header, fixture) in fixtures {
+            let result = try exercise(folder, response: fixture)
+            let request = try #require(result["request"] as? [String: Any])
+            let url = try #require((request["url"] as? String).flatMap(URL.init(string:)))
+            #expect(url.scheme == "https" && url.host == host && url.query == nil)
+            #expect((request["header"] as? [String:String])?[header]?.contains("FAKE_TEST_KEY") == true)
+            let body = try #require(request["body"] as? [String: Any])
+            if folder == "gemini-translation" {
+                #expect(url.path.hasSuffix("/fixture-model:generateContent"))
+                let contents = try #require(body["contents"] as? [[String:Any]])
+                #expect((contents.first?["parts"] as? [[String:String]])?.first?["text"] == "A & 好")
+                #expect(body["systemInstruction"] != nil)
+            } else {
+                let messages = try #require(body["messages"] as? [[String:String]])
+                #expect(body["model"] as? String == "fixture-model")
+                #expect(messages.last == ["role":"user", "content":"A & 好"])
+                #expect(body["system"] != nil || messages.first?["role"] == "system")
+            }
+            let envelope = try #require((result["value"] as? [String:Any])?["result"] as? [String:Any])
+            #expect(envelope["content"] as? [String:String] == ["format":"markdown","text":"# 甲"])
+            let missing = try exercise(folder, response: fixture, model: "")
+            #expect(missing["error"] != nil && missing["request"] == nil)
+        }
+        let path = try exercise("gemini-translation", response: [:], model: "../models?key=bad")
+        #expect(path["error"] != nil && path["request"] == nil)
+        let truncated = try exercise("openai-translation", response: ["choices":[["finish_reason":"length","message":["content":"partial"]]]])
+        #expect(truncated["error"] != nil && truncated["value"] == nil)
     }
 
     @Test func signedServicesFollowTheirPublishedFormContracts() throws {

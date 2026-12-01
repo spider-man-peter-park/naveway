@@ -14,6 +14,9 @@ enum BundledServices {
         BundledService(title: "Microsoft Translator", suffix: "microsoft.translation", host: "api.cognitive.microsofttranslator.com"),
         BundledService(title: "Baidu Translate", suffix: "baidu.translation", host: "fanyi-api.baidu.com"),
         BundledService(title: "Youdao Translate", suffix: "youdao.translation", host: "openapi.youdao.com"),
+        BundledService(title: "OpenAI", suffix: "openai.translation", host: "api.openai.com"),
+        BundledService(title: "Anthropic Claude", suffix: "anthropic.translation", host: "api.anthropic.com"),
+        BundledService(title: "Google Gemini", suffix: "gemini.translation", host: "generativelanguage.googleapis.com"),
         BundledService(title: "Google Cloud Vision", suffix: "google.vision", host: "vision.googleapis.com"),
         BundledService(title: "Google Cloud Text-to-Speech", suffix: "google.speech", host: "texttospeech.googleapis.com")
     ]

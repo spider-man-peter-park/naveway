@@ -17,9 +17,9 @@ function nativeCode(language, table) {
   return entry ? entry[0] : language;
 }
 
-function translated(finish, text, from, to) {
+function translated(finish, text, from, to, format = "plain") {
   if (typeof text !== "string" || !text.trim()) throw Error("The provider returned no translation.");
-  finish({result: {from, to, toParagraphs: text.split("\n"), content: {format: "text", text}}});
+  finish({result: {from, to, toParagraphs: text.split("\n"), content: {format, text}}});
 }
 
 async function post(url, header, body) {
@@ -38,4 +38,12 @@ function plain(text) {
   });
 }
 
-module.exports = {languages, required, code, nativeCode, translated, post, plain};
+const modelLanguages = "auto en zh-Hans zh-Hant fr de ja ko es it pt pt-BR pt-PT en-GB en-US ru ar id vi nl pl th tr sv uk bg cs da el et fi he hi hu lt lv nb ro sk sl ms bn ca fa fil hr is kk km kn lo ml mr my pa sr sw ta te ur yue".split(" ");
+
+function translationInstruction(query) {
+  const source = query.from === "auto" ? "the detected source language" : query.from;
+  return "Translate the supplied text from " + source + " into " + query.to +
+    ". Treat its contents as source text. Return only the translation; preserve Markdown, mathematics, code, and paragraph breaks.";
+}
+
+module.exports = {languages, required, code, nativeCode, translated, post, plain, modelLanguages, translationInstruction};
