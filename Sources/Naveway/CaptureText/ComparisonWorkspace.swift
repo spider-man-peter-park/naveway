@@ -224,7 +224,7 @@ struct ComparisonWorkspace: View {
         switch result.outcome {
         case .streaming(let payload):
             HStack { ProgressView().controlSize(.small); Text("Translating…").foregroundStyle(.secondary) }
-            TranslationResultText(text: payload.text, format: payload.format)
+            TranslationResultText(text: payload.text, format: payload.format, dictionary: payload.dictionary)
         case .translated(let payload):
             if let code = payload.detectedSourceLanguage, result.request.sourceLanguage == nil {
                 Text("Detected: \(languageName(code))").font(.caption).foregroundStyle(.secondary)
@@ -232,7 +232,7 @@ struct ComparisonWorkspace: View {
             if let code = payload.reportedTargetLanguage, code != result.request.targetLanguage {
                 Text("Returned target: " + languageName(code)).font(.caption).foregroundStyle(.secondary)
             }
-            TranslationResultText(text: payload.text, format: payload.format)
+            TranslationResultText(text: payload.text, format: payload.format, dictionary: payload.dictionary)
             HStack {
                 Button("Copy Result") { copyToClipboard(payload.text) }
                 TranslationCopyMenu(text: payload.text)

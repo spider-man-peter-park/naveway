@@ -26,6 +26,7 @@ struct BobReply: Codable {
     var languages: [String]?
     var text: String?
     var format: TranslationContentFormat?
+    var dictionary: TranslationDictionary?
     var audio: Data?
     var error: String?
     var sourceLanguage: String?

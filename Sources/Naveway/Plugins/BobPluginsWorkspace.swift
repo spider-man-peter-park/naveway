@@ -114,6 +114,7 @@ private struct BobServiceView: View {
     @ViewState private var text = ""
     @ViewState private var imageURL: URL?
     @ViewState private var result = ""
+    @ViewState private var dictionary: TranslationDictionary?
     @ViewState private var resultFormat = TranslationContentFormat.plain
     @ViewState private var player: AVAudioPlayer?
     @ViewState private var status = ""
@@ -192,7 +193,7 @@ private struct BobServiceView: View {
                 if !result.isEmpty { Button("Copy Result") { copyToClipboard(result) } }
             }
             if !status.isEmpty { Text(status).foregroundStyle(.secondary).textSelection(.enabled) }
-            if !result.isEmpty { TranslationResultText(text: result, format: resultFormat) }
+            if !result.isEmpty { TranslationResultText(text: result, format: resultFormat, dictionary: dictionary) }
         }
         .task {
             enabled = service.enabled
@@ -219,6 +220,7 @@ private struct BobServiceView: View {
         status = "Running…"
         result = ""
         resultFormat = .plain
+        dictionary = nil
         let secretOptions = Set((service.package.info.options ?? []).filter(\.secret).map(\.id))
         let typedSecrets = options.filter { secretOptions.contains($0.key) }
         let input = text, from = source, to = target
@@ -252,6 +254,7 @@ private struct BobServiceView: View {
                 if let data = reply.audio { player = try AVAudioPlayer(data: data); player?.play() }
                 result = reply.text ?? ""
                 resultFormat = reply.format ?? .plain
+                dictionary = reply.dictionary
                 status = reply.audio == nil ? "" : "Audio ready."
             } catch is CancellationError { status = "Cancelled." }
             catch { status = error.localizedDescription }

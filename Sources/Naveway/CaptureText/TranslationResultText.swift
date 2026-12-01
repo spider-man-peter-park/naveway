@@ -3,6 +3,7 @@ import SwiftUI
 struct TranslationResultText: View {
     let text: String
     let format: TranslationContentFormat
+    var dictionary: TranslationDictionary? = nil
     @ViewState private var showSource = false
     @ViewState private var document = false
 
@@ -20,8 +21,12 @@ struct TranslationResultText: View {
                 ForEach(lines.indices, id: \.self) { index in
                     lineView(lines[index])
                 }
-            } else {
+            } else if dictionary?.plainText != text {
                 Text(text)
+            }
+            if let dictionary {
+                if dictionary.plainText != text { Divider() }
+                TranslationDictionaryView(entry: dictionary)
             }
         }
         .sheet(isPresented: $document) { RichTranslationDocument(text: text) }

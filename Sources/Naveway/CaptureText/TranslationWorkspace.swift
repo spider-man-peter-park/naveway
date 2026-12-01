@@ -277,7 +277,7 @@ struct TranslationWorkspace: View {
             Text(displayed.historical ? "Saved Result · \(provenance(entry))" : provenance(entry))
                 .font(.callout.weight(.medium))
             ScrollView {
-                TranslationResultText(text: entry.result, format: entry.format ?? .plain)
+                TranslationResultText(text: entry.result, format: entry.format ?? .plain, dictionary: entry.dictionary)
             }
             .frame(maxHeight: 135)
             HStack {
@@ -325,7 +325,7 @@ struct TranslationWorkspace: View {
                     }
                     try Task.checkCancellation()
                     complete(reply.text, for: request, detectedSource: reply.detectedSourceLanguage,
-                             reportedTarget: reply.reportedTargetLanguage, format: reply.format)
+                             reportedTarget: reply.reportedTargetLanguage, format: reply.format, dictionary: reply.dictionary)
                 } catch { if !Task.isCancelled { fail(error, for: request) } }
             }
         } else if request.context.provider == .apple {
@@ -362,16 +362,16 @@ struct TranslationWorkspace: View {
     }
 
     private func complete(_ output: String, for request: TranslationRequest, detectedSource: String? = nil,
-                          reportedTarget: String? = nil, format: TranslationContentFormat = .plain) {
+                          reportedTarget: String? = nil, format: TranslationContentFormat = .plain, dictionary: TranslationDictionary? = nil) {
         let payload = TranslationComparisonPayload(text: output, detectedSourceLanguage: detectedSource,
-                                                   reportedTargetLanguage: reportedTarget, format: format)
+                                                   reportedTargetLanguage: reportedTarget, format: format, dictionary: dictionary)
         guard let entry = activity.finish(payload, for: request, in: context) else { return }
         presentation = .current(entry, request.context)
         networkTask = nil
         if saveHistory {
             var updated = history
             updated.record(source: entry.source, result: entry.result, provider: entry.provider,
-                           language: entry.language, sourceLanguage: entry.sourceLanguage, format: format, recentLimit: recentLimit)
+                           language: entry.language, sourceLanguage: entry.sourceLanguage, format: format, dictionary: dictionary, recentLimit: recentLimit)
             store(updated)
         }
     }

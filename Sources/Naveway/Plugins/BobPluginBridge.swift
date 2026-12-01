@@ -134,14 +134,45 @@ enum BobPluginBridge {
           }
           return {text, format};
         }
+        function dictionaryEntry(value) {
+          if (!value || typeof value !== "object") return null;
+          const string = v => typeof v === "string" ? v.slice(0, 8192).trim() : "";
+          const array = v => Array.isArray(v) ? v.slice(0, 64) : [];
+          const groups = [];
+          let remaining = 131072;
+          function group(label, values) {
+            if (groups.length >= 256 || remaining <= 0) return;
+            const name = string(label);
+            const lines = array(values).map(string).filter(Boolean);
+            if (!lines.length) return;
+            const cost = name.length + lines.reduce((sum, v) => sum + v.length, 0);
+            if (cost > remaining) return;
+            remaining -= cost;
+            groups.push({label: name, values: lines});
+          }
+          const word = string(value.word);
+          for (const p of array(value.phonetics)) if (p) group(string(p.type).toUpperCase(), [p.value]);
+          for (const p of array(value.parts)) if (p) group(p.part, p.means);
+          for (const e of array(value.exchanges)) if (e) group(e.name, e.words);
+          for (const r of array(value.relatedWordParts)) if (r) {
+            const items = array(r.words).filter(w => w && string(w.word)).map(w =>
+              [string(w.word), ...array(w.means).map(string).filter(Boolean)].join(" · "));
+            group(r.part, items);
+          }
+          for (const a of array(value.additions)) if (a) group(a.name, [a.value]);
+          return word || groups.length ? {word, groups} : null;
+        }
         const collect = envelope => {
           try {
             if (!envelope || envelope.error) { fail(envelope && envelope.error); return; }
             const result = envelope.result;
             if (!result || typeof result !== "object") throw Error("Missing plugin result.");
             if (kind === "translate") {
-              const content = translationContent(result);
-              reply({...content, sourceLanguage: typeof result.from === "string" ? result.from : undefined,
+              const dictionary = dictionaryEntry(result.toDict);
+              const hasText = result.content != null || (Array.isArray(result.toParagraphs) && result.toParagraphs.some(p => typeof p === "string" && p.length));
+              const content = dictionary && !hasText ? {format: "plain", text: [dictionary.word,
+                ...dictionary.groups.map(g => [g.label, ...g.values].filter(Boolean).join(" · "))].filter(Boolean).join("\n")} : translationContent(result);
+              reply({...content, dictionary: dictionary || undefined, sourceLanguage: typeof result.from === "string" ? result.from : undefined,
                      targetLanguage: typeof result.to === "string" ? result.to : undefined});
             } else if (kind === "ocr") {
               const blocks = result.texts || (result.regionInfos || []).flatMap(r => (r.paragraphInfos || []).flatMap(p => p.texts || []));

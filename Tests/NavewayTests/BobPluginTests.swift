@@ -84,6 +84,34 @@ struct BobPluginTests {
         #expect(try await store.list().isEmpty)
     }
 
+    @Test func dictionaryOnlyAndCombinedAnswersSurviveHistory() async throws {
+        let package = try Fixture(kind: .translate, script: #"""
+            function supportLanguages() { return ["auto","en","fr"]; }
+            function translate(q, done) {
+              const d = {word:"entry", phonetics:[{type:"uk",value:"ɛ"}], parts:[{part:"n.",means:["meaning"]}],
+                exchanges:[{name:"plural",words:["entries"]}], relatedWordParts:[{part:"related",words:[{word:"record",means:["item"]}]}],
+                additions:[{name:"Example",value:"An entry."}]};
+              done({result:q.text === "both" ? {toDict:d, content:{format:"markdown",text:"**hello**"}} : {toDict:d}});
+            }
+            """#)
+        defer { package.close() }
+        var job = BobJob(service: try package.service(), inspect: false)
+        job.text = "one"
+        job.to = "fr"
+        let first = try await BobPluginRunner.invoke(job, executable: package.executable)
+        let entry = try #require(first.dictionary)
+        #expect(first.text == entry.plainText && entry.groups.count == 5)
+        #expect(entry.groups[3].values == ["record · item"])
+        job.text = "both"
+        let both = try await BobPluginRunner.invoke(job, executable: package.executable)
+        #expect(both.text == "**hello**" && both.format == .markdown && both.dictionary == entry)
+        var history = TranslationHistory()
+        history.record(source:"both", result:"**hello**", provider:"fixture", language:"fr", format:.markdown, dictionary:entry)
+        let saved = try JSONDecoder().decode(TranslationHistory.self, from: JSONEncoder().encode(history))
+        #expect(saved.entries.first?.dictionary == entry)
+        #expect(saved.exportMarkdown(.history).contains("### Dictionary"))
+    }
+
     @Test func modernContentKeepsMarkdownVerbatimAndUsesOriginalLineStructure() async throws {
         let package = try Fixture(kind: .translate, script: #"""
             function supportLanguages() { return ['en','fr']; }

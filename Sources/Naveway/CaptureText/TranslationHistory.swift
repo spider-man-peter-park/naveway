@@ -12,6 +12,7 @@ struct SavedTranslation: Codable, Identifiable, Equatable {
     let language: String
     var sourceLanguage: String? = nil
     var format: TranslationContentFormat? = nil
+    var dictionary: TranslationDictionary? = nil
     var favorite: Bool
 }
 
@@ -24,14 +25,14 @@ struct TranslationHistory: Codable {
     private(set) var entries: [SavedTranslation] = []
 
     mutating func record(source: String, result: String, provider: String, language: String,
-                         sourceLanguage: String? = nil, format: TranslationContentFormat = .plain, recentLimit: Int = 50) {
+                         sourceLanguage: String? = nil, format: TranslationContentFormat = .plain, dictionary: TranslationDictionary? = nil, recentLimit: Int = 50) {
         let index = entries.firstIndex {
             $0.source == source && $0.result == result && $0.provider == provider
-                && $0.language == language && $0.sourceLanguage == sourceLanguage && ($0.format ?? .plain) == format
+                && $0.language == language && $0.sourceLanguage == sourceLanguage && ($0.format ?? .plain) == format && $0.dictionary == dictionary
         }
         let entry = index.map { entries.remove(at: $0) }
             ?? SavedTranslation(id: UUID(), source: source, result: result, provider: provider,
-                                language: language, sourceLanguage: sourceLanguage, format: format, favorite: false)
+                                language: language, sourceLanguage: sourceLanguage, format: format, dictionary: dictionary, favorite: false)
         entries.insert(entry, at: 0)
         trimRecent(to: recentLimit)
     }
@@ -51,7 +52,8 @@ struct TranslationHistory: Codable {
         let heading = selection == .history ? "# Translation History" : "# Favorite Translations"
         let selected = selection == .history ? entries : entries.filter(\.favorite)
         let sections = selected.map { entry in
-            """
+            let extra = entry.dictionary.flatMap { $0.plainText != entry.result ? "\n\n### Dictionary\n\n" + Self.quote($0.plainText) : nil } ?? ""
+            return """
             ## \(entry.provider) · \(entry.sourceLanguage ?? "Auto") → \(entry.language)
 
             ### Source
@@ -60,7 +62,7 @@ struct TranslationHistory: Codable {
 
             ### Translation
 
-            \(Self.quote(entry.result))
+            \(Self.quote(entry.result))\(extra)
             """
         }
         return ([heading] + sections).joined(separator: "\n\n") + "\n"

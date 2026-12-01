@@ -22,7 +22,7 @@ enum BobWorkflowServices {
                 let reply = try await BobPluginRunner.invoke(job, executable: executable, onProgress: progress)
                 guard let text = reply.text else { throw BobPluginFailure("The plugin returned no translation.") }
                 return TranslationComparisonPayload(text: text, detectedSourceLanguage: reply.sourceLanguage ?? job.detectFrom,
-                                                    reportedTargetLanguage: reply.targetLanguage, format: reply.format ?? .plain)
+                                                    reportedTargetLanguage: reply.targetLanguage, format: reply.format ?? .plain, dictionary: reply.dictionary)
             }
         }
     }
