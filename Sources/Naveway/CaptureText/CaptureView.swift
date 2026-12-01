@@ -10,6 +10,8 @@ struct CaptureView: View {
     @AppStorage("capture.quickAction") private var quickAction: QuickAction = .preview
     @ViewState private var message = ""
 
+    @AppStorage("capture.history.enabled") private var keepHistory = false
+    @ViewState private var libraryVisible = false
     @ViewState private var mode: ScreenCapture.Mode = .region
     @ViewState private var delay = 0
     @ViewState private var pin = ScreenshotPin()
@@ -48,9 +50,10 @@ struct CaptureView: View {
                 Button("Capture", systemImage: "viewfinder") { capture() }
                     .buttonStyle(.borderedProminent)
                 if let screenshot {
-                    Button("Save PNG", systemImage: "square.and.arrow.down") { save(screenshot) }
+                    CaptureExportButton(data: screenshot) { message = $0 }
                     Button("Recognize Text", systemImage: "text.viewfinder") { recognize(screenshot) }
                 }
+                Button("Library…", systemImage: "photo.on.rectangle") { libraryVisible = true }
                 if busy { ProgressView().controlSize(.small).accessibilityLabel("Processing") }
             }
             .disabled(busy)
@@ -60,6 +63,7 @@ struct CaptureView: View {
                     Button("Copy Image", systemImage: "doc.on.doc") {
                         copyImage(screenshot)
                     }
+                    Button("Keep in History", systemImage: "clock") { keep(screenshot) }
                     Button("Pin Image", systemImage: "pin") { pin.show(preview) }
                     Button("Annotate", systemImage: "pencil") {
                         if let image = NSBitmapImageRep(data: screenshot)?.cgImage {
@@ -136,6 +140,15 @@ struct CaptureView: View {
                 }
             }
             if !message.isEmpty { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
+        }
+        .sheet(isPresented: $libraryVisible) {
+            CaptureLibraryView { data in
+                screenshot = data
+                preview = NSImage(data: data)
+                recognized = ""
+                previousFrame = nil
+                stitched = false
+            }
         }
         .sheet(item: $liveRegion) { source in
             ScrollRegionPicker(image: source.image) { region, direction in
@@ -227,6 +240,7 @@ struct CaptureView: View {
                     message = ScrollStitch.StitchError.limit.localizedDescription
                 }
                 recognized = ""
+                if keepHistory, let finished = screenshot { keep(finished, quietly: true) }
                 if !append {
                     switch quickAction {
                     case .preview: break
@@ -256,6 +270,7 @@ struct CaptureView: View {
                 preview = image
                 previousFrame = nil
                 recognized = ""
+                if keepHistory { keep(data, quietly: true) }
                 message = frames == 1 ? "Captured one frame. No additional overlap was detected."
                     : "Combined \(frames) scroll frames."
                 if let warning { message += " " + warning }
@@ -263,16 +278,12 @@ struct CaptureView: View {
         }
     }
 
-    private func save(_ data: Data) {
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.png]
-        panel.nameFieldStringValue = "Naveway Capture.png"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            try data.write(to: url, options: .atomic)
-            message = "Saved to \(url.lastPathComponent)."
-        } catch {
-            message = error.localizedDescription
+    private func keep(_ data: Data, quietly: Bool = false) {
+        Task {
+            do {
+                try await CaptureHistory.shared.add(data)
+                if !quietly { message = "Saved in capture history." }
+            } catch { message = error.localizedDescription }
         }
     }
 
