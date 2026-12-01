@@ -43,8 +43,11 @@ struct SpecialStorageScan {
                 try Task.checkCancellation()
                 guard let attributes = try? url.resourceValues(forKeys: Set(keys)) else { result.unreadable += 1; continue }
                 if attributes.isSymbolicLink == true { walker.skipDescendants(); continue }
-                let parts = Array(url.pathComponents.dropFirst(root.pathComponents.count))
-                if !visit(url, parts, attributes.isDirectory == true, root), attributes.isDirectory == true {
+                // FileManager can return /var for a /private/var root. Keep the verified path and its components together.
+                let canonical = url.resolvingSymlinksInPath().standardizedFileURL
+                guard canonical.pathComponents.starts(with: root.pathComponents) else { walker.skipDescendants(); continue }
+                let parts = Array(canonical.pathComponents.dropFirst(root.pathComponents.count))
+                if !visit(canonical, parts, attributes.isDirectory == true, root), attributes.isDirectory == true {
                     walker.skipDescendants()
                 }
             }
