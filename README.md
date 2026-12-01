@@ -50,7 +50,7 @@ The menu-bar mark opens any tool directly. The app requests screen-recording acc
 | --- | --- |
 | Capture | Capture one or more windows or a selected display, take scrolling screenshots, annotate and pin images, or record a screen, application, region or audio track. Video drafts support MP4 and MOV. |
 | OCR & Translate | Recognize screen or image text, translate a selection in place, compare providers, read streaming results and save favorites. Formatted documents support offline math, tables and diagrams. |
-| Service Plugins | Install external Bob translation, OCR and speech packages, or add one of nine bundled service adapters. Choose the permitted hosts and supply your own provider credentials. |
+| Service Plugins | Install external Bob translation, OCR and speech packages, or add one of nine bundled service adapters. Choose permitted hosts, supply provider credentials, validate supported settings and review plugin updates before installation. |
 | Apps | Inspect installed apps, startup items, managed login items and possible leftovers. Review browser data and Xcode, Mail and Sketch storage by path. |
 | Storage | Explore a folder or volume as a disk map, filter large files by size or access time, find duplicates and similar photos, or migrate chat media with checksum verification. |
 | Usage | View Codex, Cursor and DeepSeek Harness usage. Compare quota, reset dates, token counts and response rates when supplied by the selected source. |
