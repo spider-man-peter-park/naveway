@@ -29,10 +29,20 @@ struct CodexMetricReadings {
     }
 
     var displayQuota: QuotaSnapshot? {
-        guard let cached = logs?.cachedQuota,
-              cached.fiveHour != nil || cached.weekly != nil else { return quotaWindows }
-        guard let quotaWindows, quotaWindows.updatedAt >= cached.updatedAt else { return cached }
-        return quotaWindows
+        let cached = logs?.cachedQuota
+        let chosen: QuotaSnapshot?
+        if let cached, cached.fiveHour != nil || cached.weekly != nil,
+           cached.updatedAt > (quotaWindows?.updatedAt ?? .distantPast) {
+            chosen = cached
+        } else {
+            chosen = quotaWindows
+        }
+        guard fiveHourAvailable == false, let chosen, chosen.fiveHour != nil else { return chosen }
+        // A cached log can update a known window. It cannot restore a window
+        // already confirmed absent by a live read.
+        guard let weekly = chosen.weekly else { return quotaWindows?.weekly == nil ? nil : quotaWindows }
+        return QuotaSnapshot(fiveHour: nil, weekly: weekly, updatedAt: chosen.updatedAt,
+                             source: chosen.source, isStale: chosen.isStale, resetCredits: chosen.resetCredits)
     }
 
     mutating func accept(_ snapshot: QuotaSnapshot) {

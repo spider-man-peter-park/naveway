@@ -31,6 +31,9 @@ struct UsageView: View {
         .onChange(of: providerMetrics.selected, initial: true) { _, selected in
             codexMetrics.setWorkspaceVisible(selected == .codex)
         }
+        .onChange(of: codexMetrics.readings.fiveHourAvailable, initial: true) { _, available in
+            reminders.applyWindowAvailability(available)
+        }
         .onAppear { providerMetrics.setWorkspaceVisible(true) }
         .onDisappear {
             codexMetrics.setWorkspaceVisible(false)

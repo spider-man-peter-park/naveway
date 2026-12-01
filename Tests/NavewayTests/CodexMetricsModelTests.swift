@@ -19,6 +19,13 @@ struct CodexMetricsModelTests {
         #expect(readings.fiveHourAvailable == false)
         #expect(readings.displayQuota?.weekly == window)
         #expect(readings.accountQuota?.resetCredits?.availableCount == 2)
+
+        let cachedWithFiveHour = QuotaSnapshot(fiveHour: window, weekly: window, updatedAt: now.addingTimeInterval(60),
+                                               source: .logCache)
+        readings.logs = LogSnapshot(latestSample: nil, cachedQuota: cachedWithFiveHour, latestResponseAt: nil,
+                                    hasUnmeasurableResponse: false)
+        #expect(readings.displayQuota?.fiveHour == nil)
+        #expect(readings.displayQuota?.weekly == window)
     }
 
     @Test func keepsLastValidResponseAndKeepsLocalTokensSeparate() {

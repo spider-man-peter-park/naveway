@@ -65,4 +65,19 @@ struct TranslationHistoryTests {
         #expect(item.sourceLanguage == nil)
         #expect(item.favorite)
     }
+    @Test func historyPreservesMarkdownFormatAndTheUnrenderedCopyText() throws {
+        let raw = "## Title\n\n**bold**\n"
+        var history = TranslationHistory()
+        history.record(source: "source", result: raw, provider: "Plugin", language: "en", format: .markdown)
+        let serialized = try JSONEncoder().encode(history)
+        let saved = try #require(JSONDecoder().decode(TranslationHistory.self, from: serialized).entries.first)
+        #expect(saved.format == .markdown)
+        #expect(saved.result == raw)
+        #expect(TranslationMarkdownPreview.lines(in: saved.result) == [
+            .heading(2, "Title"), .blank, .text("**bold**"), .blank
+        ])
+        let alternative = TranslationMarkdownPreview.inline("![preview only](https://example.org/photo.png)")
+        #expect(String(alternative.characters).contains("preview only"))
+        #expect(!String(alternative.characters).contains("https://"))
+    }
 }

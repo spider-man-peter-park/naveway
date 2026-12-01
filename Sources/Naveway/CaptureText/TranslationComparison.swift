@@ -11,6 +11,7 @@ struct TranslationComparisonPayload: Equatable, Sendable {
     let text: String
     var detectedSourceLanguage: String? = nil
     var reportedTargetLanguage: String? = nil
+    var format: TranslationContentFormat = .plain
 }
 
 struct TranslationComparisonService: Sendable {

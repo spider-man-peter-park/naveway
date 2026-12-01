@@ -5,6 +5,23 @@ import Testing
 
 struct QuotaReminderTests {
     @MainActor
+    @Test func absentFiveHourWindowStaysDisabledWhenItReturns() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("codex-window-" + suite)
+        let reminders = QuotaReminders(home: home, defaults: defaults)
+        #expect(reminders.options.fiveHourEnabled)
+        reminders.applyWindowAvailability(false)
+        #expect(!reminders.options.fiveHourEnabled)
+        reminders.applyWindowAvailability(true)
+        #expect(!reminders.options.fiveHourEnabled)
+        let restored = QuotaReminders(home: home, defaults: defaults)
+        #expect(!restored.options.fiveHourEnabled)
+        #expect(restored.options.weeklyEnabled)
+    }
+
+    @MainActor
     @Test func revokedPermissionStopsBeforeTheAccountRequest() async throws {
         let suite = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: suite))

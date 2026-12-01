@@ -80,15 +80,44 @@ enum BobPluginBridge {
         const known = code => code === "auto" || languages.includes(code);
         const expected = kind === "translate" ? [job.from,job.to] : [kind === "tts" ? job.detectFrom : job.from];
         if (!expected.every(known)) throw Error("Unsupported input or output language.");
+        const splitLines = text => text.split(/\r\n|\r|\n/);
+        const nonblank = line => line.trim().length !== 0;
+        function translationContent(result) {
+          let format, text;
+          if (Object.prototype.hasOwnProperty.call(result, "content")) {
+            const modern = result.content;
+            if (!modern || typeof modern !== "object") throw Error("Invalid translation content.");
+            format = modern.format === undefined ? "plain" : modern.format;
+            text = modern.text;
+          } else {
+            if (!Array.isArray(result.toParagraphs) || !result.toParagraphs.every(x => typeof x === "string"))
+              throw Error("Missing translated text.");
+            const paragraphs = result.toParagraphs.filter(x => x.length > 0);
+            format = paragraphs.length === 1 ? "plain" : "lines";
+            text = paragraphs.join("\n");
+          }
+          if (format !== "plain" && format !== "markdown" && format !== "lines")
+            throw Error("This version does not support the translation format.");
+          if (typeof text !== "string" || !text.length) throw Error("Missing translated text.");
+          if (format === "lines") {
+            const lines = splitLines(text).filter(nonblank), source = splitLines(job.text);
+            if (!lines.length) throw Error("Missing translated text.");
+            if (lines.length !== source.filter(nonblank).length) text = lines.join("\n");
+            else {
+              let index = 0;
+              text = source.map(line => nonblank(line) ? lines[index++] : "").join("\n");
+            }
+          }
+          return {text, format};
+        }
         const collect = envelope => {
           try {
             if (!envelope || envelope.error) { fail(envelope && envelope.error); return; }
             const result = envelope.result;
             if (!result || typeof result !== "object") throw Error("Missing plugin result.");
             if (kind === "translate") {
-              const value = result.content ? result.content.text : (Array.isArray(result.toParagraphs) ? result.toParagraphs.join("\n") : null);
-              if (typeof value !== "string" || !value.length) throw Error("Missing translated text.");
-              reply({text: value, sourceLanguage: typeof result.from === "string" ? result.from : undefined,
+              const content = translationContent(result);
+              reply({...content, sourceLanguage: typeof result.from === "string" ? result.from : undefined,
                      targetLanguage: typeof result.to === "string" ? result.to : undefined});
             } else if (kind === "ocr") {
               const blocks = result.texts || (result.regionInfos || []).flatMap(r => (r.paragraphInfos || []).flatMap(p => p.texts || []));

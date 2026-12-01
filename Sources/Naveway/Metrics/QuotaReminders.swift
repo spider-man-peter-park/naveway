@@ -33,6 +33,7 @@ final class QuotaReminders {
     private(set) var message: String?
     private(set) var changing = false
     private var engine: ReminderEngine
+    private var fiveHourAvailable: Bool?
     @ObservationIgnored private var worker: Task<Void, Never>?
     private let optionsKey: String
     private let stateKey: String
@@ -93,11 +94,12 @@ final class QuotaReminders {
         let previous = worker
         worker = nil
         await previous?.value
+        if fiveHourAvailable == false { next.fiveHourEnabled = false }
         if options.recoveryEnabled && !next.recoveryEnabled { engine.resetRecoveryTracking() }
         let removingCredits = options.creditExpiryEnabled
             && (!next.creditExpiryEnabled || options.creditLeadTime != next.creditLeadTime)
         options = next
-        defaults.set(try? JSONEncoder().encode(next), forKey: optionsKey)
+        persistOptions()
         persistState()
         if removingCredits {
             let center = UNUserNotificationCenter.current()
@@ -118,6 +120,14 @@ final class QuotaReminders {
         }
     }
 
+    func applyWindowAvailability(_ available: Bool?) {
+        guard let available else { return }
+        fiveHourAvailable = available
+        guard !available, options.fiveHourEnabled else { return }
+        options.fiveHourEnabled = false
+        persistOptions()
+    }
+
     @discardableResult
     func pollOnce() async -> Bool {
         guard options.anyEnabled, !Task.isCancelled else { return false }
@@ -131,6 +141,11 @@ final class QuotaReminders {
         do {
             let snapshot = try await readQuota(home)
             guard !Task.isCancelled else { return false }
+            if ReminderEngine.isFresh(snapshot, now: Date()),
+               snapshot.fiveHour != nil || snapshot.weekly != nil {
+                applyWindowAvailability(snapshot.fiveHour != nil)
+            }
+            guard options.anyEnabled else { return false }
             return await deliver(snapshot)
         } catch {
             guard !Task.isCancelled else { return false }
@@ -186,6 +201,10 @@ final class QuotaReminders {
 
     private func persistState() {
         defaults.set(try? JSONEncoder().encode(engine.state), forKey: stateKey)
+    }
+
+    private func persistOptions() {
+        defaults.set(try? JSONEncoder().encode(options), forKey: optionsKey)
     }
 }
 

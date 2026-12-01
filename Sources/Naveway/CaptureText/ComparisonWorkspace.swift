@@ -229,7 +229,7 @@ struct ComparisonWorkspace: View {
             if let code = payload.reportedTargetLanguage, code != result.request.targetLanguage {
                 Text("Returned target: " + languageName(code)).font(.caption).foregroundStyle(.secondary)
             }
-            Text(payload.text).textSelection(.enabled)
+            TranslationResultText(text: payload.text, format: payload.format)
             HStack {
                 Button("Copy Result") { copyToClipboard(payload.text) }
                 SpeechActions(text: payload.text, language: payload.reportedTargetLanguage ?? result.request.targetLanguage, title: "Read Translation")

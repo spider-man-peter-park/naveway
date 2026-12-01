@@ -1,5 +1,9 @@
 import Foundation
 
+enum TranslationContentFormat: String, Codable, Equatable, Sendable {
+    case plain, markdown, lines
+}
+
 struct SavedTranslation: Codable, Identifiable, Equatable {
     let id: UUID
     let source: String
@@ -7,6 +11,7 @@ struct SavedTranslation: Codable, Identifiable, Equatable {
     let provider: String
     let language: String
     var sourceLanguage: String? = nil
+    var format: TranslationContentFormat? = nil
     var favorite: Bool
 }
 
@@ -19,14 +24,14 @@ struct TranslationHistory: Codable {
     private(set) var entries: [SavedTranslation] = []
 
     mutating func record(source: String, result: String, provider: String, language: String,
-                         sourceLanguage: String? = nil, recentLimit: Int = 50) {
+                         sourceLanguage: String? = nil, format: TranslationContentFormat = .plain, recentLimit: Int = 50) {
         let index = entries.firstIndex {
             $0.source == source && $0.result == result && $0.provider == provider
-                && $0.language == language && $0.sourceLanguage == sourceLanguage
+                && $0.language == language && $0.sourceLanguage == sourceLanguage && ($0.format ?? .plain) == format
         }
         let entry = index.map { entries.remove(at: $0) }
             ?? SavedTranslation(id: UUID(), source: source, result: result, provider: provider,
-                                language: language, sourceLanguage: sourceLanguage, favorite: false)
+                                language: language, sourceLanguage: sourceLanguage, format: format, favorite: false)
         entries.insert(entry, at: 0)
         trimRecent(to: recentLimit)
     }

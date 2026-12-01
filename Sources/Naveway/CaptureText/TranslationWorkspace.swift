@@ -272,7 +272,7 @@ struct TranslationWorkspace: View {
             Text(displayed.historical ? "Saved Result · \(provenance(entry))" : provenance(entry))
                 .font(.callout.weight(.medium))
             ScrollView {
-                Text(entry.result).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                TranslationResultText(text: entry.result, format: entry.format ?? .plain)
             }
             .frame(maxHeight: 135)
             HStack {
@@ -314,7 +314,8 @@ struct TranslationWorkspace: View {
                     let reply = try await plugin.translate(.init(text: request.context.text,
                         sourceLanguage: request.context.sourceLanguage?.rawValue, targetLanguage: request.context.target.rawValue))
                     try Task.checkCancellation()
-                    complete(reply.text, for: request, detectedSource: reply.detectedSourceLanguage, reportedTarget: reply.reportedTargetLanguage)
+                    complete(reply.text, for: request, detectedSource: reply.detectedSourceLanguage,
+                             reportedTarget: reply.reportedTargetLanguage, format: reply.format)
                 } catch { if !Task.isCancelled { fail(error, for: request) } }
             }
         } else if request.context.provider == .apple {
@@ -350,19 +351,20 @@ struct TranslationWorkspace: View {
         message = error.localizedDescription
     }
 
-    private func complete(_ output: String, for request: TranslationRequest, detectedSource: String? = nil, reportedTarget: String? = nil) {
+    private func complete(_ output: String, for request: TranslationRequest, detectedSource: String? = nil,
+                          reportedTarget: String? = nil, format: TranslationContentFormat = .plain) {
         guard submitted?.id == request.id, context == request.context else { return }
         let submittedContext = request.context
         let entry = SavedTranslation(id: UUID(), source: submittedContext.text, result: output,
                                      provider: submittedContext.externalService.map { $0.title + " [" + $0.id + "]" } ?? submittedContext.provider.rawValue,
                                      language: reportedTarget ?? submittedContext.target.rawValue,
-                                     sourceLanguage: detectedSource ?? submittedContext.sourceLanguage?.rawValue, favorite: false)
+                                     sourceLanguage: detectedSource ?? submittedContext.sourceLanguage?.rawValue, format: format, favorite: false)
         presentation = .current(entry, submittedContext)
         submittedTranslationEnded()
         if saveHistory {
             var updated = history
             updated.record(source: entry.source, result: entry.result, provider: entry.provider,
-                           language: entry.language, sourceLanguage: entry.sourceLanguage, recentLimit: recentLimit)
+                           language: entry.language, sourceLanguage: entry.sourceLanguage, format: format, recentLimit: recentLimit)
             store(updated)
         }
     }

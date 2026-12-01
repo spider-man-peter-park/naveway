@@ -131,6 +131,9 @@ struct NavewayApplication: App {
             .windowResizability(.contentSize)
         }
 
+        Window("Window Set Capture", id: WindowSetCaptureWorkspace.sceneID) { WindowSetCaptureWorkspace() }
+            .windowResizability(.contentSize)
+
         Window("Naveway Audio Recording", id: AudioRecordingWorkspace.sceneID) { AudioRecordingWorkspace() }
             .windowResizability(.contentSize)
 
@@ -156,6 +159,7 @@ struct NavewayApplication: App {
             if #available(macOS 15.0, *) {
                 Button("Screen Recording…") { show("recorder") }
             }
+            Button("Window Set Capture…") { show(WindowSetCaptureWorkspace.sceneID) }
             Button("Audio Recording…") { show(AudioRecordingWorkspace.sceneID) }
             Button("Show Floating Monitor") { monitor.showHUD() }
             Button("About Naveway") { show("about") }
@@ -165,6 +169,11 @@ struct NavewayApplication: App {
                 .accessibilityLabel(Brand.name)
         }
 
+        metricMenus
+    }
+
+    @SceneBuilder
+    private var metricMenus: some Scene {
         menuReadout(.cpu)
         menuReadout(.gpu)
         menuReadout(.memory)
@@ -182,11 +191,14 @@ struct NavewayApplication: App {
             get: { monitor.readoutEnabled(readout) },
             set: { monitor.setReadout(readout, enabled: $0) }
         )) {
-            Button("Open Monitor") { selection = .monitor; show("workspace") }
-            Button("Show Floating Monitor") { monitor.showHUD() }
+            HardwareMetricDetails(model: monitor, readout: readout) {
+                selection = .monitor
+                show("workspace")
+            }
         } label: {
             HardwareMetricLabel(model: monitor, readout: readout)
         }
+        .menuBarExtraStyle(.window)
     }
 
     private func codexMenuReadout(_ metric: MenuBarMetric) -> some Scene {
@@ -194,17 +206,15 @@ struct NavewayApplication: App {
             get: { codexMetrics.menuInserted(metric) },
             set: { codexMetrics.setMenuInserted(metric, $0) }
         )) {
-            Button("Open Usage") {
+            CodexMetricDetails(model: codexMetrics, metric: metric) {
                 providerMetrics.select(.codex)
                 selection = .usage
                 show("workspace")
             }
-            Button("Refresh " + CodexMetricLabel.title(metric)) {
-                Task { await codexMetrics.refresh(metric) }
-            }
         } label: {
             CodexMetricLabel(model: codexMetrics, metric: metric)
         }
+        .menuBarExtraStyle(.window)
     }
 
     private func providerMenuReadout(_ provider: AssistantProvider) -> some Scene {
@@ -212,17 +222,15 @@ struct NavewayApplication: App {
             get: { providerMetrics.isInserted(provider) },
             set: { providerMetrics.setInserted(provider, $0) }
         )) {
-            Button("Open " + provider.title + " Usage") {
+            ProviderMetricDetails(model: providerMetrics, provider: provider) {
                 providerMetrics.select(provider)
                 selection = .usage
                 show("workspace")
             }
-            Button("Refresh " + provider.title) {
-                Task { await providerMetrics.refresh(provider) }
-            }
         } label: {
             ProviderMetricLabel(model: providerMetrics, provider: provider)
         }
+        .menuBarExtraStyle(.window)
     }
 
     private func applyShortcut(_ configuration: TranslationShortcutConfiguration) throws {
