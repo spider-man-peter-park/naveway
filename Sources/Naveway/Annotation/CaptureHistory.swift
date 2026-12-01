@@ -19,7 +19,7 @@ actor CaptureHistory {
     let maxBytes: Int
 
     init(directory: URL, maxEntries: Int = 30, maxBytes: Int = 250 * 1024 * 1024) {
-        self.directory = directory
+        self.directory = directory.standardizedFileURL.resolvingSymlinksInPath()
         self.maxEntries = maxEntries
         self.maxBytes = maxBytes
     }

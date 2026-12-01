@@ -110,6 +110,10 @@ enum AnnotationDrawing {
                 context.strokePath()
             }
         case .pen:
+            if a == b && mark.points.allSatisfy({ $0 == mark.start }) {
+                context.fillEllipse(in: CGRect(x: a.x - unit / 2, y: a.y - unit / 2, width: unit, height: unit))
+                return
+            }
             context.move(to: a)
             for point in mark.points { context.addLine(to: mark.position(point, size: size)) }
             context.addLine(to: b)
@@ -159,7 +163,10 @@ enum AnnotationDrawing {
 
     private static func mosaic(source: CGImage, box: CGRect, block: CGFloat, in context: CGContext) {
         let rect = box.integral.intersection(CGRect(x: 0, y: 0, width: source.width, height: source.height))
-        guard !rect.isEmpty, let region = source.cropping(to: rect) else { return }
+        guard !rect.isEmpty else { return }
+        context.setFillColor(gray: 0.5, alpha: 1)
+        context.fill(rect)
+        guard let region = source.cropping(to: rect) else { return }
         let w = max(1, Int(ceil(rect.width / block))), h = max(1, Int(ceil(rect.height / block)))
         guard let pixels = bitmap(width: w, height: h) else { return }
         pixels.interpolationQuality = .high
