@@ -53,8 +53,10 @@ enum BobPluginRunner {
             try Task.checkCancellation()
             let progress = onProgress.map { _ in BobProgressFile(directory: folder) }
             let worker = try BobChildProcess.launch(executable: executable, input: inputHandle.fileDescriptor, output: outputHandle.fileDescriptor,
-                                                    progressDirectory: progress == nil ? nil : folder)
-            let exitStatus = try await worker.wait(timeout: timeout) {
+                                                    progressDirectory: folder, reportsProgress: progress != nil)
+            let exitStatus = try await worker.wait(timeout: timeout, onStop: {
+                _ = FileManager.default.createFile(atPath:folder.appendingPathComponent("cancelled").path,contents:nil)
+            }) {
                 if let onProgress, !Task.isCancelled, let value = progress?.take() { await onProgress(value) }
             }
             try Task.checkCancellation()
@@ -86,13 +88,18 @@ enum BobPluginWorker {
             let job = try JSONDecoder().decode(BobJob.self, from: bytes)
             let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
             let progress = CommandLine.arguments.dropFirst(2).first == "--stream-progress" ? BobProgressFile(directory: directory) : nil
-            result = try evaluate(job, onProgress: progress.map { channel in { channel.publish($0) } })
+            let mode = CommandLine.arguments.dropFirst(2).first
+            let marker = directory.appendingPathComponent("cancelled")
+            result = try evaluate(job, cancelled: {
+                (mode == "--stream-progress" || mode == "--job-lifecycle") && FileManager.default.fileExists(atPath:marker.path)
+            }, onProgress: progress.map { channel in { channel.publish($0) } })
             progress?.flush()
         } catch { result = BobReply(error: error.localizedDescription) }
         if let json = try? JSONEncoder().encode(result) { FileHandle.standardOutput.write(json) }
     }
 
-    static func evaluate(_ job: BobJob, protocols: [AnyClass]? = nil, onProgress: ((TranslationComparisonPayload) -> Void)? = nil) throws -> BobReply {
+    static func evaluate(_ job: BobJob, protocols: [AnyClass]? = nil, socketConnect: BobWebSockets.Connect? = nil,
+                         cancelled: @escaping () -> Bool = { false }, onProgress: ((TranslationComparisonPayload) -> Void)? = nil) throws -> BobReply {
         guard let context = JSContext() else { throw BobPluginFailure("JavaScriptCore is unavailable.") }
         var finished: BobReply?
         var exception: String?
@@ -115,9 +122,11 @@ enum BobPluginWorker {
         }
         context.setObject(partial, forKeyedSubscript: "__bobPartial" as NSString)
         let http = BobPluginHTTP(hosts: job.inspect ? [] : job.service.hosts, protocols: protocols)
-        let send: @convention(block) (String) -> String = { http.request($0) }
-        let stream: @convention(block) (String, JSValue) -> String = { spec, callback in
-            http.request(spec) { bytes, text in
+        let send: @convention(block) (String, JSValue) -> String = { spec, check in
+            http.request(spec, cancelled: { check.call(withArguments:[])?.toBool() ?? false })
+        }
+        let stream: @convention(block) (String, JSValue, JSValue) -> String = { spec, callback, check in
+            http.request(spec, cancelled: { check.call(withArguments:[])?.toBool() ?? false }) { bytes, text in
                 callback.call(withArguments: [bytes.base64EncodedString(), text])?.toBool() ?? false
             }
         }
@@ -144,11 +153,21 @@ enum BobPluginWorker {
         context.setObject(file, forKeyedSubscript: "__bobFile" as NSString)
         context.setObject(crypto, forKeyedSubscript: "__bobCryptoSource" as NSString)
         context.setObject(random, forKeyedSubscript: "__bobRandom" as NSString)
+        let sockets = BobWebSockets(hosts:job.inspect ? [] : job.service.hosts, connect:socketConnect)
+        defer { sockets.shutdown() }
+        let socketCommand: @convention(block) (String) -> String = { sockets.command($0) }
+        let clock: @convention(block) () -> Double = { ProcessInfo.processInfo.systemUptime }
+        let isCancelled: @convention(block) () -> Bool = { cancelled() }
+        context.setObject(socketCommand, forKeyedSubscript:"__bobSockets" as NSString)
+        context.setObject(clock, forKeyedSubscript:"__bobClock" as NSString)
+        context.setObject(isCancelled, forKeyedSubscript:"__bobCancelled" as NSString)
         context.evaluateScript(BobRuntimeLibrary.source)
+        let pump = context.evaluateScript(BobLifecycle.source)
         guard exception == nil else { throw BobPluginFailure("Cannot initialize plugin host.") }
         context.evaluateScript(BobPluginBridge.source)
         while finished == nil && exception == nil {
             // Async JS functions schedule Promise continuations on this context's run loop.
+            if pump?.call(withArguments:[])?.toBool() == true { throw CancellationError() }
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
         }
         if let exception { throw BobPluginFailure(String(exception.prefix(800))) }

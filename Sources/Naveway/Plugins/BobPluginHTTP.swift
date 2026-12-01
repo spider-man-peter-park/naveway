@@ -9,13 +9,14 @@ final class BobPluginHTTP {
         self.protocols = protocols
     }
 
-    func request(_ json: String, onChunk: ((Data, String) -> Bool)? = nil) -> String {
+    func request(_ json: String, cancelled: (() -> Bool)? = nil, onChunk: ((Data, String) -> Bool)? = nil) -> String {
         do {
             guard json.utf8.count <= 12 * 1024 * 1024,
                   let spec = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else {
                 throw BobPluginFailure("Invalid or oversized HTTP request.")
             }
             if onChunk != nil, spec["files"] != nil { throw BobPluginFailure("Streaming requests cannot upload multipart files.") }
+            if cancelled?() == true { throw URLError(.cancelled) }
             let request = try BobHTTPRequest.make(spec, hosts: hosts)
             let collector = Collector()
             let config = URLSessionConfiguration.ephemeral
@@ -31,7 +32,8 @@ final class BobPluginHTTP {
             let deadline = Date(timeIntervalSinceNow: request.timeoutInterval + 0.5)
             var body = Data()
             var decoder = StreamText()
-            while let chunks = try collector.next(until: deadline) {
+            while let chunks = try collector.next(until: deadline, polling:cancelled != nil) {
+                if cancelled?() == true { throw URLError(.cancelled) }
                 for bytes in chunks {
                     if let onChunk {
                         // JS callbacks run on the evaluating thread, never the URLSession delegate queue.
@@ -94,11 +96,15 @@ final class BobPluginHTTP {
         private var finished = false
         private var error: Error?
 
-        func next(until deadline: Date) throws -> [Data]? {
+        func next(until deadline: Date, polling: Bool) throws -> [Data]? {
             condition.lock()
             defer { condition.unlock() }
             while chunks.isEmpty && !finished && error == nil {
-                guard condition.wait(until: deadline) else { throw BobPluginFailure("HTTPS request timed out.") }
+                let wake = polling ? min(deadline,Date(timeIntervalSinceNow:0.015)) : deadline
+                if !condition.wait(until:wake) {
+                    if Date() >= deadline { throw BobPluginFailure("HTTPS request timed out.") }
+                    return []
+                }
             }
             if let error { throw error }
             if chunks.isEmpty { return nil }

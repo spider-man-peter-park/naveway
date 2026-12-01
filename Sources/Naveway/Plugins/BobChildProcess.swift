@@ -5,7 +5,7 @@ import Foundation
 struct BobChildProcess: Sendable {
     let pid: pid_t
 
-    static func launch(executable: URL, input: Int32, output: Int32, progressDirectory: URL? = nil) throws -> Self {
+    static func launch(executable: URL, input: Int32, output: Int32, progressDirectory: URL? = nil, reportsProgress: Bool = true) throws -> Self {
         func check(_ code: Int32) throws {
             if code != 0 { throw POSIXError(.init(rawValue: code) ?? .EIO) }
         }
@@ -23,7 +23,7 @@ struct BobChildProcess: Sendable {
         var pid: pid_t = 0
         try executable.path.withCString { path in
             try "--bob-plugin-worker".withCString { flag in
-                let progress = progressDirectory == nil ? nil : strdup("--stream-progress")
+                let progress = progressDirectory == nil ? nil : strdup(reportsProgress ? "--stream-progress" : "--job-lifecycle")
                 defer { free(progress) }
                 var arguments: [UnsafeMutablePointer<CChar>?] = [UnsafeMutablePointer(mutating: path), UnsafeMutablePointer(mutating: flag), progress, nil]
                 var environment: [UnsafeMutablePointer<CChar>?] = [nil]
@@ -46,7 +46,7 @@ struct BobChildProcess: Sendable {
         }
     }
 
-    func wait(timeout: TimeInterval, poll: (() async -> Void)? = nil) async throws -> Int32 {
+    func wait(timeout: TimeInterval, onStop: (() -> Void)? = nil, poll: (() async -> Void)? = nil) async throws -> Int32 {
         let clock = ContinuousClock()
         let deadline = clock.now + .seconds(timeout)
         do {
@@ -64,6 +64,18 @@ struct BobChildProcess: Sendable {
                 try await Task.sleep(for: .milliseconds(20))
             }
         } catch {
+            if let onStop {
+                onStop()
+                // Give cooperative plugins a bounded chance to receive query.cancelSignal.
+                let ended = await Task.detached {
+                    for _ in 0..<12 {
+                        if case .running = status() { try? await Task.sleep(for: .milliseconds(10)) }
+                        else { return true }
+                    }
+                    return false
+                }.value
+                if ended { throw error }
+            }
             await terminateAndReap()
             throw error
         }

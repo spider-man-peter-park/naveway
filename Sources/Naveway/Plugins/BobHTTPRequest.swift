@@ -2,24 +2,14 @@ import Foundation
 
 enum BobHTTPRequest {
     static func make(_ spec: [String: Any], hosts: Set<String>) throws -> URLRequest {
-        guard let address = spec["url"] as? String, let url = URL(string: address),
-              url.scheme?.lowercased() == "https", let host = url.host?.lowercased(), hosts.contains(host),
-              url.user == nil, url.password == nil, url.port == nil || url.port == 443 else {
-            throw BobPluginFailure("This plugin has no HTTPS permission for that destination.")
-        }
+        let url = try destination(spec["url"], scheme:"https", hosts:hosts)
         let method = (spec["method"] as? String ?? "GET").uppercased()
         guard ["GET","HEAD","POST","PUT","PATCH","DELETE"].contains(method) else { throw BobPluginFailure("Unsupported HTTP method.") }
         let seconds = (spec["timeout"] as? NSNumber)?.doubleValue ?? 20
         guard seconds.isFinite, seconds > 0 else { throw BobPluginFailure("Invalid request timeout.") }
         var request = URLRequest(url: url, timeoutInterval: min(30, max(0.05, seconds)))
         request.httpMethod = method
-        for (key, value) in spec["header"] as? [String: String] ?? [:] {
-            guard !["host","cookie","proxy-authorization","connection","content-length"].contains(key.lowercased()) else { continue }
-            guard key.range(of: #"^[!#$%&'*+.^_`|~A-Za-z0-9-]+$"#, options: .regularExpression) != nil, safe(value) else {
-                throw BobPluginFailure("Invalid HTTP header.")
-            }
-            request.setValue(value, forHTTPHeaderField: key)
-        }
+        try setHeaders(spec["header"] as? [String:String] ?? [:],on:&request)
         let fields = spec["body"] as? [String: Any]
         if let parts = spec["files"] as? [[String: String]], !parts.isEmpty {
             guard !["GET","HEAD"].contains(method), parts.count <= 16 else { throw BobPluginFailure("Invalid multipart request.") }
@@ -67,6 +57,25 @@ enum BobHTTPRequest {
         }
         guard (request.httpBody?.count ?? 0) <= 8 * 1024 * 1024 else { throw BobPluginFailure("The request body exceeds 8 MB.") }
         return request
+    }
+
+    static func destination(_ address: Any?, scheme: String, hosts: Set<String>) throws -> URL {
+        guard let address = address as? String, let url = URL(string: address),
+              url.scheme?.lowercased() == scheme, let host = url.host?.lowercased(), hosts.contains(host),
+              url.user == nil, url.password == nil, url.port == nil || url.port == 443 else {
+            throw BobPluginFailure("This plugin has no " + scheme.uppercased() + " permission for that destination.")
+        }
+        return url
+    }
+
+    static func setHeaders(_ headers: [String:String], on request: inout URLRequest) throws {
+        for (key, value) in headers {
+            guard !["host","cookie","proxy-authorization","connection","content-length"].contains(key.lowercased()) else { continue }
+            guard key.range(of: #"^[!#$%&'*+.^_`|~A-Za-z0-9-]+$"#, options: .regularExpression) != nil, safe(value) else {
+                throw BobPluginFailure("Invalid HTTP header.")
+            }
+            request.setValue(value, forHTTPHeaderField: key)
+        }
     }
 
     private static func safe(_ string: String) -> Bool {

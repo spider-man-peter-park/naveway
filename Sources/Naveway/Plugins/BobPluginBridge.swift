@@ -4,6 +4,7 @@ enum BobPluginBridge {
       "use strict";
       const job = JSON.parse(globalThis.__bobInput);
       const finish = globalThis.__bobDone, send = globalThis.__bobHTTP;
+      const lifecycle=globalThis.__bobQueryLifecycle; delete globalThis.__bobQueryLifecycle;
       const sendStream = globalThis.__bobStreamHTTP;
       delete globalThis.__bobStreamHTTP;
       const partial = globalThis.__bobPartial;
@@ -37,12 +38,18 @@ enum BobPluginBridge {
         }
         let callbackError;
         const encoded = JSON.stringify(spec);
-        const response = JSON.parse(streaming ? sendStream(encoded, (base64,text) => {
-          try {
-            if (typeof params.streamHandler === "function") params.streamHandler({rawData:blob(base64),text});
-            return true;
-          } catch (error) { callbackError = error; return false; }
-        }) : send(encoded));
+        let aborted=false;
+        const subscription=params.cancelSignal?.subscribe(()=>{aborted=true;});
+        const check=()=>lifecycle.pump() || aborted;
+        let response;
+        try {
+          response = JSON.parse(streaming ? sendStream(encoded, (base64,text) => {
+            try {
+              if (typeof params.streamHandler === "function") params.streamHandler({rawData:blob(base64),text});
+              return true;
+            } catch (error) { callbackError=error; return false; }
+          },check) : send(encoded,check));
+        } finally {subscription?.dispose();}
         if (callbackError) throw callbackError;
         if (response.base64 !== undefined) {
           response.rawData = blob(response.base64);
@@ -182,7 +189,7 @@ enum BobPluginBridge {
               if (typeof result.value !== "string" || !result.value.length) throw Error("Missing audio.");
               if (result.type === "base64") reply({audio: result.value});
               else if (result.type === "url") {
-                const response = JSON.parse(send(JSON.stringify({method:"GET",url:result.value})));
+                const response = JSON.parse(send(JSON.stringify({method:"GET",url:result.value}),lifecycle.pump));
                 if (!response.base64 || response.response.statusCode < 200 || response.response.statusCode >= 300) throw Error(response.error?.message || "Audio download failed.");
                 reply({audio: response.base64});
               } else throw Error("Unsupported audio result.");
@@ -191,7 +198,7 @@ enum BobPluginBridge {
         };
         let query;
         if (kind === "translate") query = {text:job.text, originalText:job.text, from:job.from, to:job.to,
-          detectFrom:job.detectFrom, detectTo:job.to, onCompletion:collect, onStream(result) {
+          detectFrom:job.detectFrom, detectTo:job.to, cancelSignal:lifecycle.querySignal, onCompletion:collect, onStream(result) {
             if (completed || !result || result.content?.text === "" ||
                 (!result.content && Array.isArray(result.toParagraphs) && result.toParagraphs.every(s => s === ""))) return;
             const content = translationContent(result);
