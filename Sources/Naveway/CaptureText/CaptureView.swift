@@ -2,12 +2,18 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct CaptureView: View {
+    var commands: CaptureShortcutInbox? = nil
     @Environment(\.openWindow) private var openWindow
     @ViewState private var screenshot: Data?
     @ViewState private var preview: NSImage?
     @ViewState private var recognized = ""
     @ViewState private var busy = false
-    @AppStorage("capture.quickAction") private var quickAction: QuickAction = .preview
+    @AppStorage(PostCapturePlan.key) private var actionData = Data()
+    @ViewState private var editingActions = false
+    @ViewState private var actionTask: Task<CaptureActionOutcome, Never>?
+    private var actionPlan: PostCapturePlan {
+        PostCapturePlan.load(data: actionData, legacy: UserDefaults.standard.string(forKey: "capture.quickAction"))
+    }
     @ViewState private var message = ""
 
     @AppStorage("capture.history.enabled") private var keepHistory = false
@@ -42,14 +48,6 @@ struct CaptureView: View {
         let id = UUID()
         let source: PinnedDisplayCapture
         let image: CGImage
-    }
-
-    private enum QuickAction: String, CaseIterable, Identifiable {
-        case preview = "Preview"
-        case copy = "Copy PNG"
-        case recognize = "OCR and Copy Text"
-
-        var id: Self { self }
     }
 
     private struct AnnotationSource: Identifiable {
@@ -162,11 +160,14 @@ struct CaptureView: View {
                 .disabled(busy)
             }
             HStack {
-                Picker("After Capture", selection: $quickAction) {
-                    ForEach(QuickAction.allCases) { Text($0.rawValue).tag($0) }
+                Button("After Capture…", systemImage: "list.number") { editingActions = true }.disabled(busy)
+                if let task = actionTask { Button("Cancel actions") { task.cancel() } }
+                else if let screenshot, !actionPlan.steps.isEmpty {
+                    Button("Run actions") {
+                        busy = true
+                        Task { await afterCapture(screenshot); busy = false }
+                    }.disabled(busy)
                 }
-                .fixedSize()
-                .disabled(busy)
                 Button("Pick Screen Color", systemImage: "eyedropper", action: pickColor)
                     .disabled(busy)
                 Button("Live Scroll…", systemImage: "rectangle.stack") { capture(prepareLive: true) }
@@ -204,6 +205,14 @@ struct CaptureView: View {
             }
             if !message.isEmpty { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
         }
+        .sheet(isPresented: $editingActions) {
+            CaptureActionSettings(current: actionPlan) { actionData = try JSONEncoder().encode($0) }
+        }
+        .onChange(of: commands?.request?.id, initial: true) { _, _ in
+            guard let command = commands?.consume() else { return }
+            guard !busy else { message = "Capture is busy. Finish the current operation before starting another."; return }
+            switch command { case .capture: capture(); case .ruler: measureScreen() }
+        }
         .sheet(isPresented: $libraryVisible) {
             CaptureLibraryView { data in
                 screenshot = data
@@ -221,6 +230,7 @@ struct CaptureView: View {
         }
         .onChange(of: displayID) { chosenHistory = nil }
         .onAppear { displays = CaptureDisplay.connected() }
+        .onDisappear { actionTask?.cancel() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
             displays = CaptureDisplay.connected()
         }
@@ -302,10 +312,10 @@ struct CaptureView: View {
                     case .screen: area = .region(target.fullRect)
                     case .window:
                         if multipleWindows {
-                            guard let ids = try await source.chooseWindowGroup() else { return }
+                            guard let ids = try await source.chooseWindowGroup() else { message = "Capture cancelled."; return }
                             area = .windows(ids)
                         } else {
-                            guard let id = try await source.chooseWindow() else { return }
+                            guard let id = try await source.chooseWindow() else { message = "Capture cancelled."; return }
                             area = .window(id)
                         }
                     case .region:
@@ -313,7 +323,7 @@ struct CaptureView: View {
                         switch regionStyle {
                         case .drag, .fixed:
                             let style: DisplayRegionOverlay.Mode = regionStyle == .fixed ? .fixed(fixedWidth, fixedHeight) : .drag
-                            guard let region = try await DisplayRegionOverlay.select(on: target, mode: style) else { return }
+                            guard let region = try await DisplayRegionOverlay.select(on: target, mode: style) else { message = "Capture cancelled."; return }
                             rect = region
                         case .previous:
                             let previous = try? JSONDecoder().decode([String: SavedCaptureRegion].self, from: savedRegions)
@@ -379,14 +389,9 @@ struct CaptureView: View {
                 recognized = ""
                 if keepHistory, let finished = screenshot { keep(finished, quietly: true) }
                 if !append {
-                    switch quickAction {
-                    case .preview: break
-                    case .copy: copyImage(data)
-                    case .recognize:
-                        recognized = try await ImageTextRecognition.recognize(data)
-                        copyToClipboard(recognized)
-                        message = "OCR result copied."
-                    }
+                    workspace?.makeKeyAndOrderFront(nil)
+                    NSApp.activate()
+                    await afterCapture(data)
                 }
             } catch {
                 message = append ? "Previous frames kept. \(error.localizedDescription)" : error.localizedDescription
@@ -401,8 +406,8 @@ struct CaptureView: View {
             defer { busy = false }
             do {
                 try await Task.sleep(for: .milliseconds(260))
-                guard let (data, frames, warning) = try await LiveScrollCapture.record(source: source, region: region, mode: direction, automatic: automatic),
-                      let image = NSImage(data: data) else { return }
+                guard let (data, frames, warning) = try await LiveScrollCapture.record(source: source, region: region, mode: direction, automatic: automatic) else { message = "Live scroll cancelled."; return }
+                guard let image = NSImage(data: data) else { throw DisplayCaptureError.noImage }
                 screenshot = data
                 preview = image
                 previousFrame = nil
@@ -411,8 +416,50 @@ struct CaptureView: View {
                 message = frames == 1 ? "Captured one frame. No additional overlap was detected."
                     : "Combined \(frames) scroll frames."
                 if let warning { message += " " + warning }
+                await afterCapture(data, keepMessage: true)
             } catch { message = error.localizedDescription }
         }
+    }
+
+    @MainActor
+    private func afterCapture(_ data: Data, keepMessage: Bool = false) async {
+        let plan = actionPlan
+        guard !plan.steps.isEmpty else { return }
+        let previous = keepMessage ? message : ""
+        let task = Task { @MainActor in
+            await PostCaptureActions.run(plan) { step in
+                switch step {
+                case .copyPNG:
+                    NSPasteboard.general.clearContents()
+                    guard NSPasteboard.general.setData(data, forType: .png) else { throw CocoaError(.fileWriteUnknown) }
+                case .copyOCR:
+                    let text = try await ImageTextRecognition.recognize(data)
+                    try Task.checkCancellation()
+                    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        throw NSError(domain: "Naveway.CaptureActions", code: 1, userInfo: [NSLocalizedDescriptionKey: "No text was recognized."])
+                    }
+                    NSPasteboard.general.clearContents()
+                    guard NSPasteboard.general.setString(text, forType: .string) else { throw CocoaError(.fileWriteUnknown) }
+                    recognized = text
+                case .pin:
+                    guard let image = NSImage(data: data) else { throw CaptureExport.Failure.unreadable }
+                    let pinned = PinLibrary.shared.add(.image(image), title: "Screenshot")
+                    guard pinned.window?.isVisible == true else {
+                        throw NSError(domain: "Naveway.CaptureActions", code: 3, userInfo: [NSLocalizedDescriptionKey: "The pin window could not be displayed."])
+                    }
+                case .save:
+                    guard let folder = plan.folder else {
+                        throw NSError(domain: "Naveway.CaptureActions", code: 2, userInfo: [NSLocalizedDescriptionKey: "Choose a save folder in After Capture."])
+                    }
+                    let writing = Task.detached(priority: .utility) { try PostCaptureActions.savePNG(data, folder: folder) }
+                    _ = try await withTaskCancellationHandler { try await writing.value } onCancel: { writing.cancel() }
+                }
+            }
+        }
+        actionTask = task
+        let outcome = await task.value
+        actionTask = nil
+        message = [previous, outcome.summary].filter { !$0.isEmpty }.joined(separator: " ")
     }
 
     private func keep(_ data: Data, quietly: Bool = false) {

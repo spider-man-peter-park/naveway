@@ -71,7 +71,8 @@ final class PinLibrary: ObservableObject {
     private var windows: [UUID: NSPanel] = [:]
     private var lastOrigin: NSPoint?
 
-    func add(_ media: PinMedia, title: String) {
+    @discardableResult
+    func add(_ media: PinMedia, title: String) -> FloatingPin {
         let pin = FloatingPin(media: media, title: title)
         let panel = NSPanel(contentRect: NSRect(origin: .zero, size: media.initialSize),
                             styleMask: [.titled, .closable, .resizable, .utilityWindow],
@@ -95,6 +96,7 @@ final class PinLibrary: ObservableObject {
         if let lastOrigin { self.lastOrigin = panel.cascadeTopLeft(from: lastOrigin) }
         else { panel.center(); self.lastOrigin = NSPoint(x: panel.frame.minX + 20, y: panel.frame.maxY - 20) }
         panel.orderFrontRegardless()
+        return pin
     }
 
     func openFile(_ url: URL) throws {

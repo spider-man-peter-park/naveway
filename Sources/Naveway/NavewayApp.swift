@@ -51,19 +51,17 @@ struct NavewayApplication: App {
     @ViewState private var reminders = QuotaReminders()
     @ViewState private var codexMetrics = CodexMetricsModel.shared
     @ViewState private var providerMetrics = ProviderMetricsModel.shared
-    @ViewState private var shortcut = SelectionShortcut()
-    @ViewState private var shortcutAvailable = false
+    @StateObject private var shortcuts = GlobalShortcutCenter()
+    @ViewState private var captureCommands = CaptureShortcutInbox()
     @ViewState private var editingShortcut = false
-    @AppStorage(TranslationShortcutConfiguration.storageKey) private var shortcutData = Data()
+    @ViewState private var translatingInPlace = false
     @ViewState private var copyingScreen = false
     @ViewState private var selectionInbox = SelectionInbox()
     @ViewState private var selectionMessage: String?
     @Environment(\.openWindow) private var openWindow
 
-    private var shortcutConfiguration: TranslationShortcutConfiguration { .load(shortcutData) }
-
     private var selectionCommandTitle: String {
-        guard shortcutAvailable, let label = shortcutConfiguration.label else { return "Translate Selected Text" }
+        guard shortcuts.active.contains(.selection), let label = shortcuts.bindings[.selection]?.label else { return "Translate Selected Text" }
         return "Translate Selected Text (\(label))"
     }
 
@@ -87,7 +85,7 @@ struct NavewayApplication: App {
                 }
             } detail: {
                 switch selection {
-                case .capture: CaptureView()
+                case .capture: CaptureView(commands: captureCommands)
                 case .text: TextToolsView(inbox: $selectionInbox, selectionMessage: selectionMessage)
                 case .plugins: BobPluginsWorkspace()
                 case .apps: AppsView()
@@ -101,7 +99,7 @@ struct NavewayApplication: App {
             .frame(minWidth: 680, minHeight: 430)
             .onOpenURL(perform: openTranslationLink)
             .sheet(isPresented: $editingShortcut) {
-                TranslationShortcutSettings(current: shortcutConfiguration, apply: applyShortcut)
+                TranslationShortcutSettings(center: shortcuts)
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 reminders.start()
@@ -111,17 +109,13 @@ struct NavewayApplication: App {
                 codexMetrics.start()
                 providerMetrics.start()
                 reminders.start()
-                do {
-                    try shortcut.apply(shortcutConfiguration, action: translateSelection)
-                    shortcutAvailable = shortcutConfiguration.enabled
-                } catch {
-                    shortcutAvailable = false
-                }
+                shortcuts.start(runShortcut)
             }
         }
         .defaultSize(width: 860, height: 540)
         .commands {
             CommandGroup(replacing: .appInfo) { Button("About Naveway") { show("about") } }
+            CommandGroup(after: .appSettings) { Button("Global Shortcuts…") { showShortcutSettings() } }
         }
 
         if #available(macOS 15.0, *) {
@@ -143,10 +137,7 @@ struct NavewayApplication: App {
         MenuBarExtra {
             Button(selectionCommandTitle,
                    systemImage: "character.cursor.ibeam", action: translateSelection)
-            Button("Translation Shortcut…", systemImage: "keyboard.badge.ellipsis") {
-                editingShortcut = true
-                show("workspace")
-            }
+            Button("Global Shortcuts…", systemImage: "keyboard.badge.ellipsis", action: showShortcutSettings)
             Button("Open Translation Input", systemImage: "keyboard") { showTextTools() }
             Button("Translate Clipboard", systemImage: "clipboard", action: translateClipboard)
             Button("Copy Screen Text…", systemImage: "text.viewfinder", action: copyScreenText)
@@ -167,6 +158,7 @@ struct NavewayApplication: App {
         } label: {
             Image(nsImage: Brand.template("MenuBarTemplate", points: 18))
                 .accessibilityLabel(Brand.name)
+                .onAppear { shortcuts.start(runShortcut) }
         }
 
         metricMenus
@@ -233,11 +225,34 @@ struct NavewayApplication: App {
         .menuBarExtraStyle(.window)
     }
 
-    private func applyShortcut(_ configuration: TranslationShortcutConfiguration) throws {
-        let encoded = try configuration.encoded()
-        try shortcut.apply(configuration, action: translateSelection)
-        shortcutData = encoded
-        shortcutAvailable = configuration.enabled
+    private func showShortcutSettings() {
+        editingShortcut = true
+        show("workspace")
+    }
+
+    private func runShortcut(_ action: NavewayShortcutAction) {
+        switch action {
+        case .selection: translateSelection()
+        case .input: showTextTools()
+        case .clipboard: translateClipboard()
+        case .screenOCR: copyScreenText()
+        case .capture, .ruler:
+            // Retain the request until the Capture page mounts, even if the workspace was closed.
+            captureCommands.send(action == .ruler ? .ruler : .capture)
+            selection = .capture
+            show("workspace")
+        case .recording:
+            if #available(macOS 15.0, *) { show("recorder") }
+            else { showTextToolsError("Screen recording requires macOS 15 or later.") }
+        case .silentSelection, .silentField:
+            guard !translatingInPlace, let request = action.serviceRequest else { return }
+            translatingInPlace = true
+            Task { @MainActor in
+                defer { translatingInPlace = false }
+                do { _ = try await NavewayMacServices.shared.perform(request) }
+                catch { showTextToolsError(error.localizedDescription) }
+            }
+        }
     }
 
     private func openTranslationLink(_ url: URL) {
@@ -298,7 +313,15 @@ struct NavewayApplication: App {
                 if wasActive { try await Task.sleep(for: .milliseconds(200)) }
                 guard let data = try await ScreenCapture.capture(.region) else { return }
                 let text = try await ImageTextRecognition.recognize(data)
-                copyToClipboard(text)
+                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    showTextToolsError("No text was recognized in the selected region.")
+                    return
+                }
+                NSPasteboard.general.clearContents()
+                guard NSPasteboard.general.setString(text, forType: .string) else {
+                    showTextToolsError("The recognized text could not be written to the clipboard.")
+                    return
+                }
             } catch {
                 showTextToolsError(error.localizedDescription)
             }

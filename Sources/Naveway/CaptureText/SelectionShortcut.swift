@@ -3,7 +3,8 @@ import Foundation
 
 @MainActor
 final class SelectionShortcut {
-    private static let signature: OSType = 0x4E415645
+    private let signature: OSType
+    init(signature: OSType = 0x4E415645) { self.signature = signature }
     private var hotKey: EventHotKeyRef?
     private var handler: EventHandlerRef?
     private var activeID: UInt32?
@@ -56,10 +57,10 @@ final class SelectionShortcut {
         }
         let replacementID = nextID
         nextID &+= 1
-        let key = EventHotKeyID(signature: Self.signature, id: replacementID)
+        let key = EventHotKeyID(signature: signature, id: replacementID)
         var replacement: EventHotKeyRef?
         let status = RegisterEventHotKey(configuration.key.rawValue, carbonFlags(configuration.modifiers),
-                                         key, target, 0, &replacement)
+                                         key, target, UInt32(kEventHotKeyExclusive), &replacement)
         guard status == noErr, let replacement else { throw RegistrationError.unavailable(status) }
         if let hotKey {
             let unregister = UnregisterEventHotKey(hotKey)
@@ -91,7 +92,7 @@ final class SelectionShortcut {
     }
 
     private func handle(_ identifier: EventHotKeyID) -> OSStatus {
-        guard identifier.signature == Self.signature, identifier.id == activeID else { return OSStatus(eventNotHandledErr) }
+        guard identifier.signature == signature, identifier.id == activeID else { return OSStatus(eventNotHandledErr) }
         action?()
         return noErr
     }
