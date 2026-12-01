@@ -168,7 +168,7 @@ struct PinnedDisplayCapture {
         return image
     }
 
-    private func eligibleWindows() async throws -> [(SCWindow, RecordingWindowOption)] {
+    func eligibleWindows() async throws -> [(SCWindow, RecordingWindowOption)] {
         _ = try display.requireConnected(in: CaptureDisplay.connected())
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         guard let screen = content.displays.first(where: { $0.displayID == display.id }) else { throw DisplayCaptureError.removed }

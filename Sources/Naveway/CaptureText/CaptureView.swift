@@ -21,6 +21,9 @@ struct CaptureView: View {
     @ViewState private var displayID = CGMainDisplayID()
     @ViewState private var repeatTarget: RepeatTarget?
     @ViewState private var regionStyle = RegionStyle.drag
+    @ViewState private var multipleWindows = false
+    @ViewState private var chosenHistory: SavedCaptureRegion?
+    @AppStorage("capture.regionHistory.v1") private var savedRegionHistory = Data()
     @AppStorage("capture.fixedWidth") private var fixedWidth = 640
     @AppStorage("capture.fixedHeight") private var fixedHeight = 480
     @AppStorage("capture.savedRegions.v1") private var savedRegions = Data()
@@ -33,7 +36,7 @@ struct CaptureView: View {
         case drag = "Drag", fixed = "Fixed size", previous = "Last region"
     }
 
-    private enum ShotArea { case region(CGRect), window(CGWindowID) }
+    private enum ShotArea { case region(CGRect), window(CGWindowID), windows([CaptureWindowIdentity]) }
     private struct RepeatTarget { let display: CaptureDisplay; let area: ShotArea }
     private struct LiveRegion: Identifiable {
         let id = UUID()
@@ -69,11 +72,26 @@ struct CaptureView: View {
                 Button("Screen Ruler…", systemImage: "ruler") { measureScreen() }
                 if busy { ProgressView().controlSize(.small) }
             }.disabled(busy)
+            if mode == .window {
+                Toggle("Include multiple windows in one image", isOn: $multipleWindows)
+                    .disabled(busy)
+            }
             if mode == .region {
                 HStack {
                     Picker("Region", selection: $regionStyle) {
                         ForEach(RegionStyle.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }.fixedSize()
+                    if regionStyle == .previous, let selected = displays.first(where: { $0.id == displayID }) {
+                        let previous = history.regions(on: selected)
+                        if !previous.isEmpty {
+                            Menu(chosenHistory.flatMap { try? $0.restore(on: selected) }.map(regionLabel) ?? "Most recent") {
+                                Button("Most recent") { chosenHistory = nil }
+                                ForEach(previous.indices, id: \.self) { index in
+                                    Button(regionLabel(previous[index].bounds)) { chosenHistory = previous[index] }
+                                }
+                            }.fixedSize()
+                        }
+                    }
                     if regionStyle == .fixed {
                         TextField("Width", value: $fixedWidth, format: .number.grouping(.never)).frame(width: 66)
                             .accessibilityLabel("Fixed width in pixels")
@@ -201,12 +219,21 @@ struct CaptureView: View {
                 startLiveScroll(source.source, region: region, direction: direction, automatic: automatic)
             }
         }
+        .onChange(of: displayID) { chosenHistory = nil }
         .onAppear { displays = CaptureDisplay.connected() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
             displays = CaptureDisplay.connected()
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var history: RecentCaptureRegions {
+        (try? JSONDecoder().decode(RecentCaptureRegions.self, from: savedRegionHistory)) ?? RecentCaptureRegions()
+    }
+
+    private func regionLabel(_ rect: CGRect) -> String {
+        "\(Int(rect.width)) × \(Int(rect.height)) px at \(Int(rect.minX)), \(Int(rect.minY))"
     }
 
     private func copyImage(_ data: Data) {
@@ -274,8 +301,13 @@ struct CaptureView: View {
                     switch mode {
                     case .screen: area = .region(target.fullRect)
                     case .window:
-                        guard let id = try await source.chooseWindow() else { return }
-                        area = .window(id)
+                        if multipleWindows {
+                            guard let ids = try await source.chooseWindowGroup() else { return }
+                            area = .windows(ids)
+                        } else {
+                            guard let id = try await source.chooseWindow() else { return }
+                            area = .window(id)
+                        }
                     case .region:
                         let rect: CGRect
                         switch regionStyle {
@@ -285,7 +317,7 @@ struct CaptureView: View {
                             rect = region
                         case .previous:
                             let previous = try? JSONDecoder().decode([String: SavedCaptureRegion].self, from: savedRegions)
-                            guard let saved = previous?[target.permanentID] else { throw DisplayCaptureError.noPrevious }
+                            guard let saved = chosenHistory ?? history.regions(on: target).first ?? previous?[target.permanentID] else { throw DisplayCaptureError.noPrevious }
                             rect = try saved.restore(on: target)
                         }
                         area = .region(rect)
@@ -295,6 +327,7 @@ struct CaptureView: View {
                 switch area {
                 case .region(let rect): picture = try await source.image(in: rect)
                 case .window(let id): picture = try await source.windowImage(id)
+                case .windows(let ids): picture = try await source.groupedImage(ids)
                 }
                 guard let data = NSBitmapImageRep(cgImage: picture).representation(using: .png, properties: [:]) else {
                     throw DisplayCaptureError.noImage
@@ -303,7 +336,12 @@ struct CaptureView: View {
                     repeatTarget = RepeatTarget(display: target, area: area)
                     if mode == .region, case let .region(rect) = area {
                         var previous = (try? JSONDecoder().decode([String: SavedCaptureRegion].self, from: savedRegions)) ?? [:]
-                        previous[target.permanentID] = SavedCaptureRegion(display: target, bounds: rect)
+                        let saved = SavedCaptureRegion(display: target, bounds: rect)
+                        previous[target.permanentID] = saved
+                        var recent = history
+                        recent.remember(saved)
+                        if let encoded = try? JSONEncoder().encode(recent) { savedRegionHistory = encoded }
+                        chosenHistory = nil
                         if let encoded = try? JSONEncoder().encode(previous) { savedRegions = encoded }
                     }
                 }
