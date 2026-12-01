@@ -43,7 +43,7 @@ enum Brand {
         guard let directory = Bundle.main.resourceURL,
               resources.allSatisfy({ FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }),
               NSImage(contentsOf: directory.appendingPathComponent("AppIcon.icns")) != nil,
-              palette.count == 4,
+              palette.count == 4, FloatingHUDProjectionProfile.loadBundled() != nil,
               let data = try? Data(contentsOf: directory.appendingPathComponent("MenuBarTemplate.png")),
               let menu = NSBitmapImageRep(data: data)
         else { return false }

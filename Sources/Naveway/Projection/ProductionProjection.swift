@@ -1,0 +1,254 @@
+// Window arrangement and pointer retention adapted from the MIT-licensed CodexMeter production HUD.
+import AppKit
+import Combine
+import OrbMotionKit
+import ProjectionMotionKit
+
+@MainActor
+final class ProductionProjection {
+    private let engine: ProjectionAnimationController
+    private let profile: FloatingHUDProjectionProfile
+    private let orbPanel = ProjectionPanel(title: "Naveway projection orb", ignoresMouseEvents: false)
+    private let beamPanel = ProjectionPanel(title: "Projection beam", ignoresMouseEvents: true)
+    private let dashboardPanel = ProjectionPanel(title: "Naveway projection dashboard", ignoresMouseEvents: true)
+    private let backdropPanel = ProjectionPanel(title: "Projection backdrop", ignoresMouseEvents: true)
+    private let input = ProjectionOrbInputView()
+    private let light = ProjectionSceneView(drawsSkeleton: false)
+    private let backdrop = ProjectionBackdropView()
+    private let dashboard: HUDDashboardView
+    private let defaults: UserDefaults
+    private let setSampling: (Bool) -> Void
+    private var subscriptions = Set<AnyCancellable>()
+    private var observers: [(NotificationCenter, NSObjectProtocol)] = []
+    private var pointerTimer: Timer?
+    private var displayed = false
+    private var appHidden = false
+    private var sleeping = false
+    private var expanded = false
+    private var pinned = false
+    private var clickThrough = false
+    private var alwaysReduce = false
+    private var needsSampling = false
+    private var reduceMotion: Bool { alwaysReduce || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    private var suspended: Bool { appHidden || sleeping }
+    private var geometry: FloatingHUDProjectionGeometry?
+    private var placement: ProjectionPlacement?
+    private var orbFrame = CGRect.zero
+    private var dragOrigin: CGRect?
+    private var lastInside = Date.distantPast
+
+    init(provider: ProjectionMetrics, defaults: UserDefaults, setSampling: @escaping (Bool) -> Void) {
+        self.defaults = defaults
+        self.setSampling = setSampling
+        profile = FloatingHUDProjectionProfile.loadBundled() ?? FloatingHUDProjectionProfile()
+        var orb = OrbParameters()
+        orb.diameter = 48
+        orb.haloRadius = 10
+        engine = ProjectionAnimationController(orbParameters: orb, dataProvider: provider,
+            initialSnapshot: provider.sample(modules: Set(HUDModule.allCases), now: Date()))
+        engine.config = profile.projection
+        engine.backdropConfig = profile.backdrop
+        engine.hud.config = profile.hud
+        dashboard = HUDDashboardView(controller: engine)
+        dashboard.interactionEnabled = false
+        input.diameter = orb.diameter
+        let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
+        input.language = chinese ? .simplifiedChinese : .english
+        dashboard.language = chinese ? .simplifiedChinese : .english
+        orbPanel.contentView = input
+        dashboardPanel.contentView = dashboard
+        beamPanel.contentView = light
+        backdropPanel.contentView = backdrop
+        backdropPanel.level = .statusBar
+        backdrop.configure(profile.backdrop)
+        placement = defaults.data(forKey: "projection.placement").flatMap { try? JSONDecoder().decode(ProjectionPlacement.self, from: $0) }
+        input.onHover = { [weak self] inside in
+            guard let self, self.displayed, !self.suspended, !self.clickThrough, self.dragOrigin == nil else { return }
+            if inside { self.lastInside = Date(); self.open(true) }
+        }
+        input.onDrag = { [weak self] offset, ended in self?.drag(offset: offset, ended: ended) }
+        engine.$timeline.sink { [weak self] timeline in self?.render(timeline) }.store(in: &subscriptions)
+        engine.hud.$snapshot.receive(on: RunLoop.main).sink { [weak self] _ in
+            guard let self else { return }
+            self.render(self.engine.timeline)
+        }.store(in: &subscriptions)
+    }
+
+    func start() {
+        guard !displayed else { return }
+        displayed = true
+        appHidden = NSApp.isHidden
+        observe(NotificationCenter.default, NSApplication.didChangeScreenParametersNotification) { $0.reposition() }
+        observe(NotificationCenter.default, NSApplication.didHideNotification) { $0.appHidden = true; $0.updateVisibility() }
+        observe(NotificationCenter.default, NSApplication.didUnhideNotification) { $0.appHidden = false; $0.updateVisibility() }
+        observe(NSWorkspace.shared.notificationCenter, NSWorkspace.willSleepNotification) { $0.sleeping = true; $0.updateVisibility() }
+        observe(NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification) { $0.sleeping = false; $0.updateVisibility() }
+        observe(NSWorkspace.shared.notificationCenter, NSWorkspace.accessibilityDisplayOptionsDidChangeNotification) { $0.updateMotion() }
+        engine.start()
+        reposition()
+        updateVisibility()
+    }
+
+    func stop() {
+        guard displayed else { return }
+        displayed = false
+        pointerTimer?.invalidate()
+        pointerTimer = nil
+        expanded = false
+        setDemand(false)
+        engine.stop()
+        engine.reset()
+        input.clearPointerTracking()
+        for panel in [orbPanel, beamPanel, dashboardPanel, backdropPanel] { panel.orderOut(nil) }
+        for (center, token) in observers { center.removeObserver(token) }
+        observers.removeAll()
+    }
+
+    func configure(pinned: Bool, clickThrough: Bool, reduce: Bool, animate: Bool) {
+        let retained = self.pinned || self.clickThrough
+        self.pinned = pinned
+        self.clickThrough = clickThrough
+        alwaysReduce = reduce
+        orbPanel.ignoresMouseEvents = clickThrough
+        engine.hud.setDecorativeMotion(animate)
+        updateMotion()
+        if displayed {
+            if pinned || clickThrough { open(true) } else if retained { open(false) }
+            updatePointerTimer()
+        }
+    }
+
+    func refresh() { engine.hud.refresh() }
+
+    func move(to screen: NSScreen) {
+        let bounds = screen.visibleFrame
+        let preferred = placement?.frame(on: bounds) ?? initial(on: bounds)
+        save(preferred, on: screen)
+        reposition()
+    }
+
+    private func observe(_ center: NotificationCenter, _ name: Notification.Name,
+                         action: @escaping @MainActor (ProductionProjection) -> Void) {
+        let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in if let self, self.displayed { action(self) } }
+        }
+        observers.append((center, token))
+    }
+
+    private func initial(on bounds: CGRect) -> CGRect {
+        let side = FloatingHUDGeometry.orbSize
+        return FloatingHUDGeometry.snappedOrb(CGRect(x: bounds.maxX - side - 20, y: bounds.midY - side / 2,
+                                                     width: side, height: side), on: bounds)
+    }
+
+    private func reposition() {
+        guard let screen = NSScreen.screens.first(where: { ProjectionPlacement.identifier($0) == placement?.display })
+                ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        arrange(placement?.frame(on: screen.visibleFrame) ?? initial(on: screen.visibleFrame), on: screen)
+    }
+
+    private func arrange(_ frame: CGRect, on screen: NSScreen) {
+        orbFrame = frame
+        let bounds = screen.visibleFrame
+        let next = FloatingHUDProjectionGeometry(orb: frame, visibleFrame: bounds, profile: profile)
+        geometry = next
+        orbPanel.setFrame(frame, display: true)
+        beamPanel.setFrame(bounds, display: true)
+        backdropPanel.setFrame(screen.frame, display: true)
+        dashboardPanel.setFrame(next.dashboardFrame, display: true)
+        dashboard.viewportOrigin = next.viewportOrigin
+        render(engine.timeline)
+    }
+
+    private func save(_ frame: CGRect, on screen: NSScreen) {
+        let next = ProjectionPlacement(display: ProjectionPlacement.identifier(screen), orb: frame, screen: screen.visibleFrame)
+        placement = next
+        if let data = try? JSONEncoder().encode(next) { defaults.set(data, forKey: "projection.placement") }
+    }
+
+    private func drag(offset: CGPoint, ended: Bool) {
+        guard !clickThrough, let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+                ?? orbPanel.screen ?? NSScreen.main else { return }
+        if dragOrigin == nil, ended, abs(offset.x) + abs(offset.y) < 3 { open(true); return }
+        if dragOrigin == nil { dragOrigin = orbFrame; open(false) }
+        guard let origin = dragOrigin else { return }
+        let proposed = origin.offsetBy(dx: offset.x, dy: offset.y)
+        let frame = ended ? FloatingHUDGeometry.snappedOrb(proposed, on: screen.visibleFrame)
+                          : FloatingHUDGeometry.clampedOrb(proposed, on: screen.visibleFrame)
+        arrange(frame, on: screen)
+        if ended { dragOrigin = nil; save(frame, on: screen); if pinned { open(true) } }
+    }
+
+    private func open(_ value: Bool) {
+        guard displayed, !suspended, expanded != value else { return }
+        expanded = value
+        setDemand(value)
+        engine.setReduceMotion(reduceMotion)
+        if reduceMotion { engine.scrub(to: value ? 1 : 0) }
+        else if value { engine.expand() } else { engine.retract() }
+        updatePointerTimer()
+    }
+
+    private func setDemand(_ value: Bool) {
+        guard needsSampling != value else { return }
+        needsSampling = value
+        setSampling(value)
+    }
+
+    private func updatePointerTimer() {
+        pointerTimer?.invalidate()
+        pointerTimer = nil
+        guard displayed, !suspended, expanded, !pinned, !clickThrough else { return }
+        lastInside = Date()
+        let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            if self.geometry?.containsRetentionPoint(NSEvent.mouseLocation) == true { self.lastInside = Date() }
+            else if Date().timeIntervalSince(self.lastInside) >= 0.7 { self.open(false) }
+        }
+        pointerTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func updateMotion() {
+        engine.setReduceMotion(reduceMotion)
+        if reduceMotion, displayed { engine.scrub(to: expanded ? 1 : 0) }
+        render(engine.timeline)
+    }
+
+    private func updateVisibility() {
+        engine.suspend(suspended)
+        if suspended {
+            pointerTimer?.invalidate(); pointerTimer = nil
+            setDemand(false)
+            for panel in [orbPanel, beamPanel, dashboardPanel, backdropPanel] { panel.orderOut(nil) }
+        } else {
+            updateMotion()
+            reposition()
+            orbPanel.orderFrontRegardless()
+            if pinned || clickThrough { open(true) }
+            setDemand(expanded)
+            updatePointerTimer()
+        }
+    }
+
+    private func render(_ timeline: ProjectionTimeline) {
+        guard displayed, !suspended, let geometry else { return }
+        input.orbView.update(parameters: engine.orbParameters, progress: timeline.progress,
+                             ambientTime: timeline.ambientTime, rotorTime: timeline.rotorTime, reducedMotion: reduceMotion)
+        light.render(geometry: geometry.projection, config: engine.config, orb: engine.orbParameters,
+                     timeline: timeline, reducedMotion: reduceMotion, language: dashboard.language)
+        dashboard.render(geometry: geometry.projection, timeline: timeline, reducedMotion: reduceMotion)
+        let opacity = profile.backdrop.opacity(at: timeline.progress)
+        backdropPanel.alphaValue = opacity
+        if opacity > 0 { if !backdropPanel.isVisible { backdropPanel.orderFrontRegardless() } }
+        else { backdropPanel.orderOut(nil) }
+        let beam = timeline.sample.beamExtension > 0
+        let tiles = timeline.progress > 0.35
+        var raised = false
+        if beam { if !beamPanel.isVisible { beamPanel.orderFrontRegardless(); raised = true } }
+        else { beamPanel.orderOut(nil) }
+        if tiles { if !dashboardPanel.isVisible { dashboardPanel.orderFrontRegardless(); raised = true } }
+        else { dashboardPanel.orderOut(nil) }
+        if raised { orbPanel.orderFrontRegardless() }
+    }
+}

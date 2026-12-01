@@ -109,6 +109,7 @@ struct NavewayApplication: App {
             }
             .onAppear {
                 monitor.reconcile()
+                monitor.projection.restore()
                 codexMetrics.start()
                 providerMetrics.start()
                 reminders.start()
@@ -156,6 +157,9 @@ struct NavewayApplication: App {
             Button("Window Set Capture…") { show(WindowSetCaptureWorkspace.sceneID) }
             Button("Audio Recording…") { show(AudioRecordingWorkspace.sceneID) }
             Button("Show Floating Monitor") { monitor.showHUD() }
+            Button(monitor.projection.enabled ? "Hide Projection HUD" : "Show Projection HUD") {
+                monitor.projection.enabled.toggle()
+            }
             Button("About Naveway") { show("about") }
             Button("Quit Naveway") { NSApplication.shared.terminate(nil) }.keyboardShortcut("q")
         } label: {

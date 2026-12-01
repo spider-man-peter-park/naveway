@@ -110,6 +110,9 @@ struct HardwareMetricDetails: View {
                 Spacer()
                 Button("Floating Monitor") { model.showHUD() }
             }
+            Button(model.projection.enabled ? "Hide Projection HUD" : "Show Projection HUD") {
+                model.projection.enabled.toggle()
+            }
         }
         .padding(14)
         .frame(width: 300)

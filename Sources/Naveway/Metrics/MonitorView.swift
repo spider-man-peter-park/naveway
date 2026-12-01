@@ -22,11 +22,12 @@ struct CPUThreshold {
 struct MonitorDemand {
     var page = false
     var hud = false
+    var projection = false
     var menu = false
     var alerts = false
     var paused = false
 
-    var samples: Bool { !paused && (page || hud || menu || alerts) }
+    var samples: Bool { !paused && (page || hud || projection || menu || alerts) }
 }
 
 enum MonitorReadout: String, CaseIterable, Identifiable {
@@ -79,6 +80,13 @@ final class MonitorModel: NSObject, NSWindowDelegate {
     private(set) var history: [Point] = []
     private(set) var alert: String?
     private var demand = MonitorDemand()
+    @ObservationIgnored lazy var projection = ProjectionPreferences(hardware: self, codex: .shared, sources: .shared)
+
+    func setProjectionVisible(_ visible: Bool) {
+        guard demand.projection != visible else { return }
+        demand.projection = visible
+        reconcile()
+    }
     var paused: Bool {
         get { demand.paused }
         set { demand.paused = newValue; reconcile() }
@@ -452,6 +460,7 @@ struct MonitorView: View {
                 Button("Show Floating Monitor", systemImage: "macwindow") { model.showHUD() }
                 MonitorHUDSettings(model: model)
             }
+            ProjectionSettings(settings: model.projection)
             Section {
                 if let date = model.snapshot?.sampledAt {
                     LabeledContent("Last sample", value: date.formatted(date: .omitted, time: .standard))

@@ -21,6 +21,7 @@ final class ProviderMetricsModel {
     private var intervals: [AssistantProvider: Int] = [:]
     private var inserted: Set<AssistantProvider> = []
     private var workspaceVisible = false
+    private var projectionVisible = false
     private let defaults: UserDefaults
     private let readUsage: @Sendable (AssistantProvider) async -> ProviderUsageResult
     @ObservationIgnored private var requests: [AssistantProvider: Task<Void, Never>] = [:]
@@ -60,6 +61,12 @@ final class ProviderMetricsModel {
 
     func setWorkspaceVisible(_ visible: Bool) {
         workspaceVisible = visible
+        start()
+    }
+
+    func setProjectionVisible(_ visible: Bool) {
+        guard projectionVisible != visible else { return }
+        projectionVisible = visible
         start()
     }
 
@@ -103,7 +110,7 @@ final class ProviderMetricsModel {
 
     func start() {
         for provider in Self.supported {
-            let visible = (workspaceVisible && selected == provider) || isInserted(provider)
+            let visible = ((workspaceVisible || projectionVisible) && selected == provider) || isInserted(provider)
             let policy = ProviderRefreshPolicy(provider: provider, optedIn: autoRefresh(provider), visible: visible)
             if policy.permitsRefresh {
                 if workers[provider] == nil {

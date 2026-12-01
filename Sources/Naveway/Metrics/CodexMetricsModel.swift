@@ -82,7 +82,9 @@ final class CodexMetricsModel {
     private let checkpoint: URL?
     private var logMonitor: LogMonitor?
     private var workspaceVisible = false
-    private var hudVisible = false
+    private var simpleHUDVisible = false
+    private var projectionVisible = false
+    private var hudVisible: Bool { simpleHUDVisible || projectionVisible }
     private var sleeping = false
     private var quotaGate = RecoveryRefreshGate(minimumInterval: 60, maximumBackoff: 900)
     private var accountGate = RecoveryRefreshGate(minimumInterval: 300, maximumBackoff: 1_800)
@@ -141,7 +143,13 @@ final class CodexMetricsModel {
     }
 
     func setHUDVisible(_ visible: Bool) {
-        hudVisible = visible
+        simpleHUDVisible = visible
+        start()
+    }
+
+    func setProjectionVisible(_ visible: Bool) {
+        guard projectionVisible != visible else { return }
+        projectionVisible = visible
         start()
     }
 

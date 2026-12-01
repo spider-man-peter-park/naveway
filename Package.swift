@@ -11,8 +11,10 @@ let package = Package(
     ],
     targets: [
         .executableTarget(name: "Naveway", dependencies: [
-            .product(name: "CodexMeterCore", package: "CodexMeter")
-        ]),
+            .product(name: "CodexMeterCore", package: "CodexMeter"),
+            .product(name: "OrbMotionKit", package: "CodexMeter"),
+            .product(name: "ProjectionMotionKit", package: "CodexMeter")
+        ], resources: [.copy("Projection/Resources/ProjectionProfile.json")]),
         .testTarget(name: "NavewayTests", dependencies: ["Naveway"])
     ],
     swiftLanguageModes: [.v5]
