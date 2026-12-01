@@ -7,7 +7,7 @@ struct TranslationComparisonRequest: Equatable, Sendable {
     let targetLanguage: String
 }
 
-struct TranslationComparisonPayload: Equatable, Sendable {
+struct TranslationComparisonPayload: Equatable, Sendable, Codable {
     let text: String
     var detectedSourceLanguage: String? = nil
     var reportedTargetLanguage: String? = nil
@@ -21,7 +21,23 @@ struct TranslationComparisonService: Sendable {
     }
 
     let identity: Identity
-    let translate: @Sendable (TranslationComparisonRequest) async throws -> TranslationComparisonPayload
+    typealias Progress = @Sendable (TranslationComparisonPayload) async -> Void
+    typealias Operation = @Sendable (TranslationComparisonRequest, Progress?) async throws -> TranslationComparisonPayload
+    private let operation: Operation
+
+    init(identity: Identity, translate: @escaping @Sendable (TranslationComparisonRequest) async throws -> TranslationComparisonPayload) {
+        self.identity = identity
+        operation = { request, _ in try await translate(request) }
+    }
+
+    init(identity: Identity, streaming: @escaping Operation) {
+        self.identity = identity
+        operation = streaming
+    }
+
+    func translate(_ request: TranslationComparisonRequest, onProgress: Progress? = nil) async throws -> TranslationComparisonPayload {
+        try await operation(request, onProgress)
+    }
 }
 
 struct TranslationComparisonSelection: Sendable {
@@ -58,6 +74,7 @@ struct TranslationComparisonSelection: Sendable {
 
 struct TranslationComparisonResult: Equatable, Identifiable, Sendable {
     enum Outcome: Equatable, Sendable {
+        case streaming(TranslationComparisonPayload)
         case translated(TranslationComparisonPayload)
         case failed(String)
         case cancelled
@@ -68,6 +85,7 @@ struct TranslationComparisonResult: Equatable, Identifiable, Sendable {
     let outcome: Outcome
 
     var id: String { service.id }
+    var isStreaming: Bool { if case .streaming = outcome { return true }; return false }
 }
 
 enum TranslationComparison {
@@ -78,7 +96,12 @@ enum TranslationComparison {
     ) async -> [TranslationComparisonResult] {
         await withTaskGroup(of: TranslationComparisonResult.self) { group in
             for service in selection.services {
-                group.addTask { await execute(service, request: request) }
+                group.addTask {
+                    await execute(service, request: request) { payload in
+                        guard !Task.isCancelled else { return }
+                        await onResult(.init(service: service.identity, request: request, outcome: .streaming(payload)))
+                    }
+                }
             }
 
             var results: [String: TranslationComparisonResult] = [:]
@@ -92,12 +115,13 @@ enum TranslationComparison {
 
     private static func execute(
         _ service: TranslationComparisonService,
-        request: TranslationComparisonRequest
+        request: TranslationComparisonRequest,
+        onProgress: @escaping TranslationComparisonService.Progress
     ) async -> TranslationComparisonResult {
         let outcome: TranslationComparisonResult.Outcome
         do {
             try Task.checkCancellation()
-            let translation = try await service.translate(request)
+            let translation = try await service.translate(request, onProgress: onProgress)
             try Task.checkCancellation()
             if translation.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 outcome = .failed("The service returned no translated text.")

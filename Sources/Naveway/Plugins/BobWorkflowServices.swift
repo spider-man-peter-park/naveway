@@ -13,13 +13,13 @@ enum BobWorkflowServices {
         try await available(.translate, store: store).map { service in
             let id = service.id
             let version = service.package.info.version
-            return TranslationComparisonService(identity: .init(id: "bob." + id, title: service.package.info.name)) { request in
+            return TranslationComparisonService(identity: .init(id: "bob." + id, title: service.package.info.name)) { request, progress in
                 var job = try await store.runnable(id: id, kind: .translate, version: version)
                 job.text = request.text
                 job.from = request.sourceLanguage ?? "auto"
                 job.to = request.targetLanguage
                 job.detectFrom = detected(request.text, source: request.sourceLanguage)
-                let reply = try await BobPluginRunner.invoke(job, executable: executable)
+                let reply = try await BobPluginRunner.invoke(job, executable: executable, onProgress: progress)
                 guard let text = reply.text else { throw BobPluginFailure("The plugin returned no translation.") }
                 return TranslationComparisonPayload(text: text, detectedSourceLanguage: reply.sourceLanguage ?? job.detectFrom,
                                                     reportedTargetLanguage: reply.targetLanguage, format: reply.format ?? .plain)

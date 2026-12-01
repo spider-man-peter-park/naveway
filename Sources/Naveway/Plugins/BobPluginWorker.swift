@@ -34,7 +34,8 @@ struct BobReply: Codable {
 }
 
 enum BobPluginRunner {
-    static func invoke(_ job: BobJob, timeout: TimeInterval = 60, executable: URL? = Bundle.main.executableURL) async throws -> BobReply {
+    static func invoke(_ job: BobJob, timeout: TimeInterval = 60, executable: URL? = Bundle.main.executableURL,
+                       onProgress: TranslationComparisonService.Progress? = nil) async throws -> BobReply {
         guard job.inspect || job.service.enabled else { throw BobPluginFailure("Enable this plugin before running it.") }
         guard let executable else { throw BobPluginFailure("Cannot find the Naveway plugin worker.") }
         let work = Task.detached(priority: .userInitiated) {
@@ -49,8 +50,12 @@ enum BobPluginRunner {
             let outputHandle = try FileHandle(forWritingTo: output)
             defer { try? inputHandle.close(); try? outputHandle.close() }
             try Task.checkCancellation()
-            let worker = try BobChildProcess.launch(executable: executable, input: inputHandle.fileDescriptor, output: outputHandle.fileDescriptor)
-            let exitStatus = try await worker.wait(timeout: timeout)
+            let progress = onProgress.map { _ in BobProgressFile(directory: folder) }
+            let worker = try BobChildProcess.launch(executable: executable, input: inputHandle.fileDescriptor, output: outputHandle.fileDescriptor,
+                                                    progressDirectory: progress == nil ? nil : folder)
+            let exitStatus = try await worker.wait(timeout: timeout) {
+                if let onProgress, !Task.isCancelled, let value = progress?.take() { await onProgress(value) }
+            }
             try Task.checkCancellation()
             let values = try output.resourceValues(forKeys: [.fileSizeKey])
             guard exitStatus == 0, (values.fileSize ?? 0) < 16 * 1024 * 1024,
@@ -78,12 +83,15 @@ enum BobPluginWorker {
                 bytes.append(chunk)
             }
             let job = try JSONDecoder().decode(BobJob.self, from: bytes)
-            result = try evaluate(job)
+            let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+            let progress = CommandLine.arguments.dropFirst(2).first == "--stream-progress" ? BobProgressFile(directory: directory) : nil
+            result = try evaluate(job, onProgress: progress.map { channel in { channel.publish($0) } })
+            progress?.flush()
         } catch { result = BobReply(error: error.localizedDescription) }
         if let json = try? JSONEncoder().encode(result) { FileHandle.standardOutput.write(json) }
     }
 
-    static func evaluate(_ job: BobJob, protocols: [AnyClass]? = nil) throws -> BobReply {
+    static func evaluate(_ job: BobJob, protocols: [AnyClass]? = nil, onProgress: ((TranslationComparisonPayload) -> Void)? = nil) throws -> BobReply {
         guard let context = JSContext() else { throw BobPluginFailure("JavaScriptCore is unavailable.") }
         var finished: BobReply?
         var exception: String?
@@ -98,8 +106,21 @@ enum BobPluginWorker {
             }
             finished = reply
         }
+        let partial: @convention(block) (String) -> Void = { json in
+            guard let onProgress, finished == nil, !job.inspect, job.service.package.info.category == .translate,
+                  json.utf8.count <= 512 * 1024,
+                  let value = try? JSONDecoder().decode(TranslationComparisonPayload.self, from: Data(json.utf8)) else { return }
+            onProgress(value)
+        }
+        context.setObject(partial, forKeyedSubscript: "__bobPartial" as NSString)
         let http = BobPluginHTTP(hosts: job.inspect ? [] : job.service.hosts, protocols: protocols)
         let send: @convention(block) (String) -> String = { http.request($0) }
+        let stream: @convention(block) (String, JSValue) -> String = { spec, callback in
+            http.request(spec) { bytes, text in
+                callback.call(withArguments: [bytes.base64EncodedString(), text])?.toBool() ?? false
+            }
+        }
+        context.setObject(stream, forKeyedSubscript: "__bobStreamHTTP" as NSString)
         let encode: @convention(block) (String) -> String = { Data($0.utf8).base64EncodedString() }
         let decode: @convention(block) (String) -> String? = {
             guard let data = Data(base64Encoded: $0) else { return nil }

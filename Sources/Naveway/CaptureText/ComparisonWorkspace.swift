@@ -222,6 +222,9 @@ struct ComparisonWorkspace: View {
     @ViewBuilder
     private func resultRow(_ result: TranslationComparisonResult) -> some View {
         switch result.outcome {
+        case .streaming(let payload):
+            HStack { ProgressView().controlSize(.small); Text("Translating…").foregroundStyle(.secondary) }
+            TranslationResultText(text: payload.text, format: payload.format)
         case .translated(let payload):
             if let code = payload.detectedSourceLanguage, result.request.sourceLanguage == nil {
                 Text("Detected: \(languageName(code))").font(.caption).foregroundStyle(.secondary)
@@ -296,7 +299,7 @@ struct ComparisonWorkspace: View {
         } catch {
             if active?.request.id == comparison.request.id {
                 message = error.localizedDescription
-                for service in comparison.identities where results[service.id] == nil {
+                for service in comparison.identities where results[service.id] == nil || results[service.id]?.isStreaming == true {
                     results[service.id] = .init(service: service, request: comparison.request,
                                                 outcome: .failed(error.localizedDescription))
                 }
@@ -311,7 +314,7 @@ struct ComparisonWorkspace: View {
 
     private func cancel() {
         guard let active else { return }
-        for service in active.identities where results[service.id] == nil {
+        for service in active.identities where results[service.id] == nil || results[service.id]?.isStreaming == true {
             results[service.id] = .init(service: service, request: active.request, outcome: .cancelled)
         }
         self.active = nil

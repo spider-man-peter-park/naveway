@@ -110,6 +110,7 @@ struct TranslationWorkspace: View {
     @ViewState private var sourceLanguage: TranslationLanguage?
     @ViewState private var config: TranslationSession.Configuration?
     @ViewState private var submitted: TranslationRequest?
+    @ViewState private var partial: TranslationComparisonPayload?
     @ViewState private var presentation: TranslationPresentation?
     @ViewState private var key = ""
     @ViewState private var message: String?
@@ -158,7 +159,11 @@ struct TranslationWorkspace: View {
                 .disabled(busy)
                 Text("DeepL receives the text when you press Translate.").foregroundStyle(.secondary)
             }
-            if let displayed = presentation?.visible(for: context) {
+            if let partial, let submitted, submitted.context == context {
+                ScrollView { TranslationResultText(text: partial.text, format: partial.format) }
+                    .frame(maxHeight: 135)
+                    .accessibilityLabel("Translation in progress")
+            } else if let displayed = presentation?.visible(for: context) {
                 resultView(displayed).id(displayed.entry.id)
             }
             if let message { Text(message).foregroundStyle(.secondary) }
@@ -241,7 +246,7 @@ struct TranslationWorkspace: View {
             updated.trimRecent(to: recentLimit)
             store(updated)
         }
-        .onDisappear { networkTask?.cancel() }
+        .onDisappear { networkTask?.cancel(); submittedTranslationEnded() }
     }
 
     private var history: TranslationHistory {
@@ -304,6 +309,7 @@ struct TranslationWorkspace: View {
         let request = TranslationRequest(context: context)
         message = nil
         presentation = nil
+        partial = nil
         submitted = request
         if let externalID {
             guard let plugin = plugins.first(where: { $0.identity.id == externalID }) else {
@@ -313,7 +319,12 @@ struct TranslationWorkspace: View {
             networkTask = Task {
                 do {
                     let reply = try await plugin.translate(.init(text: request.context.text,
-                        sourceLanguage: request.context.sourceLanguage?.rawValue, targetLanguage: request.context.target.rawValue))
+                        sourceLanguage: request.context.sourceLanguage?.rawValue, targetLanguage: request.context.target.rawValue)) { update in
+                        await MainActor.run {
+                            guard submitted?.id == request.id, context == request.context else { return }
+                            partial = update
+                        }
+                    }
                     try Task.checkCancellation()
                     complete(reply.text, for: request, detectedSource: reply.detectedSourceLanguage,
                              reportedTarget: reply.reportedTargetLanguage, format: reply.format)
@@ -342,6 +353,7 @@ struct TranslationWorkspace: View {
     }
 
     private func submittedTranslationEnded() {
+        partial = nil
         submitted = nil
         networkTask = nil
     }

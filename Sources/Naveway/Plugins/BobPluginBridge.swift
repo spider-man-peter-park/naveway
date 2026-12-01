@@ -4,6 +4,10 @@ enum BobPluginBridge {
       "use strict";
       const job = JSON.parse(globalThis.__bobInput);
       const finish = globalThis.__bobDone, send = globalThis.__bobHTTP;
+      const sendStream = globalThis.__bobStreamHTTP;
+      delete globalThis.__bobStreamHTTP;
+      const partial = globalThis.__bobPartial;
+      delete globalThis.__bobPartial;
       const builtin = globalThis.__bobBuiltin;
       delete globalThis.__bobBuiltin;
       delete globalThis.__bobInput;
@@ -18,9 +22,10 @@ enum BobPluginBridge {
       globalThis.console = Object.freeze({log() {}, info() {}, warn() {}, error() {}, debug() {}});
       globalThis.$log = Object.freeze({info() {}, warn() {}, error() {}});
       const blob = value => $data.fromBase64(value);
-      function request(params) {
+      function request(params, streaming = false) {
         if (!params || typeof params.url !== "string") throw Error("A URL is required.");
         const spec = {timeout: params.timeout, method: params.method, url: params.url, header: params.header, body: params.body};
+        if (streaming && params.files != null) throw Error("Streaming requests cannot upload multipart files.");
         if (params.files?.length) {
           spec.files = params.files.map(x => {
             if (!$data.isData(x.data)) throw Error("A multipart file requires $data.");
@@ -30,7 +35,15 @@ enum BobPluginBridge {
         if (spec.body && typeof spec.body.toBase64 === "function") {
           spec.bodyBase64 = spec.body.toBase64(); delete spec.body;
         }
-        const response = JSON.parse(send(JSON.stringify(spec)));
+        let callbackError;
+        const encoded = JSON.stringify(spec);
+        const response = JSON.parse(streaming ? sendStream(encoded, (base64,text) => {
+          try {
+            if (typeof params.streamHandler === "function") params.streamHandler({rawData:blob(base64),text});
+            return true;
+          } catch (error) { callbackError = error; return false; }
+        }) : send(encoded));
+        if (callbackError) throw callbackError;
         if (response.base64 !== undefined) {
           response.rawData = blob(response.base64);
           const string = response.rawData.toUTF8();
@@ -41,7 +54,7 @@ enum BobPluginBridge {
         if (typeof params.handler === "function") { params.handler(response); return; }
         return response.error ? Promise.reject(Object.assign(Error(response.error.message),response.error)) : Promise.resolve(response);
       }
-      globalThis.$http = Object.freeze({request, get: p => request({...p, method: "GET"}), post: p => request({...p, method: "POST"})});
+      globalThis.$http = Object.freeze({request: p => request(p), streamRequest: p => request(p,true), get: p => request({...p, method: "GET"}), post: p => request({...p, method: "POST"})});
       const cache = Object.create(null);
       const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
       function resolve(path, parent) {
@@ -147,7 +160,11 @@ enum BobPluginBridge {
         };
         let query;
         if (kind === "translate") query = {text:job.text, originalText:job.text, from:job.from, to:job.to,
-          detectFrom:job.detectFrom, detectTo:job.to, onCompletion:collect, onStream() {}};
+          detectFrom:job.detectFrom, detectTo:job.to, onCompletion:collect, onStream(result) {
+            if (completed) return;
+            const content = translationContent(result);
+            partial(JSON.stringify({...content,detectedSourceLanguage:result.from,reportedTargetLanguage:result.to}));
+          }};
         if (kind === "ocr") query = {image:blob(job.image),from:job.from,detectFrom:job.detectFrom,
           pixelWidth:job.pixelWidth,pixelHeight:job.pixelHeight};
         if (kind === "tts") query = {text:job.text, lang:job.detectFrom};

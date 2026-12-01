@@ -5,7 +5,7 @@ import Foundation
 struct BobChildProcess: Sendable {
     let pid: pid_t
 
-    static func launch(executable: URL, input: Int32, output: Int32) throws -> Self {
+    static func launch(executable: URL, input: Int32, output: Int32, progressDirectory: URL? = nil) throws -> Self {
         func check(_ code: Int32) throws {
             if code != 0 { throw POSIXError(.init(rawValue: code) ?? .EIO) }
         }
@@ -15,6 +15,7 @@ struct BobChildProcess: Sendable {
         try check(posix_spawn_file_actions_adddup2(&actions, input, STDIN_FILENO))
         try check(posix_spawn_file_actions_adddup2(&actions, output, STDOUT_FILENO))
         try check(posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0))
+        if let progressDirectory { try check(posix_spawn_file_actions_addchdir_np(&actions, progressDirectory.path)) }
         var attributes: posix_spawnattr_t?
         try check(posix_spawnattr_init(&attributes))
         defer { posix_spawnattr_destroy(&attributes) }
@@ -22,7 +23,9 @@ struct BobChildProcess: Sendable {
         var pid: pid_t = 0
         try executable.path.withCString { path in
             try "--bob-plugin-worker".withCString { flag in
-                var arguments: [UnsafeMutablePointer<CChar>?] = [UnsafeMutablePointer(mutating: path), UnsafeMutablePointer(mutating: flag), nil]
+                let progress = progressDirectory == nil ? nil : strdup("--stream-progress")
+                defer { free(progress) }
+                var arguments: [UnsafeMutablePointer<CChar>?] = [UnsafeMutablePointer(mutating: path), UnsafeMutablePointer(mutating: flag), progress, nil]
                 var environment: [UnsafeMutablePointer<CChar>?] = [nil]
                 try check(posix_spawn(&pid, path, &actions, &attributes, &arguments, &environment))
             }
@@ -43,14 +46,17 @@ struct BobChildProcess: Sendable {
         }
     }
 
-    func wait(timeout: TimeInterval) async throws -> Int32 {
+    func wait(timeout: TimeInterval, poll: (() async -> Void)? = nil) async throws -> Int32 {
         let clock = ContinuousClock()
         let deadline = clock.now + .seconds(timeout)
         do {
             while true {
                 try Task.checkCancellation()
+                if let poll { await poll() }
                 switch status() {
-                case .exited(let status): return status
+                case .exited(let status):
+                    if let poll { await poll() }
+                    return status
                 case .unavailable(let code): throw POSIXError(.init(rawValue: code) ?? .ECHILD)
                 case .running: break
                 }
