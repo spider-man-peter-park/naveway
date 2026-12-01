@@ -729,31 +729,53 @@ extension BobPluginTests {
 
 extension BobPluginTests {
     @Test func actualWorkerDeclaresItsDeadlineAndOnlyDefaultCallersUseIt() async throws {
-        let js="""
+        let script = """
             function supportLanguages(){return ['en']}
             function pluginTimeoutInterval(){return 95}
-            function translate(q){$timer.schedule({interval:0.8,handler:()=>q.onCompletion({result:{toParagraphs:['finished']}})})}
+            function translate(q){$timer.schedule({interval:0.3,handler:()=>q.onCompletion({result:{toParagraphs:['finished']}})})}
             """
-        let fixture=try Fixture(kind:.translate,script:js)
-        defer {fixture.close()}
-        let job=BobJob(service:try fixture.service(),inspect:false)
-        let folder=fixture.root.appendingPathComponent("worker")
-        try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
-        let input=folder.appendingPathComponent("input"),output=folder.appendingPathComponent("output")
-        try JSONEncoder().encode(job).write(to:input)
-        try Data().write(to:output)
-        let request=try FileHandle(forReadingFrom:input),response=try FileHandle(forWritingTo:output)
-        defer {try? request.close();try? response.close()}
-        let child=try BobChildProcess.launch(executable:fixture.executable,input:request.fileDescriptor,output:response.fileDescriptor,
-                                             progressDirectory:folder,reportsProgress:false)
-        let marker=folder.appendingPathComponent("query-timeout")
-        let status=try await child.wait(timeout:0.5,declaredTimeout:{
-            (try? String(contentsOf:marker,encoding:.utf8)).flatMap(Double.init)
+        let fixture = try Fixture(kind: .translate, script: script)
+        defer { fixture.close() }
+        let job = BobJob(service: try fixture.service(), inspect: false)
+        let payload = try JSONEncoder().encode(job)
+        let folder = fixture.root.appendingPathComponent("worker")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let input = folder.appendingPathComponent("input"), output = folder.appendingPathComponent("output")
+        try payload.write(to: input)
+        try Data().write(to: output)
+        let request = try FileHandle(forReadingFrom: input), response = try FileHandle(forWritingTo: output)
+        defer { try? request.close(); try? response.close() }
+
+        // Verify the real plugin hook independently of how long the executable takes to start.
+        let child = try BobChildProcess.launch(executable: fixture.executable, input: request.fileDescriptor,
+            output: response.fileDescriptor, progressDirectory: folder, reportsProgress: false)
+        try #require(try await child.wait(timeout: 30) == 0)
+        let marker = folder.appendingPathComponent("query-timeout")
+        let declared = try #require(Double(try String(contentsOf: marker, encoding: .utf8)))
+        #expect(declared == 95)
+        #expect(try JSONDecoder().decode(BobReply.self, from: Data(contentsOf: output)).text == "finished")
+
+        // The second worker cannot finish until it gets a request. Keep stdin open through the
+        // first deadline check. Only accepting the real declaration lets it reach the next poll.
+        let gate = Pipe()
+        defer { try? gate.fileHandleForReading.close(); try? gate.fileHandleForWriting.close() }
+        let gated = try BobChildProcess.launch(executable: fixture.executable, input: gate.fileHandleForReading.fileDescriptor,
+            output: FileHandle.nullDevice.fileDescriptor)
+        var polls = 0
+        var handoffError: Error?
+        let result = try await gated.wait(timeout: 0, declaredTimeout: { declared }, poll: {
+            polls += 1
+            guard polls == 2 else { return }
+            do { try gate.fileHandleForWriting.write(contentsOf: payload) } catch { handoffError = error }
+            try? gate.fileHandleForWriting.close()
         })
-        #expect(status==0)
-        #expect(try String(contentsOf:marker,encoding:.utf8)=="95.0")
-        #expect(try JSONDecoder().decode(BobReply.self,from:Data(contentsOf:output)).text=="finished")
-        await #expect(throws:BobPluginFailure.self) {try await BobPluginRunner.invoke(job,timeout:0.07,executable:fixture.executable)}
+        if let handoffError { throw handoffError }
+        #expect(result == 0 && polls >= 2)
+
+        // An explicit caller deadline still wins over the plugin's 95-second declaration.
+        await #expect(throws: BobPluginFailure.self) {
+            try await BobPluginRunner.invoke(job, timeout: 0.07, executable: fixture.executable)
+        }
     }
 
     @Test func olderStoredManifestsKeepTheirAppcastAndMismatchedFeedCannotOfferARelease() async throws {
