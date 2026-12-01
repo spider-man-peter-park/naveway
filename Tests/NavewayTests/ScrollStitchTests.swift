@@ -53,6 +53,26 @@ struct ScrollStitchTests {
         }
     }
 
+    @Test func automaticScrollComparesEveryPixelBeforeReportingNoMovement() throws {
+        let before = try makeImage()
+        let copy = try makeImage()
+        let oneChanged = try makeImage { x, y in
+            if x == 4 && y == 7 { return [255, 255, 255, 255] }
+            return [UInt8(5 * x), UInt8(5 * y), UInt8(x + y), 255]
+        }
+        #expect(try ScrollStitch.samePixels(before, copy))
+        #expect(try !ScrollStitch.samePixels(before, oneChanged))
+    }
+
+    @Test func targetPointUsesQuartzDisplayCoordinatesWithoutRetinaMultiplication() {
+        let region = CGRect(x: 0.2, y: 0.25, width: 0.4, height: 0.5)
+        let left = CGRect(x: -1280, y: -100, width: 1280, height: 800)
+        #expect(AutomaticScrollTarget.point(for: region, displayBounds: left) == CGPoint(x: -768, y: 300))
+        #expect(AutomaticScrollTarget.point(for: CGRect(x: 0.95, y: 0, width: 0.2, height: 1), displayBounds: left) == nil)
+        let a = AutomaticScrollTarget(pid: 4, windowID: 10, point: .zero)
+        #expect(a != AutomaticScrollTarget(pid: 4, windowID: 12, point: .zero))
+    }
+
     private func makeImage(width: Int = 45, height: Int = 45,
                            pixel: (Int, Int) -> [UInt8] = { x, y in [UInt8(5 * x), UInt8(5 * y), UInt8(x + y), 255] }) throws -> CGImage {
         var bytes: [UInt8] = []

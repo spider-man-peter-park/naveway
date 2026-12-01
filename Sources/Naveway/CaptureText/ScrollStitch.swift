@@ -28,6 +28,12 @@ enum ScrollOverlap {
 }
 
 enum ScrollStitch {
+    static func samePixels(_ lhs: CGImage, _ rhs: CGImage) throws -> Bool {
+        guard lhs.width == rhs.width, lhs.height == rhs.height else { return false }
+        try validateFrame(width: lhs.width, height: lhs.height)
+        return try Raster(lhs).matches(Raster(rhs), offset: PanoramaOffset(x: 0, y: 0))
+    }
+
     static func append(combined: CGImage, previous: CGImage, next: CGImage, direction: ScrollDirection) throws -> CGImage {
         guard previous.width == next.width, previous.height == next.height else { throw StitchError.size }
         try validateFrame(width: combined.width, height: combined.height)
