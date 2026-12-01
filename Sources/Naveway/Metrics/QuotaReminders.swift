@@ -63,7 +63,8 @@ final class QuotaReminders {
         worker = nil
         await previous?.value
         if options.recoveryEnabled && !next.recoveryEnabled { engine.resetRecoveryTracking() }
-        let removingCredits = options.creditExpiryEnabled && !next.creditExpiryEnabled
+        let removingCredits = options.creditExpiryEnabled
+            && (!next.creditExpiryEnabled || options.creditLeadTime != next.creditLeadTime)
         options = next
         UserDefaults.standard.set(try? JSONEncoder().encode(next), forKey: Self.optionsKey)
         persistState()
@@ -157,7 +158,16 @@ struct QuotaReminderSettings: View {
                 Text("10%").tag(QuotaAlertThresholds.ten)
                 Text("5%").tag(QuotaAlertThresholds.five)
             }
+            Toggle("5-hour window", isOn: binding(\.fiveHourEnabled))
+            Toggle("7-day window", isOn: binding(\.weeklyEnabled))
             Toggle("Reset credit expiry", isOn: binding(\.creditExpiryEnabled))
+            if reminders.options.creditExpiryEnabled {
+                Picker("Notify before expiry", selection: binding(\.creditLeadTime)) {
+                    Text("Three days and one day").tag(CreditExpiryLeadTime.threeDaysAndOneDay)
+                    Text("Three days").tag(CreditExpiryLeadTime.threeDays)
+                    Text("One day").tag(CreditExpiryLeadTime.oneDay)
+                }
+            }
             if let message = reminders.message { Text(message).foregroundStyle(.secondary) }
         }
         .disabled(reminders.changing)

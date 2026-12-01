@@ -17,7 +17,7 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
     private var stopWhenStarted = false
 
     func start(systemAudio: Bool, microphone: Bool) async {
-        guard phase == .idle || phase == .ready else { return }
+        guard phase == .idle else { return }
         stopWhenStarted = false
         if microphone, AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
             phase = .starting
@@ -94,8 +94,17 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
         guard panel.runModal() == .OK, let destination = panel.url else { return }
         do {
             try FileManager.default.copyItem(at: movie, to: destination)
+            reset()
+            phase = .idle
             message = "Saved \(destination.lastPathComponent)."
         } catch { message = error.localizedDescription }
+    }
+
+    func discard() {
+        guard phase == .ready else { return }
+        reset()
+        phase = .idle
+        message = "Unsaved recording discarded."
     }
 
     nonisolated func recordingOutputDidStartRecording(_ recordingOutput: SCRecordingOutput) {}
@@ -145,6 +154,7 @@ struct RecordingView: View {
     @ObservedObject var recorder: ScreenRecorder
     @ViewState private var systemAudio = false
     @ViewState private var microphone = false
+    @ViewState private var discardPrompt = false
 
     var body: some View {
         HStack {
@@ -153,13 +163,13 @@ struct RecordingView: View {
             Toggle("Microphone", isOn: $microphone)
                 .disabled(recorder.phase != .idle && recorder.phase != .ready)
             switch recorder.phase {
-            case .idle, .ready:
+            case .idle:
                 Button("Record Main Display", systemImage: "record.circle") {
                     Task { await recorder.start(systemAudio: systemAudio, microphone: microphone) }
                 }
-                if recorder.phase == .ready {
-                    Button("Save MP4…", action: recorder.save)
-                }
+            case .ready:
+                Button("Save MP4…", action: recorder.save)
+                Button("Discard…") { discardPrompt = true }
             case .recording:
                 Button("Stop Recording", systemImage: "stop.circle") { Task { await recorder.stop() } }
             case .starting, .finishing:
@@ -167,6 +177,10 @@ struct RecordingView: View {
             }
         }
         .toggleStyle(.checkbox)
+        .confirmationDialog("Discard the unsaved recording?", isPresented: $discardPrompt) {
+            Button("Discard Recording", role: .destructive, action: recorder.discard)
+            Button("Cancel", role: .cancel) {}
+        }
         if !recorder.message.isEmpty { Text(recorder.message).foregroundStyle(.secondary) }
     }
 }

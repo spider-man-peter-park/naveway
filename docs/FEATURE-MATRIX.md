@@ -1,0 +1,56 @@
+# Naveway feature and acceptance matrix
+
+The references set product scope. Current guide pages can describe features from releases newer than the named versions. The workflows below describe Naveway. Native automated tests use generated images, temporary directories or synthetic measurements. The **Mac** and **Account** checks are separate interactive acceptance steps.
+
+## Bob 1.21.3
+
+[Official Bob guide](https://bobtranslate.com/guide/)
+
+| User goal | Current workflow | Acceptance |
+| --- | --- | --- |
+| Translate selected text from another application | Select text, then use the Naveway menu or Option–Shift–T. The system translation panel opens on macOS 14.4 or newer. | **Automated** selection delivery is single-use and changes the OCR revision. **Mac** grant Accessibility and test TextEdit and a browser. Return to OCR & Translate and verify the panel stays closed. Select new text while an OCR task is active and verify the selected text wins. |
+| Translate typed, pasted or screenshot text | Enter text or use Recognize Screen, then Translate. | **Mac** cancel a selection, recognize an image and translate between two supported installed languages. |
+| Read the source and result | Read Aloud and Stop in OCR & Translate. Translation Workspace has the same controls for the result. | **Mac** listen to source and translated text and stop playback. |
+| Configure services and credentials | Translation Workspace offers Apple, DeepL Free and DeepL Pro on macOS 15 or newer. Each DeepL plan has its own Keychain item. | **Mac** verify Apple language downloads. **Account** save a valid key and translate against its plan, then test a rejected key. |
+| History and favorites | Enable local history in Translation Workspace. Favorite a result, filter favorites and reopen a result. | **Automated** retention and deduplication preserve favorites. **Mac** restart and verify history persistence and opt-in behavior. |
+| OCR, QR, repeated and auto-copy OCR | Use Recognize Image or Recognize Screen. Append OCR accumulates captures. Copy OCR Result updates the clipboard. | **Automated** generated text and QR images plus invalid input. **Mac** append and copy two screen selections. |
+| Service and workflow extensions | **Pending** simultaneous service results, additional engines, plugin loading, configurable hotkeys, PopClip/AppleScript/Raycast, Finder-selection OCR, silent background OCR and richer document formatting. | Compare independently against the corresponding guide workflows. |
+
+## Longshot 1.5.3
+
+[Official Longshot feature guide](https://longshot.chitaner.com/blog/allfeatures/)
+
+| User goal | Current workflow | Acceptance |
+| --- | --- | --- |
+| Capture a region, window or full main display | Choose a mode and optional 3- or 5-second delay. Save or copy the PNG. | **Mac** verify each mode, cancellation, delay and denied permissions. A full-display capture with no image reports an error. |
+| Draw annotations and pin a screenshot | Draw, undo and apply rectangles. Pin Image opens a floating image panel. | **Mac** annotate a large image, verify the saved pixels, switch apps and close the pin. |
+| Capture vertically or horizontally scrolling content | Take an initial frame, scroll, then add an equal-size region frame with unique, unchanged overlap. Continue in the same direction. | **Automated** overlap matching, rejection of static or repeated content and synthetic pixel stitching on both axes. **Mac** repeat on a stable scroll view. |
+| Record screen and audio | Record the main display on macOS 15 or newer with optional system audio and microphone tracks. Stop and save MP4 or explicitly discard the temporary recording. | **Mac** grant both permissions, play the saved recording and check each audio option separately. |
+| Measure pixels, pick a color and set a quick action | Annotate → Measure. Pick Screen Color copies sRGB hex. After Capture offers preview, copy PNG or OCR and copy. | **Mac** compare against a known pixel rectangle and color. Exercise each quick action. |
+| Advanced capture and editing | **Pending** automatic scrolling, two-axis panoramas, display and window sets, region history, dedicated screen ruler, window/region video capture, richer annotation tools, text pins and custom action chains. | Use reference examples for multiple displays, moving content and different scroll containers. |
+
+## Tencent Lemon 5.1.13
+
+[Tagged product description](https://github.com/Tencent/lemon-cleaner/tree/v5.1.13)
+
+| User goal | Current workflow | Acceptance |
+| --- | --- | --- |
+| Find large files and exact duplicates | Choose a folder in Storage. Largest Files ranks by logical size. Exact Duplicates groups byte-identical nonempty regular files and reserves one path. | **Automated** generated fixtures cover size totals, links, equal-size mismatches, hard-link aliases, cancellation and identity/mtime verification. **Mac** confirm one move to Trash and restore the file in Finder. |
+| Find similar photos | Storage → Similar Photos groups thumbnails by visual similarity. Open originals and confirm any action one at a time. | **Automated** signature distance checks. **Mac** review resized variations and visually unrelated examples. |
+| Preview uninstall data and leftover paths | Review data from an installed app, a chosen bundle at any path, or a known bundle identifier. Exact user cache, support, preferences and saved-state paths are listed separately. | **Automated** exact path matching and symlink exclusion with a temporary home. **Mac** review a fixture bundle without using the Applications folder. |
+| Review startup items | Apps → Review → User LaunchAgents lists visible per-user plists and opens macOS Login Items settings. | **Mac** verify the expected plist path and the System Settings link. |
+| Review browser cleanup | Apps → Review → Browser Caches lists eligible Safari and Chrome default-profile cache paths. Preview and confirm individual or grouped moves to Trash while the browsers are closed. | **Mac** confirm closed-app checks, exact path display, per-item results and Finder recovery. |
+| Broader maintenance | **Pending** automatic orphan discovery, direct launch management, browser history/cookies and other profiles, Photos library integration, per-app cleanup rules and specialized Lemon modules. | Test each added scope using isolated fixtures and a confirmed restore path. |
+
+## CodexMeter dc5f877
+
+[Pinned usage reference](https://github.com/spider-man-peter-park/CodexMeter/blob/dc5f877/docs/usage.md)
+
+| User goal | Current workflow | Acceptance |
+| --- | --- | --- |
+| See local and account usage | Usage switches between Codex, Cursor and DeepSeek Harness. Existing Codex and Cursor account actions and local readers use CodexMeterCore. | **Account** compare live quota with the relevant signed-in account. **Mac** compare local samples with the upstream client logs. |
+| Show current readings and HUD | Monitor can enable separate CPU, GPU, memory and network items. The floating monitor stays available across apps. | **Automated** sampling demand and pause decisions. **Mac** exercise independent items and HUD, close the last consumer and verify sampling stops. |
+| Inspect trends and details | Open Monitor for two minutes of CPU/GPU/RAM readings. Expand Hardware and Processes for active device and process data. | **Mac** generate a controlled workload and verify readings, process details, pause and resume. |
+| Get a high CPU warning | Enable notifications in Monitor and specify the CPU threshold. Disable the alert to clear its HUD message even during pause. | **Automated** crossing and rearming logic. **Mac** grant notification permission and verify deduplication and HUD clearing. |
+| Get quota, recovery and reset-credit reminders | Enable each option in Codex Account Notifications. Choose active windows, remaining thresholds and expiry lead time. | **Automated** real-snapshot eligibility, recovery deduplication and expiry timing with synthetic account data. **Account** exercise delivery from live Codex reads. |
+| Full metrics settings and parity | **Pending** account/TPS/token menu indicators, appearance presets, source-specific auto-refresh controls, additional per-metric presentation and richer quota/provider details. | Compare with the pinned settings and usage guide. |

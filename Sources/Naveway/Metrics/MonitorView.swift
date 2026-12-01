@@ -86,7 +86,7 @@ final class MonitorModel: NSObject, NSWindowDelegate {
         get { demand.alerts }
         set {
             demand.alerts = newValue
-            UserDefaults.standard.set(newValue, forKey: "monitor.cpuAlerts")
+            UserDefaults.standard.set(newValue, forKey: "monitor.cpuNotifications")
             if !newValue { clearAlert() }
             reconcile()
         }
@@ -108,7 +108,7 @@ final class MonitorModel: NSObject, NSWindowDelegate {
         super.init()
         enabledReadouts = Set(MonitorReadout.allCases.filter { defaults.bool(forKey: $0.preferenceKey) })
         demand.menu = !enabledReadouts.isEmpty
-        demand.alerts = defaults.bool(forKey: "monitor.cpuAlerts")
+        demand.alerts = defaults.bool(forKey: "monitor.cpuNotifications")
     }
 
     func setPageVisible(_ visible: Bool) {
@@ -125,6 +125,10 @@ final class MonitorModel: NSObject, NSWindowDelegate {
         guard demand.samples else {
             sampling?.cancel()
             sampling = nil
+            if !demand.paused, snapshot != nil {
+                snapshot = nil
+                history = []
+            }
             return
         }
         guard sampling == nil else { return }

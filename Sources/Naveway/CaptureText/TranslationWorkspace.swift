@@ -82,15 +82,16 @@ private enum TranslationProviderError: LocalizedError {
 }
 
 private enum TranslationKeychain {
-    private static var query: [String: Any] {
+    private static func query(for provider: TranslationProvider) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Bundle.main.bundleIdentifier ?? "Naveway",
-            kSecAttrAccount as String: "DeepL API"
+            kSecAttrAccount as String: provider.rawValue + " API"
         ]
     }
 
-    static func save(_ key: String) throws {
+    static func save(_ key: String, for provider: TranslationProvider) throws {
+        let query = query(for: provider)
         let value = [kSecValueData as String: Data(key.utf8)]
         var status = SecItemUpdate(query as CFDictionary, value as CFDictionary)
         if status == errSecItemNotFound {
@@ -99,8 +100,8 @@ private enum TranslationKeychain {
         guard status == errSecSuccess else { throw TranslationProviderError.credential(status) }
     }
 
-    static func read() throws -> String {
-        var lookup = query
+    static func read(for provider: TranslationProvider) throws -> String {
+        var lookup = query(for: provider)
         lookup[kSecReturnData as String] = true
         var value: CFTypeRef?
         let status = SecItemCopyMatching(lookup as CFDictionary, &value)
@@ -122,7 +123,7 @@ private struct DeepLRequest: Encodable {
 
     static func translate(_ text: String, language: TranslationLanguage, provider: TranslationProvider) async throws -> String {
         guard let url = URL(string: "https://\(provider.host)/v2/translate") else { throw URLError(.badURL) }
-        let key = try TranslationKeychain.read()
+        let key = try TranslationKeychain.read(for: provider)
         var request = URLRequest(url: url, timeoutInterval: 25)
         request.httpMethod = "POST"
         request.setValue("DeepL-Auth-Key " + key, forHTTPHeaderField: "Authorization")
@@ -175,7 +176,7 @@ struct TranslationWorkspace: View {
                     SecureField("DeepL API key", text: $key)
                     Button("Save Key") {
                         do {
-                            try TranslationKeychain.save(key.trimmingCharacters(in: .whitespacesAndNewlines))
+                            try TranslationKeychain.save(key.trimmingCharacters(in: .whitespacesAndNewlines), for: provider)
                             key = ""
                             message = "Key saved in Keychain."
                         } catch { message = error.localizedDescription }
@@ -240,6 +241,7 @@ struct TranslationWorkspace: View {
                 busy = false
             }
         }
+        .onChange(of: provider) { key = ""; message = nil }
         .onDisappear { networkTask?.cancel() }
     }
 

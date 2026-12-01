@@ -10,15 +10,21 @@ struct CleanupCandidate: Identifiable {
     var id: URL { item.id }
 
     static func appData(bundleID: String, home: URL) -> [Self] {
-        let valid = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
-        guard bundleID.contains("."), bundleID != "..", !bundleID.hasPrefix("."),
-              bundleID.unicodeScalars.allSatisfy({ valid.contains($0) }) else { return [] }
+        guard validBundleID(bundleID) else { return [] }
         return candidates(in: home, specs: [
             ("Library/Caches", bundleID, "Caches", true),
             ("Library/Application Support", bundleID, "Application Support", true),
             ("Library/Preferences", bundleID + ".plist", "Preferences", false),
             ("Library/Saved Application State", bundleID + ".savedState", "Saved State", true)
         ])
+    }
+
+    static func validBundleID(_ value: String) -> Bool {
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count > 1 && parts.allSatisfy { part in
+            !part.isEmpty && part.unicodeScalars.allSatisfy { allowed.contains($0) }
+        }
     }
 
     static func browserCaches(home: URL) -> [Self] {

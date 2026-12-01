@@ -206,18 +206,24 @@ struct AppsView: View {
     @ViewState private var refreshID = 0
     @ViewState private var query = ""
     @ViewState private var bundleError = false
+    @ViewState private var identifierPrompt = false
+    @ViewState private var enteredBundleID = ""
 
     private func chooseBundle() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.applicationBundle]
         panel.treatsFilePackagesAsDirectories = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        guard let identifier = Bundle(url: url)?.bundleIdentifier,
-              identifier != Bundle.main.bundleIdentifier else {
+        openAppData(bundleID: Bundle(url: url)?.bundleIdentifier, name: url.deletingPathExtension().lastPathComponent)
+    }
+
+    private func openAppData(bundleID: String?, name: String) {
+        guard let bundleID, CleanupCandidate.validBundleID(bundleID),
+              bundleID != Bundle.main.bundleIdentifier else {
             bundleError = true
             return
         }
-        cleanup = .app(name: url.deletingPathExtension().lastPathComponent, bundleID: identifier)
+        cleanup = .app(name: name, bundleID: bundleID)
     }
 
     var body: some View {
@@ -227,6 +233,10 @@ struct AppsView: View {
                 Button("Refresh", systemImage: "arrow.clockwise") { refreshID += 1 }
                 Menu("Review") {
                     Button("Choose App Bundle…", action: chooseBundle)
+                    Button("App Data by Bundle Identifier…") {
+                        enteredBundleID = ""
+                        identifierPrompt = true
+                    }
                     Button("Browser Caches") { cleanup = .browser }
                     Button("User LaunchAgents") { cleanup = .launchAgents }
                 }.fixedSize()
@@ -240,9 +250,10 @@ struct AppsView: View {
                         }
                         Spacer()
                         Text(app.version).foregroundStyle(.secondary)
-                        if !app.systemApp, app.file.url.path != Bundle.main.bundlePath,
-                           let bundleID = Bundle(url: app.file.url)?.bundleIdentifier {
-                            Button("App Data…") { cleanup = .app(name: app.name, bundleID: bundleID) }
+                        if !app.systemApp, app.file.url.path != Bundle.main.bundlePath {
+                            Button("App Data…") {
+                                openAppData(bundleID: Bundle(url: app.file.url)?.bundleIdentifier, name: app.name)
+                            }
                         }
                         ItemActions(item: app.file, root: app.root, isApp: true,
                                     canTrash: !app.systemApp && app.file.url.path != Bundle.main.bundlePath) {
@@ -253,6 +264,16 @@ struct AppsView: View {
             } else { ProgressView("Reading applications…") }
         }
         .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .alert("App Data by Bundle Identifier", isPresented: $identifierPrompt) {
+            TextField("com.example.app", text: $enteredBundleID)
+            Button("Preview") {
+                let identifier = enteredBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+                openAppData(bundleID: identifier, name: identifier)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Enter the bundle identifier of an installed or previously removed application.")
+        }
         .alert("Choose another application", isPresented: $bundleError) {
             Button("OK") {}
         } message: {
