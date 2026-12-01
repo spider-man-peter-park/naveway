@@ -7,6 +7,7 @@ import JavaScriptCore
 struct BobJob: Codable {
     let service: BobService
     let inspect: Bool
+    var validate: Bool?
     var text = ""
     var from = "auto"
     var to = "en"
@@ -18,11 +19,25 @@ struct BobJob: Codable {
     var store: BobPluginStore?
 
     enum CodingKeys: String, CodingKey {
-        case service, inspect, text, from, to, detectFrom, image, pixelWidth, pixelHeight, sessionOptions
+        case service, inspect, validate, text, from, to, detectFrom, image, pixelWidth, pixelHeight, sessionOptions
+    }
+}
+
+struct BobValidation: Codable {
+    let passed: Bool
+    var message: String?
+    var troubleshootingLink: String?
+    var helpURL: URL? {
+        guard let value = troubleshootingLink, let url = URL(string:value), url.scheme?.lowercased() == "https",
+              url.host != nil, url.user == nil, url.password == nil else { return nil }
+        return url
     }
 }
 
 struct BobReply: Codable {
+    var hasValidation: Bool?
+    var declaredTimeout: Double?
+    var validation: BobValidation?
     var languages: [String]?
     var text: String?
     var format: TranslationContentFormat?
@@ -35,9 +50,9 @@ struct BobReply: Codable {
 }
 
 enum BobPluginRunner {
-    static func invoke(_ job: BobJob, timeout: TimeInterval = 60, executable: URL? = Bundle.main.executableURL,
+    static func invoke(_ job: BobJob, timeout: TimeInterval? = nil, executable: URL? = Bundle.main.executableURL,
                        onProgress: TranslationComparisonService.Progress? = nil) async throws -> BobReply {
-        guard job.inspect || job.service.enabled else { throw BobPluginFailure("Enable this plugin before running it.") }
+        guard job.inspect || job.validate == true || job.service.enabled else { throw BobPluginFailure("Enable this plugin before running it.") }
         guard let executable else { throw BobPluginFailure("Cannot find the Naveway plugin worker.") }
         let work = Task.detached(priority: .userInitiated) {
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -54,7 +69,12 @@ enum BobPluginRunner {
             let progress = onProgress.map { _ in BobProgressFile(directory: folder) }
             let worker = try BobChildProcess.launch(executable: executable, input: inputHandle.fileDescriptor, output: outputHandle.fileDescriptor,
                                                     progressDirectory: folder, reportsProgress: progress != nil)
-            let exitStatus = try await worker.wait(timeout: timeout, onStop: {
+            let declared = folder.appendingPathComponent("query-timeout")
+            let canChangeDeadline = timeout == nil && !job.inspect && job.validate != true
+            let exitStatus = try await worker.wait(timeout: timeout ?? 60, declaredTimeout: canChangeDeadline ? {
+                guard let data = try? Data(contentsOf:declared), data.count <= 32 else { return nil }
+                return Double(String(decoding:data,as:UTF8.self))
+            } : nil, onStop: {
                 _ = FileManager.default.createFile(atPath:folder.appendingPathComponent("cancelled").path,contents:nil)
             }) {
                 if let onProgress, !Task.isCancelled, let value = progress?.take() { await onProgress(value) }
@@ -66,7 +86,7 @@ enum BobPluginRunner {
                 throw BobPluginFailure("The plugin worker stopped without returning a valid response.")
             }
             if let error = result.error { throw BobPluginFailure(error) }
-            if let files = result.privateFiles, !job.inspect, let store = job.store {
+            if let files = result.privateFiles, !job.inspect, job.validate != true, let store = job.store {
                 try await store.savePrivateFiles(files, for: job.service)
             }
             return result
@@ -92,6 +112,9 @@ enum BobPluginWorker {
             let marker = directory.appendingPathComponent("cancelled")
             result = try evaluate(job, cancelled: {
                 (mode == "--stream-progress" || mode == "--job-lifecycle") && FileManager.default.fileExists(atPath:marker.path)
+            }, onTimeout: { seconds in
+                guard mode == "--stream-progress" || mode == "--job-lifecycle" else { return }
+                try? Data(String(seconds).utf8).write(to:directory.appendingPathComponent("query-timeout"),options:.atomic)
             }, onProgress: progress.map { channel in { channel.publish($0) } })
             progress?.flush()
         } catch { result = BobReply(error: error.localizedDescription) }
@@ -99,7 +122,7 @@ enum BobPluginWorker {
     }
 
     static func evaluate(_ job: BobJob, protocols: [AnyClass]? = nil, socketConnect: BobWebSockets.Connect? = nil,
-                         cancelled: @escaping () -> Bool = { false }, onProgress: ((TranslationComparisonPayload) -> Void)? = nil) throws -> BobReply {
+                         cancelled: @escaping () -> Bool = { false }, onTimeout: ((Double) -> Void)? = nil, onProgress: ((TranslationComparisonPayload) -> Void)? = nil) throws -> BobReply {
         guard let context = JSContext() else { throw BobPluginFailure("JavaScriptCore is unavailable.") }
         var finished: BobReply?
         var exception: String?
@@ -121,6 +144,10 @@ enum BobPluginWorker {
             onProgress(value)
         }
         context.setObject(partial, forKeyedSubscript: "__bobPartial" as NSString)
+        let deadline: @convention(block) (Double) -> Void = { value in
+            if value.isFinite, (30...300).contains(value), !job.inspect, job.validate != true { onTimeout?(value) }
+        }
+        context.setObject(deadline,forKeyedSubscript:"__bobDeadline" as NSString)
         let http = BobPluginHTTP(hosts: job.inspect ? [] : job.service.hosts, protocols: protocols)
         let send: @convention(block) (String, JSValue) -> String = { spec, check in
             http.request(spec, cancelled: { check.call(withArguments:[])?.toBool() ?? false })
@@ -173,7 +200,7 @@ enum BobPluginWorker {
         }
         if let exception { throw BobPluginFailure(String(exception.prefix(800))) }
         guard var finished else { throw BobPluginFailure("The plugin did not finish.") }
-        if files.changed, finished.error == nil { finished.privateFiles = files.state }
+        if files.changed, job.validate != true, finished.error == nil { finished.privateFiles = files.state }
         return finished
     }
 }

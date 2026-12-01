@@ -24,6 +24,7 @@ struct BobPluginManifest: Codable {
     let category: BobPluginKind
     let options: [BobPluginOption]?
     let minBobVersion: String?
+    var appcast: String? = nil
 }
 
 struct BobPluginPackage: Codable, Identifiable {
@@ -40,6 +41,8 @@ struct BobService: Codable, Identifiable {
     var enabled = false
     var options: [String: String] = [:]
     var hosts: [String] = []
+    var updateHosts: [String]?
+    var downloadHosts: Set<String> { Set(hosts + (updateHosts ?? [])) }
     var credentialsAccount: String?
     var installationID: UUID?
     var privateFiles: BobPrivateFiles?
@@ -53,6 +56,14 @@ struct BobPluginFailure: LocalizedError {
 
 enum BobPluginArchive {
     private static let scriptLimit = 2 * 1024 * 1024
+
+    static func validVersion(_ version: String) -> Bool {
+        version.utf8.count <= 96 && version.range(of: #"^[a-z0-9]+(\.[a-z0-9]+)*$"#, options:.regularExpression) != nil
+    }
+
+    static func supports(_ minimum: String) -> Bool {
+        validVersion(minimum) && minimum.compare("1.21.3",options:.numeric) != .orderedDescending
+    }
 
     static func read(_ url: URL) throws -> BobPluginPackage {
         let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
@@ -82,10 +93,10 @@ enum BobPluginArchive {
         let manifest = try JSONDecoder().decode(BobPluginManifest.self, from: manifestData)
         guard manifest.identifier.range(of: #"^[a-z0-9]+(\.[a-z0-9]+)*$"#, options: .regularExpression) != nil,
               !manifest.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              manifest.version.range(of: #"^[a-z0-9]+(\.[a-z0-9]+)*$"#, options: .regularExpression) != nil else {
+              validVersion(manifest.version) else {
             throw BobPluginFailure("Invalid plugin identifier, name or version.")
         }
-        if let minimum = manifest.minBobVersion, minimum.compare("1.21.3", options: .numeric) == .orderedDescending {
+        if let minimum = manifest.minBobVersion, !supports(minimum) {
             throw BobPluginFailure("The plugin requires Bob API \(minimum). This host targets 1.21.3.")
         }
         let options = manifest.options ?? []
@@ -186,6 +197,11 @@ actor BobPluginStore {
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
     }
 
+    func installNew(_ package: BobPluginPackage) throws {
+        guard try !list().contains(where:{ $0.id == package.id }) else { throw BobPluginFailure("This plugin is already installed. Reopen it to review the update.") }
+        try install(package)
+    }
+
     func install(_ package: BobPluginPackage) throws {
         let previous = try list()
         var items = previous
@@ -202,6 +218,68 @@ actor BobPluginStore {
         } else { items.append(BobService(package: package, installationID: UUID())) }
         try commit(items, previous: previous, retiring: retiring)
         session[package.id] = nil
+    }
+
+    func setUpdateHost(_ url:URL, allowed:Bool, for expected:BobService) throws {
+        let valid = try BobPluginUpdates.validSource(url)
+        guard let host = valid.host?.lowercased() else { throw BobPluginFailure("Invalid update hostname.") }
+        var services = try list()
+        guard let i = services.firstIndex(where: { $0.id == expected.id && $0.installationID == expected.installationID &&
+            $0.package.info.version == expected.package.info.version }) else { throw BobPluginFailure("The plugin changed. Reopen its settings.") }
+        var grants = Set(services[i].updateHosts ?? [])
+        if allowed { grants.insert(host) } else { grants.remove(host) }
+        services[i].updateHosts = grants.sorted()
+        try save(services)
+    }
+
+    func apply(_ review:BobUpdateReview, confirmScopeChanges:Bool) throws {
+        try Task.checkCancellation()
+        let previous = try list()
+        var items = previous
+        guard let i = items.firstIndex(where:{ $0.id == review.installed.id }) else { throw BobPluginFailure("The plugin was removed.") }
+        let old = items[i], next = review.package
+        guard old.installationID == review.installed.installationID, old.package.info.version == review.installed.package.info.version,
+              old.downloadHosts == review.installed.downloadHosts, old.hosts == review.installed.hosts,
+              old.id == next.id, old.package.info.category == next.info.category,
+              next.info.version.compare(old.package.info.version,options:.numeric) == .orderedDescending else {
+            throw BobPluginFailure("The plugin or its grants changed. Check the update again.")
+        }
+        guard review.changes.isEmpty || confirmScopeChanges else { throw BobPluginFailure("Review and approve the private-option or update-source changes.") }
+        let oldFields = Dictionary(uniqueKeysWithValues:(old.package.info.options ?? []).map { ($0.id,$0) })
+        let fields = next.info.options ?? []
+        let reusablePublic = fields.filter { !$0.secret && oldFields[$0.id]?.secret == false && oldFields[$0.id]?.type == $0.type }
+        var updated = BobService(package:next,enabled:old.enabled,hosts:old.hosts,updateHosts:old.updateHosts,
+                                 credentialsAccount:old.credentialsAccount,installationID:UUID(),privateFiles:old.privateFiles)
+        for field in reusablePublic {
+            if let value = old.options[field.id], field.type != "menu" || field.menuValues?.contains(where:{ $0.value == value }) == true {
+                updated.options[field.id] = value
+            }
+        }
+        let oldSecrets = Set((old.package.info.options ?? []).filter(\.secret).map(\.id))
+        let preserved = Set(fields.filter { $0.secret && oldFields[$0.id]?.secret == true && oldFields[$0.id]?.title == $0.title }.map(\.id))
+        if preserved == oldSecrets {
+            items[i] = updated
+            try commit(items,previous:previous,retiring:nil)
+        } else {
+            let values = try credentials(id:old.id,version:old.package.info.version).filter { preserved.contains($0.key) }
+            let newAccount = old.credentialsAccount != nil && !values.isEmpty ? UUID().uuidString : nil
+            if let newAccount { try vault.save(values,account:newAccount) }
+            updated.credentialsAccount = newAccount
+            items[i] = updated
+            do { try commit(items,previous:previous,retiring:old.credentialsAccount) }
+            catch { if let newAccount { try? vault.remove(account:newAccount) }; throw error }
+            session[old.id] = newAccount == nil ? values : nil
+        }
+    }
+
+    func validationJob(id:String,version:String) throws -> BobJob {
+        guard let service = try list().first(where:{ $0.id == id && $0.package.info.version == version }) else {
+            throw BobPluginFailure("The plugin changed. Reopen its settings.")
+        }
+        var job = BobJob(service:service,inspect:false)
+        job.validate = true
+        job.sessionOptions = try credentials(id:id,version:version)
+        return job
     }
 
     func savePrivateFiles(_ files: BobPrivateFiles, for start: BobService) throws {

@@ -9,6 +9,7 @@ struct BobPluginsWorkspace: View {
     @ViewState private var services: [BobService] = []
     @ViewState private var selection: String?
     @ViewState private var candidate: BobPluginPackage?
+    @ViewState private var localReview: BobUpdateReview?
     @ViewState private var remove: BobService?
     @ViewState private var message = ""
     @ViewState private var loading = false
@@ -52,7 +53,7 @@ struct BobPluginsWorkspace: View {
             Button("Install") {
                 Task {
                     do {
-                        try await BobPluginStore.shared.install(package)
+                        try await BobPluginStore.shared.installNew(package)
                         selection = package.id
                         await reload()
                         message = "Installed. Enable the service in its settings."
@@ -60,7 +61,10 @@ struct BobPluginsWorkspace: View {
                 }
             }
             Button("Cancel", role: .cancel) {}
-        } message: { package in Text("\(package.id) · \(package.info.version)\nNew and updated plugins start disabled with no network access.") }
+        } message: { package in Text("\(package.id) · \(package.info.version)\nNew plugins start disabled with no network access.") }
+        .sheet(item:$localReview) { update in
+            BobUpdateReviewView(review:update) { selection=update.package.id; await reload() }
+        }
         .confirmationDialog("Remove plugin?", isPresented: Binding(get: { remove != nil }, set: { if !$0 { remove = nil } }), presenting: remove) { service in
             Button("Remove", role: .destructive) {
                 Task {
@@ -94,7 +98,13 @@ struct BobPluginsWorkspace: View {
             do {
                 let package = try await Task.detached(priority: .userInitiated) { try BobPluginArchive.read(url) }.value
                 _ = try await BobPluginRunner.invoke(BobJob(service: BobService(package: package), inspect: true), timeout: 8)
-                candidate = package
+                if let old = try await BobPluginStore.shared.list().first(where:{ $0.id == package.id }) {
+                    guard old.package.info.category == package.info.category,
+                          package.info.version.compare(old.package.info.version,options:.numeric) == .orderedDescending else {
+                        throw BobPluginFailure("Choose a newer version of this plugin in the same category.")
+                    }
+                    localReview=BobUpdateReview(installed:old,package:package,source:url.lastPathComponent)
+                } else { candidate = package }
             } catch { message = error.localizedDescription }
         }
     }
@@ -106,6 +116,9 @@ private struct BobServiceView: View {
     let remove: () -> Void
     @ViewState private var enabled = false
     @ViewState private var rememberSecrets = false
+    @ViewState private var hasValidation = false
+    @ViewState private var validation: BobValidation?
+    @ViewState private var savedOptions: [String:String] = [:]
     @ViewState private var credentialsLoaded = false
     @ViewState private var options: [String: String] = [:]
     @ViewState private var hosts = ""
@@ -156,12 +169,33 @@ private struct BobServiceView: View {
                                                                       options: options, hosts: hosts.components(separatedBy: ","),
                                                                       rememberSecrets: rememberSecrets)
                             await didSave()
+                            savedOptions = options
+                            validation = nil
                             status = "Settings saved."
                         } catch { status = error.localizedDescription }
                     }
                 }
                 Button("Remove…", role: .destructive, action: remove)
             }.disabled(task != nil || !credentialsLoaded)
+            if hasValidation {
+                Button("Validate Saved Settings") {
+                    validation=nil
+                    task=Task {
+                        defer { task=nil }
+                        do {
+                            let job=try await BobPluginStore.shared.validationJob(id:service.id,version:service.package.info.version)
+                            let reply=try await BobPluginRunner.invoke(job,timeout:30)
+                            try Task.checkCancellation()
+                            validation=reply.validation
+                        } catch { status=error.localizedDescription }
+                    }
+                }.disabled(task != nil || !credentialsLoaded || hasUnsavedSettings)
+                if let validation {
+                    Text(validation.passed ? "Validation passed." : validation.message ?? "The plugin reported that validation failed.")
+                    if let url=validation.helpURL { Link("Troubleshooting",destination:url) }
+                }
+            }
+            BobPluginUpdateView(service:service,didSave:didSave).disabled(task != nil || !credentialsLoaded || hasUnsavedSettings)
             Divider()
             if service.package.info.category == .ocr {
                 Button(imageURL?.lastPathComponent ?? "Choose Image…") {
@@ -203,8 +237,10 @@ private struct BobServiceView: View {
             do {
                 let privateOptions = try await BobPluginStore.shared.credentials(id: service.id, version: service.package.info.version)
                 options.merge(privateOptions) { _, current in current }
+                savedOptions = options
                 credentialsLoaded = true
                 let reply = try await BobPluginRunner.invoke(BobJob(service: service, inspect: true), timeout: 8)
+                hasValidation = reply.hasValidation ?? false
                 languages = reply.languages ?? []
                 let concrete = languages.filter { $0 != "auto" }
                 target = concrete.first(where: { $0 == "en" }) ?? concrete.first ?? "en"
@@ -212,6 +248,14 @@ private struct BobServiceView: View {
             } catch { status = error.localizedDescription }
         }
         .onDisappear { task?.cancel(); player?.stop() }
+    }
+
+    private var hasUnsavedSettings: Bool {
+        let savedHosts = Set(hosts.split(separator:",").map { $0.trimmingCharacters(in:.whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+        return options != savedOptions || enabled != service.enabled || savedHosts != Set(service.hosts) ||
+            (rememberSecrets && service.credentialsAccount == nil && options.contains(where: { key, value in
+                !value.isEmpty && (service.package.info.options ?? []).contains { $0.id == key && $0.secret }
+            })) || (!rememberSecrets && service.credentialsAccount != nil)
     }
 
     private func run() {

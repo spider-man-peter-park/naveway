@@ -7,6 +7,7 @@ enum BobPluginBridge {
       const lifecycle=globalThis.__bobQueryLifecycle; delete globalThis.__bobQueryLifecycle;
       const sendStream = globalThis.__bobStreamHTTP;
       delete globalThis.__bobStreamHTTP;
+      const setDeadline=globalThis.__bobDeadline; delete globalThis.__bobDeadline;
       const partial = globalThis.__bobPartial;
       delete globalThis.__bobPartial;
       const builtin = globalThis.__bobBuiltin;
@@ -79,7 +80,7 @@ enum BobPluginBridge {
       function load(name) {
         if (own(cache,name)) return cache[name].exports;
         const mod = {exports: {}}; cache[name] = mod;
-        const entries = ["supportLanguages", "translate", "ocr", "tts"];
+        const entries = ["supportLanguages", "translate", "ocr", "tts", "pluginValidate", "pluginTimeoutInterval"];
         const capture = entries.map(k => k+":(typeof "+k+"==='function'?"+k+":undefined)").join(",");
         const entry = new Function("module","exports","require","__filename","__dirname", scripts[name]+"\n;return {"+capture+"};");
         const requireModule = path => {
@@ -108,7 +109,24 @@ enum BobPluginBridge {
         const languages = api.supportLanguages();
         if (!Array.isArray(languages) || !languages.length || !languages.every(x => typeof x === "string" && x.length <= 32))
           throw Error("Invalid supported language list.");
-        if (job.inspect) { reply({languages}); return; }
+        const hasValidation=typeof api.pluginValidate==="function";
+        let declaredTimeout=60;
+        if (typeof api.pluginTimeoutInterval==="function") {
+          try { const seconds=api.pluginTimeoutInterval(); if(Number.isFinite(seconds)) declaredTimeout=Math.max(30,Math.min(300,seconds)); } catch(_) {}
+        }
+        if (job.inspect) { reply({languages,hasValidation,declaredTimeout}); return; }
+        if (job.validate) {
+          if (!hasValidation) throw Error("This plugin has no validation hook.");
+          const p=api.pluginValidate(value=>{
+            if(!value || typeof value.result!=="boolean") {fail("The plugin returned an invalid validation result.");return;}
+            const error=value.error || {};
+            reply({validation:{passed:value.result && !value.error,message:typeof error.message==="string"?error.message.slice(0,1200):undefined,
+               troubleshootingLink:typeof error.troubleshootingLink==="string"?error.troubleshootingLink.slice(0,2048):undefined}});
+          });
+          if(p && typeof p.catch==="function") p.catch(fail);
+          return;
+        }
+        setDeadline(declaredTimeout);
         const known = code => code === "auto" || languages.includes(code);
         const expected = kind === "translate" ? [job.from,job.to] : [kind === "tts" ? job.detectFrom : job.from];
         if (!expected.every(known)) throw Error("Unsupported input or output language.");

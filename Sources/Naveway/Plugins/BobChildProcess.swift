@@ -46,12 +46,18 @@ struct BobChildProcess: Sendable {
         }
     }
 
-    func wait(timeout: TimeInterval, onStop: (() -> Void)? = nil, poll: (() async -> Void)? = nil) async throws -> Int32 {
+    func wait(timeout: TimeInterval, declaredTimeout: (() -> TimeInterval?)? = nil, onStop: (() -> Void)? = nil, poll: (() async -> Void)? = nil) async throws -> Int32 {
         let clock = ContinuousClock()
-        let deadline = clock.now + .seconds(timeout)
+        let start = clock.now
+        var deadline = start + .seconds(timeout)
+        var awaitingDeclaration = declaredTimeout != nil
         do {
             while true {
                 try Task.checkCancellation()
+                if awaitingDeclaration, let value = declaredTimeout?(), value.isFinite, (30...300).contains(value) {
+                    deadline = start + .seconds(value)
+                    awaitingDeclaration = false
+                }
                 if let poll { await poll() }
                 switch status() {
                 case .exited(let status):
