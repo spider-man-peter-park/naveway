@@ -1,3 +1,5 @@
+import ApplicationServices
+import CodexMeterCore
 import SwiftUI
 
 @main
@@ -37,6 +39,10 @@ enum ToolPage: String, CaseIterable, Identifiable {
 
 struct NavewayApplication: App {
     @ViewState private var selection: ToolPage? = .capture
+    @State private var monitor = MonitorModel()
+    @AppStorage("monitor.menuCPU") private var menuCPU = false
+    @State private var selectionRequest: SelectionRequest?
+    @State private var selectionMessage: String?
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
@@ -60,11 +66,11 @@ struct NavewayApplication: App {
             } detail: {
                 switch selection {
                 case .capture: CaptureView()
-                case .text: TextToolsView()
+                case .text: TextToolsView(request: selectionRequest, selectionMessage: selectionMessage)
                 case .apps: AppsView()
                 case .storage: StorageView()
                 case .usage: UsageView()
-                case .monitor: MonitorView()
+                case .monitor: MonitorView(model: monitor)
                 case nil: ContentUnavailableView("Choose a tool", systemImage: "sidebar.left")
                 }
             }
@@ -80,15 +86,40 @@ struct NavewayApplication: App {
             .windowResizability(.contentSize)
 
         MenuBarExtra {
+            Button("Translate Selected Text", systemImage: "character.cursor.ibeam", action: translateSelection)
+            Divider()
             ForEach(ToolPage.allCases) { page in
                 Button { selection = page; show("workspace") } label: { Label(page.rawValue, systemImage: page.icon) }
             }
             Divider()
+            Button("Show Floating Monitor") { monitor.showHUD() }
             Button("About Naveway") { show("about") }
             Button("Quit Naveway") { NSApplication.shared.terminate(nil) }.keyboardShortcut("q")
         } label: {
-            Image(nsImage: Brand.template("MenuBarTemplate", points: 18)).accessibilityLabel(Brand.name)
+            HStack(spacing: 4) {
+                Image(nsImage: Brand.template("MenuBarTemplate", points: 18)).accessibilityLabel(Brand.name)
+                if menuCPU {
+                    Text(monitor.paused ? "CPU paused" : "CPU " + SystemMetricsFormatter.percent(monitor.snapshot?.cpuUsagePercent))
+                        .monospacedDigit()
+                }
+            }
+            .task { await monitor.run() }
         }
+    }
+
+    private func translateSelection() {
+        let trusted = AXIsProcessTrusted()
+        if !trusted {
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+            _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
+        }
+        selectionRequest = SelectedText.read().map { SelectionRequest(text: $0) }
+        selectionMessage = selectionRequest == nil
+            ? (trusted ? "Select text in an app that exposes its selection to Accessibility."
+                       : "Allow Naveway in System Settings → Privacy & Security → Accessibility, then try again.")
+            : nil
+        selection = .text
+        show("workspace")
     }
 
     private func rows(_ pages: [ToolPage]) -> some View {

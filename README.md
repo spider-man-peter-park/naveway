@@ -48,16 +48,23 @@ The menu-bar mark opens any tool directly. The app requests screen-recording acc
 
 | Module | Available in this build |
 | --- | --- |
-| Capture | Select a screen region, preview it, save a PNG, or recognize and translate the captured text. |
-| OCR & Translate | Recognize text in an image on device using Apple Vision. Type or paste text and open the macOS translation panel. |
+| Capture | Capture a region, window or main display. Annotate, pin, copy, save or recognize text from the preview. |
+| OCR & Translate | Recognize text in an image on device using Apple Vision. Translate typed, pasted or selected text with macOS, read text aloud and append OCR results. |
 | Apps | Search the applications in the top level of the standard Applications folders, check versions, and reveal bundles in Finder. Eligible applications can be moved to Trash after confirmation. |
-| Storage | Choose a folder, see its total logical file size, and inspect up to 100 of its largest visible files. Reveal a result in Finder or confirm a move to Trash. |
+| Storage | Choose a folder, see its total logical file size, and inspect up to 100 of its largest visible files or group exact duplicates. Reveal a result in Finder or confirm a move to Trash. |
 | Usage | Inspect Codex local token estimates, response speed and recorded limits, DeepSeek Harness local session totals, or explicitly request Codex or Cursor account usage. |
-| Monitor | Sample CPU, GPU, memory and network throughput while the page is open. Available readings depend on the machine. |
+| Monitor | Sample CPU, GPU, memory and network throughput, view a CPU chart and configure a CPU readout and threshold. Available readings depend on the machine. |
 
 ## Product scope
 
-The starting points are Bob (translation and OCR), Longshot (capture), Tencent Lemon (Mac maintenance) and CodexMeter (AI usage and system metrics). The first build covers a practical workflow from each. Planned extensions include selection translation and speech, scrolling capture, annotation, desktop pinning and recording, duplicate and similar-file discovery, app leftovers, login items, and configurable monitoring alerts. See the [brand and product specification](docs/BRAND.md) for the long-term direction.
+The table records independently implemented Naveway workflows against the named reference versions. Use the app paths in the middle column to verify behavior on macOS. The upstream guides describe broader feature sets and may reflect newer versions.
+
+| Reference | Naveway workflow and verification | Remaining coverage |
+| --- | --- | --- |
+| [Bob 1.21.3](https://bobtranslate.com/guide/) | Menu bar → Translate Selected Text reads the current selection, opens OCR & Translate and presents the Apple translation panel. Read Aloud speaks the editor text. Recognize Image → Append OCR accumulates results from separately selected images. Verify Accessibility, language downloads, speech output and OCR on a Mac. | Global shortcuts, result speech, persistent history and favorites, multiple configurable services and keys, plugins and integrations, QR, silent and continuous screenshot OCR, OCR service selection. |
+| [Longshot 1.5.3](https://longshot.chitaner.com/blog/allfeatures/) | Capture → Region, Window or Main Display with optional delay. Save or copy as PNG, pin the image in a floating panel, or draw and undo rectangular annotations before applying. Verify capture permissions and window behavior on a Mac. | Window sets, arbitrary display selection, region history and effects, richer annotations, text pinning, vertical/horizontal and panoramic scrolling, recording and audio, measurement, color picking and quick actions. |
+| [Lemon 5.1.13](https://github.com/Tencent/lemon-cleaner/tree/v5.1.13) | Storage → Choose Folder → Exact Duplicates groups matching, non-empty files. Review paths, reveal in Finder and confirm each move to Trash. One path per group is reserved and the matching contents are rechecked before each move. Restore from Trash in Finder. The scanner has a synthetic-file test. Verify the confirmation and Finder restore flow on a Mac. | Similar photos, app leftovers, login items, browser privacy cleanup, app-specific cleanup rules and bulk review. |
+| [CodexMeter dc5f877](https://github.com/spider-man-peter-park/CodexMeter/blob/dc5f877/docs/usage.md) | Monitor → enable CPU in the menu bar, select a CPU sound threshold, open the floating monitor or review the two-minute CPU trend. A threshold test covers repeated samples and rearming. Verify live readings, app windows and sound on a Mac. Provider usage and sign-in paths remain in Usage. | Independent menu metrics and styling, account quota notifications, provider-specific refresh/settings, process details and GPU/RAM trends. Real usage checks require the corresponding installed clients and signed-in accounts. |
 
 ## Design
 

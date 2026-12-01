@@ -2,9 +2,13 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct TextToolsView: View {
-    @ViewState private var text = ""
-    @ViewState private var message = ""
-    @ViewState private var recognizing = false
+    let request: SelectionRequest?
+    let selectionMessage: String?
+    @State private var continuous = false
+    @State private var translateSelection = false
+    @State private var text = ""
+    @State private var message = ""
+    @State private var recognizing = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -20,6 +24,7 @@ struct TextToolsView: View {
                     message = ""
                 }
                 Button("Recognize Image", systemImage: "text.viewfinder", action: selectImage)
+                Toggle("Append OCR", isOn: $continuous).toggleStyle(.checkbox)
                 if recognizing { ProgressView().controlSize(.small).accessibilityLabel("Recognizing text") }
             }
             .disabled(recognizing)
@@ -32,7 +37,9 @@ struct TextToolsView: View {
                 .disabled(recognizing)
                 .frame(minHeight: 140)
             HStack {
-                TranslationAction(text: text)
+                TranslationAction(text: text, presentAutomatically: translateSelection)
+                    .id(request?.id)
+                SpeechActions(text: text)
                     .buttonStyle(.borderedProminent)
                 Button("Copy Text", systemImage: "doc.on.doc") {
                     copyToClipboard(text)
@@ -41,6 +48,16 @@ struct TextToolsView: View {
                 .disabled(text.isEmpty)
             }
             if !message.isEmpty { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
+        }
+        .onChange(of: request?.id, initial: true) {
+            if let request {
+                text = request.text
+                message = ""
+                translateSelection = true
+            } else { translateSelection = false }
+        }
+        .onChange(of: selectionMessage, initial: true) {
+            if let selectionMessage { message = selectionMessage }
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -60,7 +77,8 @@ struct TextToolsView: View {
                 let data = try await Task.detached(priority: .userInitiated) {
                     try Data(contentsOf: url, options: .mappedIfSafe)
                 }.value
-                text = try await ImageTextRecognition.recognize(data)
+                let result = try await ImageTextRecognition.recognize(data)
+                text = continuous && !text.isEmpty ? text + "\n" + result : result
             } catch {
                 message = error.localizedDescription
             }

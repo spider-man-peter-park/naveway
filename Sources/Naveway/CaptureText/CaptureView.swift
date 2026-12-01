@@ -8,11 +8,24 @@ struct CaptureView: View {
     @ViewState private var busy = false
     @ViewState private var message = ""
 
+    @State private var mode: ScreenCapture.Mode = .region
+    @State private var delay = 0
+    @State private var pin = ScreenshotPin()
+    @State private var editing = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Capture").font(.largeTitle.bold())
             HStack {
-                Button("Select Region", systemImage: "viewfinder", action: capture)
+                Picker("Mode", selection: $mode) {
+                    ForEach(ScreenCapture.Mode.allCases) { Text($0.rawValue).tag($0) }
+                }.fixedSize()
+                Picker("Delay", selection: $delay) {
+                    Text("None").tag(0)
+                    Text("3 seconds").tag(3)
+                    Text("5 seconds").tag(5)
+                }.fixedSize()
+                Button("Capture", systemImage: "viewfinder", action: capture)
                     .buttonStyle(.borderedProminent)
                 if let screenshot {
                     Button("Save PNG", systemImage: "square.and.arrow.down") { save(screenshot) }
@@ -22,6 +35,27 @@ struct CaptureView: View {
             }
             .disabled(busy)
 
+            if let screenshot, let preview {
+                HStack {
+                    Button("Copy Image", systemImage: "doc.on.doc") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setData(screenshot, forType: .png)
+                        message = "Image copied."
+                    }
+                    Button("Pin Image", systemImage: "pin") { pin.show(preview) }
+                    Button("Annotate", systemImage: "pencil") { editing = true }
+                }
+                .disabled(busy)
+                .sheet(isPresented: $editing) {
+                    CaptureAnnotationView(data: screenshot) { imageData in
+                        self.screenshot = imageData
+                        self.preview = NSImage(data: imageData)
+                        recognized = ""
+                        editing = false
+                    }
+                }
+            }
+
             if let preview {
                 Image(nsImage: preview)
                     .resizable().scaledToFit()
@@ -29,8 +63,8 @@ struct CaptureView: View {
                     .background(.quaternary.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
                     .accessibilityLabel("Screenshot preview")
             } else {
-                ContentUnavailableView("Select an area to capture", systemImage: "rectangle.dashed",
-                                       description: Text("Drag across the screen to capture a region. Press Escape to cancel."))
+                ContentUnavailableView("Take a screenshot", systemImage: "rectangle.dashed",
+                                       description: Text("Choose a mode. Press Escape to cancel an interactive selection."))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
@@ -71,7 +105,8 @@ struct CaptureView: View {
             }
             do {
                 try await Task.sleep(for: .milliseconds(200))
-                if let data = try await ScreenCapture.selectRegion(), let image = NSImage(data: data) {
+                if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
+                if let data = try await ScreenCapture.capture(mode), let image = NSImage(data: data) {
                     screenshot = data
                     preview = image
                     recognized = ""

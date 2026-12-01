@@ -10,6 +10,7 @@ private struct ItemActions: View {
     let root: URL
     let isApp: Bool
     var canTrash = true
+    var duplicateOf: InventoryItem? = nil
     let onChange: () -> Void
     @ViewState private var confirming = false
     @ViewState private var failure: String?
@@ -26,6 +27,13 @@ private struct ItemActions: View {
                 Button("Move to Trash", role: .destructive) {
                     do {
                         try item.verify(in: root, directory: isApp)
+                        if let duplicateOf {
+                            try duplicateOf.verify(in: root, directory: false)
+                            guard DuplicateReport.sameContents(item, duplicateOf) else {
+                                failure = "The files now differ. Rescan before cleaning up."
+                                return
+                            }
+                        }
                         if isApp {
                             let open = NSWorkspace.shared.runningApplications.contains {
                                 $0.bundleURL?.resolvingSymlinksInPath().path == item.url.path
@@ -50,6 +58,8 @@ private struct ItemActions: View {
 }
 
 struct StorageView: View {
+    @State private var duplicateMode = false
+    @State private var duplicates: DuplicateReport?
     @ViewState private var root: URL?
     @ViewState private var scanID = 0
     @ViewState private var report: StorageReport?
@@ -72,8 +82,45 @@ struct StorageView: View {
                 }
             }
             if let root {
+                Picker("Report", selection: $duplicateMode) {
+                    Text("Largest Files").tag(false)
+                    Text("Exact Duplicates").tag(true)
+                }.pickerStyle(.segmented)
+                .onChange(of: duplicateMode) { scanID += 1 }
                 Text(root.path).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                 if let error { Text(error) }
+                else if duplicateMode {
+                    if let duplicates {
+                        if duplicates.groups.isEmpty {
+                            ContentUnavailableView("No duplicate files found", systemImage: "doc.on.doc")
+                        } else {
+                            List {
+                                ForEach(duplicates.groups) { group in
+                                    Section("\(group.files.count) matching paths · \(sizeLabel(group.files[0].bytes)) each") {
+                                        ForEach(group.files) { item in
+                                            HStack {
+                                                Text(item.url.path).lineLimit(1).truncationMode(.middle)
+                                                    .help(item.url.path)
+                                                Spacer()
+                                                let keeper = group.files[0]
+                                                if item.id == keeper.id {
+                                                    Text("Keep").foregroundStyle(.secondary)
+                                                }
+                                                ItemActions(item: item, root: root, isApp: false,
+                                                            canTrash: item.id != keeper.id, duplicateOf: keeper) {
+                                                    scanID += 1
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if duplicates.skipped > 0 {
+                            Text("\(duplicates.skipped) unreadable items skipped.").foregroundStyle(.secondary)
+                        }
+                    } else { ProgressView("Comparing file contents…") }
+                }
                 else if let report {
                     Text("\(sizeLabel(report.bytes)) across \(report.count.formatted()) files").font(.headline)
                     Text("Largest files by logical size · up to 100 results. Hidden items and package contents are skipped.")
@@ -100,7 +147,16 @@ struct StorageView: View {
         .task(id: scanID) {
             guard let root else { return }
             report = nil
+            duplicates = nil
             error = nil
+            if duplicateMode {
+                let work = Task.detached(priority: .utility) { try DuplicateReport.scan(root) }
+                do {
+                    let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+                    if !Task.isCancelled { duplicates = result }
+                } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+                return
+            }
             let work = Task.detached(priority: .utility) { try StorageReport.scan(root) }
             do {
                 let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }

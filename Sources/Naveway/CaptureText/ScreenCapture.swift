@@ -2,8 +2,24 @@ import CoreGraphics
 import Foundation
 
 enum ScreenCapture {
+    enum Mode: String, CaseIterable, Identifiable {
+        case region = "Region"
+        case window = "Window"
+        case screen = "Main Display"
+
+        var id: Self { self }
+
+        var arguments: [String] {
+            switch self {
+            case .region: ["-i", "-s"]
+            case .window: ["-i", "-w"]
+            case .screen: ["-m"]
+            }
+        }
+    }
+
     /// A nil result means the user finished the selection without taking a screenshot.
-    static func selectRegion() async throws -> Data? {
+    static func capture(_ mode: Mode) async throws -> Data? {
         let files = FileManager.default
         let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try files.createDirectory(at: directory, withIntermediateDirectories: false,
@@ -13,7 +29,7 @@ enum ScreenCapture {
         let destination = directory.appendingPathComponent("capture.png")
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        process.arguments = ["-i", "-s", "-x", "-t", "png", destination.path]
+        process.arguments = mode.arguments + ["-x", "-t", "png", destination.path]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
 
