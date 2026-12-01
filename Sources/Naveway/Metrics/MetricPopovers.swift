@@ -135,7 +135,7 @@ struct UsageSourceMenu: View {
             }
             .padding([.top, .horizontal], 14)
             if active == .codex {
-                let metric = initialProvider != .codex && !codex.readings.fiveHourAvailable ? .weekly : codexMetric
+                let metric = initialProvider != .codex && codex.readings.fiveHourAvailable == false ? .weekly : codexMetric
                 CodexMetricDetails(model: codex, metric: metric) { openUsage(.codex) }
             } else {
                 ProviderMetricDetails(model: providers, provider: active) { openUsage(active) }
