@@ -38,6 +38,7 @@
     </array>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+    <key>NSPhotoLibraryUsageDescription</key><string>Naveway compares photos available on this Mac and asks before moving selected items to Recently Deleted.</string>
     <key>NSMicrophoneUsageDescription</key><string>Naveway records your microphone when you enable it for screen recording.</string>
     <key>NSCameraUseContinuityCameraDeviceType</key><true/>
     <key>NSHighResolutionCapable</key><true/>

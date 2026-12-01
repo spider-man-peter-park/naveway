@@ -86,6 +86,7 @@ struct ItemActions: View {
 }
 
 struct StorageView: View {
+    @ViewState private var photoLibrary = false
     @ViewState private var showingDiskMap = false
     @ViewState private var showingMediaMigration = false
     @ViewState private var similarPhotos = false
@@ -109,7 +110,10 @@ struct StorageView: View {
                     }
                 }
                 Button("Disk Map…", systemImage: "rectangle.3.group") { showingDiskMap = true }
-                Button("Media Migration…", systemImage: "externaldrive") { showingMediaMigration = true }
+                Menu("More Tools") {
+                    Button("Photos Library…", systemImage: "photo.stack") { photoLibrary = true }
+                    Button("Media Migration…", systemImage: "externaldrive") { showingMediaMigration = true }
+                }
                 if root != nil {
                     Button("Rescan", systemImage: "arrow.clockwise") { scanID += 1 }
                     Button("Similar Photos…", systemImage: "photo.on.rectangle") { similarPhotos = true }
@@ -178,6 +182,7 @@ struct StorageView: View {
             }
         }
         .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .sheet(isPresented: $photoLibrary) { PhotoLibraryWorkspace() }
         .sheet(isPresented: $showingDiskMap) {
             VStack(alignment: .trailing) {
                 DiskMapWorkspace()

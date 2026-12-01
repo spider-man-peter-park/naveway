@@ -62,8 +62,14 @@ struct SimilarPhotoReport: Sendable {
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: 128
-              ] as CFDictionary),
-              let context = CGContext(data: nil, width: 9, height: 8, bitsPerComponent: 8, bytesPerRow: 36,
+              ] as CFDictionary) else { return nil }
+        return PhotoSignature.make(from: thumbnail)
+    }
+}
+
+extension PhotoSignature {
+    static func make(from thumbnail: CGImage) -> Self? {
+        guard let context = CGContext(data: nil, width: 9, height: 8, bitsPerComponent: 8, bytesPerRow: 36,
                                       space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
                                       bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
               let data = context.data else { return nil }
