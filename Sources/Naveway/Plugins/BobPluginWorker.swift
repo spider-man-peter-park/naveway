@@ -1,4 +1,6 @@
+import BobPluginBuiltins
 import Darwin
+import Security
 import Foundation
 import JavaScriptCore
 
@@ -13,6 +15,11 @@ struct BobJob: Codable {
     var pixelWidth: Int?
     var pixelHeight: Int?
     var sessionOptions: [String: String] = [:]
+    var store: BobPluginStore?
+
+    enum CodingKeys: String, CodingKey {
+        case service, inspect, text, from, to, detectFrom, image, pixelWidth, pixelHeight, sessionOptions
+    }
 }
 
 struct BobReply: Codable {
@@ -23,6 +30,7 @@ struct BobReply: Codable {
     var error: String?
     var sourceLanguage: String?
     var targetLanguage: String?
+    var privateFiles: BobPrivateFiles?
 }
 
 enum BobPluginRunner {
@@ -50,6 +58,9 @@ enum BobPluginRunner {
                 throw BobPluginFailure("The plugin worker stopped without returning a valid response.")
             }
             if let error = result.error { throw BobPluginFailure(error) }
+            if let files = result.privateFiles, !job.inspect, let store = job.store {
+                try await store.savePrivateFiles(files, for: job.service)
+            }
             return result
         }
         return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
@@ -98,13 +109,29 @@ enum BobPluginWorker {
         context.setObject(send, forKeyedSubscript: "__bobHTTP" as NSString)
         context.setObject(encode, forKeyedSubscript: "__bobEncode" as NSString)
         context.setObject(decode, forKeyedSubscript: "__bobDecode" as NSString)
+        let files = BobVirtualFiles(job: job)
+        let file: @convention(block) (String) -> String = { files.request($0) }
+        let crypto: @convention(block) () -> String? = { BobBuiltinResources.crypto }
+        let random: @convention(block) (Int) -> String? = { count in
+            guard (0...65_536).contains(count) else { return nil }
+            if count == 0 { return "" }
+            var bytes = [UInt8](repeating: 0, count: count)
+            guard SecRandomCopyBytes(kSecRandomDefault, count, &bytes) == errSecSuccess else { return nil }
+            return Data(bytes).base64EncodedString()
+        }
+        context.setObject(file, forKeyedSubscript: "__bobFile" as NSString)
+        context.setObject(crypto, forKeyedSubscript: "__bobCryptoSource" as NSString)
+        context.setObject(random, forKeyedSubscript: "__bobRandom" as NSString)
+        context.evaluateScript(BobRuntimeLibrary.source)
+        guard exception == nil else { throw BobPluginFailure("Cannot initialize plugin host.") }
         context.evaluateScript(BobPluginBridge.source)
         while finished == nil && exception == nil {
             // Async JS functions schedule Promise continuations on this context's run loop.
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
         }
         if let exception { throw BobPluginFailure(String(exception.prefix(800))) }
-        guard let finished else { throw BobPluginFailure("The plugin did not finish.") }
+        guard var finished else { throw BobPluginFailure("The plugin did not finish.") }
+        if files.changed, finished.error == nil { finished.privateFiles = files.state }
         return finished
     }
 }

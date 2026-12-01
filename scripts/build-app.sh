@@ -20,6 +20,7 @@ for locale in en zh-Hans; do
 done
 # CodexMeterCore checks the packaged resource directory before its SwiftPM fallback.
 ditto "$bin/CodexMeter_CodexMeterCore.bundle" "$contents/Resources/CodexMeter_CodexMeterCore.bundle"
+ditto "$bin/Naveway_BobPluginBuiltins.bundle" "$contents/Resources/Naveway_BobPluginBuiltins.bundle"
 python3 scripts/package-service-plugins.py "$contents/Resources/ServicePlugins"
 ditto "$bin/Naveway_Naveway.bundle" "$contents/Resources/Naveway_Naveway.bundle"
 scripts/package-document-viewer.sh "$contents/Resources/RichMarkdown"

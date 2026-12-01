@@ -41,7 +41,7 @@ struct BobPluginTests {
         let first = try Fixture(kind: .translate, script: """
             const helper = require('./helper');
             exports.supportLanguages = () => ['auto','en','fr'];
-            if ($info.sampleSource !== "original" || typeof $file !== "undefined") throw Error("Unexpected environment");
+            if ($info.sampleSource !== "original" || typeof $file.read !== "function") throw Error("Unexpected environment");
             exports.translate = q => q.onCompletion({result:{content:{format:'plain',text:$option.prefix + ':' + helper.render(q)}}});
             """, helper: "exports.render = q => q.detectTo + ':' + q.originalText.toUpperCase();")
         defer { first.close() }

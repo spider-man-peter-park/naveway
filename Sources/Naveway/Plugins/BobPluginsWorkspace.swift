@@ -221,6 +221,7 @@ private struct BobServiceView: View {
         resultFormat = .plain
         let secretOptions = Set((service.package.info.options ?? []).filter(\.secret).map(\.id))
         var job = BobJob(service: service, inspect: false)
+        job.store = .shared
         job.sessionOptions = options.filter { secretOptions.contains($0.key) }
         job.text = text
         job.from = source

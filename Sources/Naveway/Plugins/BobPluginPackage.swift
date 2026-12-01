@@ -31,6 +31,8 @@ struct BobPluginPackage: Codable, Identifiable {
     let info: BobPluginManifest
     let scripts: [String: String]
     var originalManifest: String?
+    var resources: [String: Data]?
+    var resourceDirectories: [String]?
 }
 
 struct BobService: Codable, Identifiable {
@@ -39,6 +41,8 @@ struct BobService: Codable, Identifiable {
     var options: [String: String] = [:]
     var hosts: [String] = []
     var credentialsAccount: String?
+    var installationID: UUID?
+    var privateFiles: BobPrivateFiles?
     var id: String { package.id }
 }
 
@@ -100,7 +104,23 @@ enum BobPluginArchive {
             remaining -= bytes.count
             scripts[name] = source
         }
-        return BobPluginPackage(info: manifest, scripts: scripts, originalManifest: String(data: manifestData, encoding: .utf8))
+        var resourceBytes = 2 * 1024 * 1024
+        var resources: [String: Data] = [:]
+        var directories: [String] = []
+        for name in names where name != "info.json" && scripts[name] == nil && !name.hasPrefix("__MACOSX/") {
+            let directory = name.hasSuffix("/")
+            let path = directory ? String(name.dropLast()) : name
+            // Info-ZIP interprets patterns even for a single member. Only literal member names may be read.
+            guard BobPrivateFiles.valid(path), !path.hasPrefix("-"), !path.contains(where: { "*?[]".contains($0) }) else {
+                throw BobPluginFailure("Unsupported package resource name.")
+            }
+            if directory { directories.append(path); continue }
+            let data = try member(["-p", archive.path, path], limit: resourceBytes)
+            resources[path] = data
+            resourceBytes -= data.count
+        }
+        return BobPluginPackage(info: manifest, scripts: scripts, originalManifest: String(data: manifestData, encoding: .utf8),
+                                resources: resources, resourceDirectories: directories)
     }
 
     private static func member(_ arguments: [String], limit: Int) throws -> Data {
@@ -155,6 +175,7 @@ actor BobPluginStore {
             throw BobPluginFailure("The selected plugin changed. Reload the available services.")
         }
         var job = BobJob(service: service, inspect: false)
+        job.store = self
         if let account = service.credentialsAccount { job.sessionOptions = try vault.load(account: account) }
         else { job.sessionOptions = session[id] ?? [:] }
         return job
@@ -177,10 +198,26 @@ actor BobPluginStore {
             }
             // Updating executable code requires the user to grant external access again.
             retiring = old.credentialsAccount
-            items[index] = BobService(package: package)
-        } else { items.append(BobService(package: package)) }
+            items[index] = BobService(package: package, installationID: UUID(), privateFiles: old.privateFiles)
+        } else { items.append(BobService(package: package, installationID: UUID())) }
         try commit(items, previous: previous, retiring: retiring)
         session[package.id] = nil
+    }
+
+    func savePrivateFiles(_ files: BobPrivateFiles, for start: BobService) throws {
+        try Task.checkCancellation()
+        var items = try list()
+        guard files.bounded, let index = items.firstIndex(where: { $0.id == start.id }),
+              items[index].enabled, items[index].installationID == start.installationID,
+              items[index].package.info.version == start.package.info.version,
+              items[index].privateFiles?.revision == start.privateFiles?.revision else {
+            throw BobPluginFailure("Plugin storage changed during this request. Run it again.")
+        }
+        var saved = files
+        saved.revision = UUID()
+        items[index].privateFiles = saved
+        // File caches do not change the user's service selection or permissions.
+        try save(items)
     }
 
     func configure(id: String, version: String, enabled: Bool, options: [String: String], hosts: [String],

@@ -4,7 +4,8 @@ enum BobPluginBridge {
       "use strict";
       const job = JSON.parse(globalThis.__bobInput);
       const finish = globalThis.__bobDone, send = globalThis.__bobHTTP;
-      const encode = globalThis.__bobEncode, decode = globalThis.__bobDecode;
+      const builtin = globalThis.__bobBuiltin;
+      delete globalThis.__bobBuiltin;
       delete globalThis.__bobInput;
       delete globalThis.__bobDone;
       delete globalThis.__bobHTTP;
@@ -15,12 +16,16 @@ enum BobPluginBridge {
       globalThis.$option = Object.freeze(options);
       globalThis.$info = Object.freeze(service.package.originalManifest ? JSON.parse(service.package.originalManifest) : info);
       globalThis.$log = Object.freeze({info() {}, warn() {}, error() {}});
-      const blob = value => Object.freeze({toBase64: () => value, toUTF8: () => decode(value)});
-      globalThis.$data = Object.freeze({fromBase64: value => blob(String(value)), fromUTF8: value => blob(encode(String(value)))});
+      const blob = value => $data.fromBase64(value);
       function request(params) {
         if (!params || typeof params.url !== "string") throw Error("A URL is required.");
-        if (params.files?.length) throw Error("Multipart uploads are unavailable in this plugin host.");
-        const spec = {method: params.method, url: params.url, header: params.header, body: params.body};
+        const spec = {timeout: params.timeout, method: params.method, url: params.url, header: params.header, body: params.body};
+        if (params.files?.length) {
+          spec.files = params.files.map(x => {
+            if (!$data.isData(x.data)) throw Error("A multipart file requires $data.");
+            return {name:x.name,filename:x.filename,"content-type":x["content-type"] || "application/octet-stream",data:x.data.toBase64()};
+          });
+        }
         if (spec.body && typeof spec.body.toBase64 === "function") {
           spec.bodyBase64 = spec.body.toBase64(); delete spec.body;
         }
@@ -28,8 +33,8 @@ enum BobPluginBridge {
         if (response.base64 !== undefined) {
           response.rawData = blob(response.base64);
           const string = response.rawData.toUTF8();
-          try { response.data = string === null ? response.rawData : JSON.parse(string); }
-          catch (_) { response.data = string === null ? response.rawData : string; }
+          try { response.data = string == null ? response.rawData : JSON.parse(string); }
+          catch (_) { response.data = string == null ? response.rawData : string; }
           delete response.base64;
         }
         if (typeof params.handler === "function") { params.handler(response); return; }
@@ -39,7 +44,7 @@ enum BobPluginBridge {
       const cache = Object.create(null);
       const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
       function resolve(path, parent) {
-        if (typeof path !== "string" || path.startsWith("/") || path.includes("\\")) throw Error("Unsupported module path.");
+        if (typeof path !== "string" || path.includes("\\")) throw Error("Unsupported module path.");
         const parts = path.startsWith(".") ? parent.split("/").slice(0,-1) : [];
         for (const part of path.split("/")) {
           if (!part || part === ".") continue;
@@ -55,8 +60,13 @@ enum BobPluginBridge {
         const mod = {exports: {}}; cache[name] = mod;
         const entries = ["supportLanguages", "translate", "ocr", "tts"];
         const capture = entries.map(k => k+":(typeof "+k+"==='function'?"+k+":undefined)").join(",");
-        const entry = new Function("module","exports","require", scripts[name]+"\n;return {"+capture+"};");
-        const declared = entry(mod,mod.exports,path => load(resolve(path,name)));
+        const entry = new Function("module","exports","require","__filename","__dirname", scripts[name]+"\n;return {"+capture+"};");
+        const requireModule = path => {
+          if (path === "crypto-js" || path === "$util") return builtin(path);
+          return load(resolve(path,name));
+        };
+        const filename = "/" + name;
+        const declared = entry(mod,mod.exports,requireModule,filename,filename.slice(0,filename.lastIndexOf("/")) || "/");
         if (name === "main.js") for (const key of entries) {
           if (typeof mod.exports[key] !== "function" && typeof declared[key] === "function") mod.exports[key] = declared[key];
         }
