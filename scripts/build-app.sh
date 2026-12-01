@@ -13,7 +13,7 @@ install -m 644 Packaging/Info.plist "$contents/Info.plist"
 for name in AppIcon.icns Mark.png MenuBarTemplate.png MenuBarTemplate@2x.png; do
     install -m 644 "Brand/Exports/$name" "$contents/Resources/$name"
 done
-install -m 644 Packaging/Naveway.sdef LICENSE Brand/palette.json Packaging/CodexMeter-LICENSE.txt "$contents/Resources/"
+install -m 644 Packaging/Naveway.sdef LICENSE Brand/palette.json Packaging/go-smc-LICENSE.txt Packaging/CodexMeter-LICENSE.txt "$contents/Resources/"
 # CodexMeterCore checks the packaged resource directory before its SwiftPM fallback.
 ditto "$bin/CodexMeter_CodexMeterCore.bundle" "$contents/Resources/CodexMeter_CodexMeterCore.bundle"
 python3 scripts/package-service-plugins.py "$contents/Resources/ServicePlugins"

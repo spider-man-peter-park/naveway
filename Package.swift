@@ -10,7 +10,9 @@ let package = Package(
                  revision: "dc5f877345bcaab42db80b8b3baffda41d440571")
     ],
     targets: [
+        .target(name: "NavewaySensors", linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("CoreFoundation")]),
         .executableTarget(name: "Naveway", dependencies: [
+            "NavewaySensors",
             .product(name: "CodexMeterCore", package: "CodexMeter"),
             .product(name: "OrbMotionKit", package: "CodexMeter"),
             .product(name: "ProjectionMotionKit", package: "CodexMeter")

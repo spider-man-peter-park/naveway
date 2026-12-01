@@ -64,6 +64,10 @@ struct DeviceHealthView: View {
     @ViewState private var power: [PowerReading] = []
     @ViewState private var thermal = ""
     @ViewState private var cycles: Int?
+    @ViewState private var sensors = HardwareReadings()
+    @ViewState private var confirmCacheRelease = false
+    @ViewState private var releasingCache = false
+    @ViewState private var cacheMessage: String?
     @ViewState private var requesting = false
     @ViewState private var permissionMessage: String?
     @ViewState private var testing: UUID?
@@ -90,6 +94,22 @@ struct DeviceHealthView: View {
                 }
                 Section("Power and temperature") {
                     LabeledContent("System thermal state", value: thermal.isEmpty ? "—" : thermal)
+                    if let hottest = sensors.temperatures.values.max() {
+                        LabeledContent("Highest CPU sensor", value: hottest.formatted(.number.precision(.fractionLength(1))) + " °C")
+                        DisclosureGroup("Temperature sensors") {
+                            ForEach(sensors.temperatures.keys.sorted(), id: \.self) { key in
+                                if let value = sensors.temperatures[key] {
+                                    LabeledContent(key, value: value.formatted(.number.precision(.fractionLength(1))) + " °C")
+                                }
+                            }
+                        }
+                    } else { LabeledContent("CPU temperature", value: "Unavailable") }
+                    if sensors.fans.isEmpty { LabeledContent("Fan speed", value: "Unavailable") }
+                    ForEach(sensors.fans.keys.sorted(), id: \.self) { index in
+                        if let rpm = sensors.fans[index] {
+                            LabeledContent("Fan \(index + 1)", value: Int(rpm.rounded()).formatted() + " RPM")
+                        }
+                    }
                     if let cycles { LabeledContent("Battery cycles", value: cycles.formatted()) }
                     if power.isEmpty { Text("No battery or UPS reading available.").foregroundStyle(.secondary) }
                     ForEach(power) { battery in
@@ -100,6 +120,11 @@ struct DeviceHealthView: View {
                             LabeledContent(battery.charging == true ? "Time to full" : "Time to empty", value: "\(minutes) min")
                         }
                     }
+                }
+                Section("Memory maintenance") {
+                    Button("Clear Disk Buffer Cache…") { confirmCacheRelease = true }.disabled(releasingCache)
+                    if releasingCache { ProgressView().controlSize(.small) }
+                    if let cacheMessage { Text(cacheMessage).foregroundStyle(.secondary) }
                 }
                 Section {
                     if testing != nil {
@@ -123,6 +148,17 @@ struct DeviceHealthView: View {
             Button("Done") { dismiss() }.keyboardShortcut(.cancelAction).padding([.bottom, .trailing])
         }
         .frame(minWidth: 530, minHeight: 480)
+        .confirmationDialog("Clear the macOS disk buffer cache?", isPresented: $confirmCacheRelease) {
+            Button("Clear Disk Buffer Cache") {
+                releasingCache = true
+                Task {
+                    defer { releasingCache = false }
+                    do { try await DiskCacheRelease.run(); cacheMessage = "macOS completed the disk cache request." }
+                    catch { cacheMessage = error.localizedDescription }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("macOS will reload recently used disk data on demand. Application memory stays allocated.") }
         .onAppear { activity.setVisible(true) }
         .onDisappear { activity.setVisible(false); testing = nil }
         .task {
@@ -132,6 +168,7 @@ struct DeviceHealthView: View {
                 }.value
                 guard !Task.isCancelled else { return }
                 (power, cycles, thermal) = values
+                sensors = await HardwareSensors.shared.read()
                 try? await Task.sleep(for: .seconds(15))
             }
         }
