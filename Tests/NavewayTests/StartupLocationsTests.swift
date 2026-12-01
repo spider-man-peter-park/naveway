@@ -66,7 +66,7 @@ struct StartupLocationsTests {
         func write(_ folder: URL, _ name: String, _ label: String) throws -> URL {
             try files.createDirectory(at: folder, withIntermediateDirectories: true)
             let url = folder.appendingPathComponent(name + ".plist")
-            let data = try PropertyListSerialization.data(fromPropertyList: ["Label": label], format: .xml, options: 0)
+            let data = try PropertyListSerialization.data(fromPropertyList: ["Label": label, "Program": "/usr/bin/true"], format: .xml, options: 0)
             try data.write(to: url, options: .atomic)
             return url
         }

@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-private enum ChatMediaSource: String, CaseIterable, Identifiable {
+enum ChatMediaSource: String, CaseIterable, Identifiable, Sendable {
     case wechat = "WeChat", qq = "QQ", work = "WeCom", custom = "Custom folder"
     var id: Self { self }
     var bundleID: String? {
@@ -25,6 +25,9 @@ private enum ChatMediaSource: String, CaseIterable, Identifiable {
 @MainActor
 struct MediaMigrationWorkspace: View {
     @ViewState private var app = ChatMediaSource.wechat
+    @ViewState private var discovered: [ChatMediaChoice] = []
+    @ViewState private var discoveryTask: Task<Void, Never>?
+    @ViewState private var scopedChoice: ChatMediaChoice?
     @ViewState private var source: URL?
     @ViewState private var destination: URL?
     @ViewState private var includeData = false
@@ -67,7 +70,7 @@ struct MediaMigrationWorkspace: View {
         }
         .padding(20)
         .frame(minWidth: 550, minHeight: 420)
-        .onDisappear { work?.cancel() }
+        .onDisappear { work?.cancel(); discoveryTask?.cancel() }
         .sheet(isPresented: $showingTrashReview) { trashConfirmation }
     }
 
@@ -77,13 +80,47 @@ struct MediaMigrationWorkspace: View {
                 ForEach(ChatMediaSource.allCases) { Text($0.rawValue).tag($0) }
             }
             .fixedSize()
-            .onChange(of: app) { _, _ in source = nil; resetPreview() }
+            .onChange(of: app) { _, _ in
+                discoveryTask?.cancel(); discoveryTask = nil; discovered = []; scopedChoice = nil; source = nil; resetPreview()
+            }
+            if app != .custom {
+                HStack {
+                    Button("Discover Account Folders…") { discover() }.disabled(discoveryTask != nil)
+                    if discoveryTask != nil { ProgressView().controlSize(.small) }
+                    if !discovered.isEmpty {
+                        Menu("Select Account and Category") {
+                            ForEach(discovered) { choice in
+                                Button(choice.account.lastPathComponent + " · " + choice.category.rawValue) {
+                                    scopedChoice = choice; source = choice.account; resetPreview()
+                                }
+                            }
+                        }
+                    }
+                    if let scopedChoice { Text(scopedChoice.category.rawValue).foregroundStyle(.secondary) }
+                }
+            }
             folderRow("Choose source…", url: source, isSource: true)
             folderRow("Choose destination…", url: destination, isSource: false)
             Toggle("Include opaque chat attachments (.dat) in this source folder", isOn: $includeData)
                 .onChange(of: includeData) { _, _ in resetPreview() }
             Button("Preview files", systemImage: "list.bullet") { preview() }
                 .disabled(source == nil || destination == nil)
+        }
+    }
+
+    private func discover() {
+        let app = app, home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath()
+        discoveryTask = Task {
+            let job = Task.detached(priority: .utility) { try ChatMediaDiscovery.discover(app, home: home) }
+            do {
+                let result = try await withTaskCancellationHandler { try await job.value } onCancel: { job.cancel() }
+                try Task.checkCancellation()
+                discovered = result.choices
+                if result.truncated || result.unreadable > 0 { status = "Discovery was partial. You can choose another account folder manually." }
+                else if result.choices.isEmpty { status = "No supported account layout was found. Choose an account folder manually." }
+                else { status = "Choose the account and category to preview." }
+            } catch { if !Task.isCancelled { status = error.localizedDescription } }
+            if !Task.isCancelled { discoveryTask = nil }
         }
     }
 
@@ -98,7 +135,7 @@ struct MediaMigrationWorkspace: View {
                 panel.directoryURL = url ?? (isSource ? app.suggestedFolder : nil)
                 panel.message = isSource ? "Choose a media or profile directory for this account." : "Choose where the verified copies will be stored."
                 guard panel.runModal() == .OK, let chosen = panel.url else { return }
-                if isSource { source = chosen } else { destination = chosen }
+                if isSource { scopedChoice = nil; source = chosen } else { destination = chosen }
                 resetPreview()
             }
             Text(url?.path ?? "No folder selected").font(.caption).lineLimit(2).textSelection(.enabled)
@@ -178,11 +215,12 @@ struct MediaMigrationWorkspace: View {
         guard let source, let destination, work == nil else { return }
         let includeData = includeData
         status = "Reading media file names and sizes…"
+        let choice = scopedChoice
         work = Task {
             defer { work = nil }
             do {
                 let next = try await background {
-                    try ChatMediaMigration.preview(source: source, destination: destination, includeChatData: includeData)
+                    try ChatMediaMigration.preview(source: source, destination: destination, includeChatData: includeData, choice: choice)
                 }
                 let current = Dictionary(uniqueKeysWithValues: next.files.map { ($0.id, $0.stamp) })
                 let previous = Dictionary(uniqueKeysWithValues: (plan?.files ?? []).map { ($0.id, $0.stamp) })

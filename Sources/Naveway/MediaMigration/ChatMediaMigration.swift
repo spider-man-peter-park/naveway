@@ -122,7 +122,10 @@ private struct MediaDirectory {
 }
 
 enum ChatMediaMigration {
-    static func preview(source: URL, destination: URL, includeChatData: Bool = false) throws -> MediaMigrationPlan {
+    static func preview(source: URL, destination: URL, includeChatData: Bool = false, choice: ChatMediaChoice? = nil) throws -> MediaMigrationPlan {
+        if let choice, choice.account.standardizedFileURL.path != source.standardizedFileURL.path {
+            throw MediaMigrationError("This category belongs to a different account.")
+        }
         let roots = try directoryPair(source: source, destination: destination)
         let keys: [URLResourceKey] = [.isSymbolicLinkKey, .isDirectoryKey, .isPackageKey]
         var unreadable: [String] = []
@@ -138,13 +141,22 @@ enum ChatMediaMigration {
                 let values = try url.resourceValues(forKeys: Set(keys))
                 // FileManager already skips package descendants and does not descend through symlinks.
                 // Calling skipDescendants() on a leaf can suppress an unrelated following directory.
+                if let choice {
+                    let parts = Array(url.pathComponents.dropFirst(source.pathComponents.count))
+                    if values.isDirectory == true {
+                        if !choice.traverses(parts) { walk.skipDescendants() }
+                        continue
+                    }
+                    if !choice.contains(parts) { continue }
+                }
                 guard values.isSymbolicLink != true, values.isPackage != true, values.isDirectory != true else { continue }
                 let names = Array(url.pathComponents.dropFirst(source.pathComponents.count))
                 guard names.allSatisfy(safeName), !names.isEmpty else { continue }
                 let ext = url.pathExtension.lowercased()
                 let media = UTType(filenameExtension: ext).map { $0.conforms(to: .image) || $0.conforms(to: .audio) || $0.conforms(to: .movie) } ?? false
                 let chatFormat = ["silk", "amr", "aud"].contains(ext)
-                guard media || chatFormat || (includeChatData && ext == "dat") else { continue }
+                let document = choice?.category == .documents && ["pdf","txt","rtf","doc","docx","xls","xlsx","ppt","pptx","odt","ods","odp","csv"].contains(ext)
+                guard media || document || chatFormat || (includeChatData && ext == "dat") else { continue }
                 var info = stat()
                 guard lstat(url.path, &info) == 0 else { throw systemError(url.path) }
                 guard info.st_mode & S_IFMT == S_IFREG else { continue }

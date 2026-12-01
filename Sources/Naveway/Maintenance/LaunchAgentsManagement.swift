@@ -9,6 +9,7 @@ struct UserLaunchAgent: Identifiable, Sendable {
     let root: URL
     let label: String
     let disabledByDefault: Bool
+    let executableIssue: String?
 
     var id: URL { file.url }
 
@@ -27,7 +28,27 @@ struct UserLaunchAgent: Identifiable, Sendable {
         file = candidate.item
         root = candidate.root
         self.label = label
+        executableIssue = Self.executableIssue(plist)
         disabledByDefault = plist["Disabled"] as? Bool ?? false
+    }
+
+    private static func executableIssue(_ plist: [String: Any]) -> String? {
+        if plist["BundleProgram"] is String { return nil }
+        let args = plist["ProgramArguments"] as? [String]
+        guard let path = plist["Program"] as? String ?? args?.first, !path.isEmpty else {
+            return "No Program or first ProgramArguments entry identifies the executable."
+        }
+        // launchd can resolve a bare argument using its search path.
+        guard path.hasPrefix("/") else { return nil }
+        var info = Darwin.stat()
+        if stat(path, &info) != 0 {
+            return errno == ENOENT || errno == ENOTDIR ? "The specified executable is missing: " + path
+                : "The executable could not be inspected: " + path
+        }
+        if (info.st_mode & S_IFMT) != S_IFREG || (info.st_mode & 0o111) == 0 {
+            return "The target is not an executable file: " + path
+        }
+        return nil
     }
 
     static func validLabel(_ label: String) -> Bool {
@@ -40,6 +61,7 @@ struct UserLaunchAgent: Identifiable, Sendable {
 struct LaunchAgentReport: Sendable {
     let entries: [StartupDefinition]
     let skipped: Int
+    let findings: [StartupFinding]
     let protectedLabels: Set<String>
     let overrides: [String: Bool]?
     let statusError: String?
@@ -56,10 +78,10 @@ struct LaunchAgentReport: Sendable {
         let inventory = StartupLocations(home: home).inventory()
         let protectedLabels = Self.sharedLabels(in: inventory.items.map(\.agent))
         do {
-            return Self(entries: inventory.items, skipped: inventory.skipped, protectedLabels: protectedLabels,
+            return Self(entries: inventory.items, skipped: inventory.skipped, findings: inventory.findings, protectedLabels: protectedLabels,
                         overrides: try LaunchAgentControl.readOverrides(), statusError: nil)
         } catch {
-            return Self(entries: inventory.items, skipped: inventory.skipped, protectedLabels: protectedLabels,
+            return Self(entries: inventory.items, skipped: inventory.skipped, findings: inventory.findings, protectedLabels: protectedLabels,
                         overrides: nil, statusError: error.localizedDescription)
         }
     }
@@ -166,7 +188,27 @@ struct LaunchAgentsManagement: View {
             Picker("Location", selection: $location) {
                 ForEach(StartupLocation.allCases) { Text($0.rawValue).tag($0) }
             }.pickerStyle(.segmented)
-            if location == .registered {
+            if location == .diagnostics, let report {
+                if report.findings.isEmpty {
+                    ContentUnavailableView("No configuration issues found", systemImage: "checkmark.circle")
+                } else {
+                    List(report.findings) { finding in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(finding.reason)
+                                Text(finding.file.url.path).font(.caption).textSelection(.enabled)
+                            }
+                            Spacer()
+                            Button("Show in Finder") {
+                                do {
+                                    try finding.file.verify(in: finding.root, directory: false, unchanged: true)
+                                    NSWorkspace.shared.activateFileViewerSelecting([finding.file.url])
+                                } catch { message = "This file changed. Refresh the list." }
+                            }
+                        }
+                    }
+                }
+            } else if location == .registered {
                 if let registrations {
                     if registrations.items.isEmpty { Text("No background registrations were reported for your account.") }
                     else {

@@ -29,7 +29,7 @@ struct ProviderUsageSections: View {
                     }
                 } else {
                     LabeledContent("Total tokens", value: snapshot.totalTokens?.formatted() ?? "—")
-                    LabeledContent("Input tokens", value: snapshot.inputTokens?.formatted() ?? "—")
+                    LabeledContent("Input tokens (including cache)", value: snapshot.inputTokens?.formatted() ?? "—")
                     LabeledContent("Output tokens", value: snapshot.outputTokens?.formatted() ?? "—")
                     LabeledContent("Sessions", value: snapshot.sessionCount?.formatted() ?? "—")
                     if let cached = snapshot.cachedInputTokens {
@@ -48,11 +48,21 @@ struct ProviderUsageSections: View {
                     if !snapshot.sessions.isEmpty {
                         DisclosureGroup("Local session details") {
                             ForEach(snapshot.sessions) { session in
-                                LabeledContent(session.id, value: session.tokens?.formatted() ?? "—")
+                                HStack {
+                                    VStack(alignment: .leading) {
+                                        Text("Session " + String(session.id.prefix(8)))
+                                        if let date = session.updatedAt {
+                                            Text(date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    Text(session.tokens.map { $0.formatted() + " tokens" } ?? "—")
+                                }
                             }
                         }
                     }
                 }
+                if let count = snapshot.requestCount { LabeledContent("Reported requests", value: count.formatted()) }
                 if snapshot.isPartial { Text("Partial coverage").foregroundStyle(.secondary) }
                 LabeledContent("Last checked", value: snapshot.sampledAt.formatted())
             }

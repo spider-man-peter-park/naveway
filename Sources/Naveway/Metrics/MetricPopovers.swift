@@ -133,6 +133,8 @@ struct ProviderMetricDetails: View {
                     if let used = snapshot.usedPercent {
                         LabeledContent("Allowance used", value: SystemMetricsFormatter.percent(used))
                     }
+                    if let period = snapshot.periodLabel { LabeledContent("Period", value: period) }
+                    if let limit = snapshot.limitUSD { LabeledContent("Included allowance", value: limit.formatted(.currency(code: "USD"))) }
                     if let cost = snapshot.costUSD {
                         LabeledContent("Included usage", value: cost.formatted(.currency(code: "USD")))
                     }
@@ -143,9 +145,13 @@ struct ProviderMetricDetails: View {
                     LabeledContent("Cumulative local tokens", value: snapshot.totalTokens?.formatted() ?? "—")
                     LabeledContent("Sessions", value: snapshot.sessionCount?.formatted() ?? "—")
                 }
+                LabeledContent("Last checked", value: snapshot.sampledAt.formatted(date: .abbreviated, time: .shortened))
                 if snapshot.isPartial { Text("Partial coverage").font(.caption).foregroundStyle(.secondary) }
             } else {
                 Text("No usage measurement is available.").foregroundStyle(.secondary)
+            }
+            if !model.autoRefresh(provider) {
+                Label("Automatic refresh paused", systemImage: "pause.circle").font(.caption).foregroundStyle(.secondary)
             }
             if let reason = result?.message, !reason.isEmpty {
                 Text(reason).font(.caption).foregroundStyle(.secondary)

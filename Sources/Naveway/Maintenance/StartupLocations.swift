@@ -6,7 +6,15 @@ enum StartupLocation: String, CaseIterable, Identifiable, Sendable {
     case machine = "All Users’ LaunchAgents"
     case services = "System Services"
     case registered = "Registered Items"
+    case diagnostics = "Issues"
     var id: Self { self }
+}
+
+struct StartupFinding: Identifiable, Sendable {
+    let file: InventoryItem
+    let root: URL
+    let reason: String
+    var id: URL { file.url }
 }
 
 struct StartupDefinition: Identifiable, Sendable {
@@ -21,7 +29,7 @@ struct StartupLocations: Sendable {
     var library = URL(fileURLWithPath: "/Library", isDirectory: true)
     var systemLibrary = URL(fileURLWithPath: "/System/Library", isDirectory: true)
 
-    func inventory() -> (items: [StartupDefinition], skipped: Int) {
+    func inventory() -> (items: [StartupDefinition], skipped: Int, findings: [StartupFinding]) {
         let folders: [(URL, StartupLocation, Bool)] = [
             (home.appendingPathComponent("Library/LaunchAgents"), .user, false),
             (library.appendingPathComponent("LaunchAgents"), .machine, false),
@@ -29,7 +37,7 @@ struct StartupLocations: Sendable {
             (library.appendingPathComponent("LaunchDaemons"), .services, false),
             (systemLibrary.appendingPathComponent("LaunchDaemons"), .services, true)
         ]
-        var items: [StartupDefinition] = [], skipped = 0
+        var items: [StartupDefinition] = [], skipped = 0, findings: [StartupFinding] = []
         for (folder, location, system) in folders {
             let root = folder.standardizedFileURL
             guard root.resolvingSymlinksInPath().path == root.path else { skipped += 1; continue }
@@ -39,18 +47,26 @@ struct StartupLocations: Sendable {
             catch { skipped += 1; continue }
             for name in names.sorted() where name.hasSuffix(".plist") {
                 let url = root.appendingPathComponent(name)
-                guard let file = InventoryItem(url: url),
-                      let agent = try? UserLaunchAgent(candidate: CleanupCandidate(item: file, root: root,
-                                                                            isDirectory: false, category: location.rawValue))
-                else { skipped += 1; continue }
-                items.append(.init(agent: agent, location: location, systemOwned: system))
+                guard let file = InventoryItem(url: url) else { skipped += 1; continue }
+                let candidate = CleanupCandidate(item: file, root: root, isDirectory: false, category: location.rawValue)
+                do {
+                    let agent = try UserLaunchAgent(candidate: candidate)
+                    items.append(.init(agent: agent, location: location, systemOwned: system))
+                    if let reason = agent.executableIssue { findings.append(.init(file: file, root: root, reason: reason)) }
+                } catch {
+                    skipped += 1
+                    let reason = (error as NSError).code == CocoaError.propertyListReadCorrupt.rawValue
+                        ? "Unreadable property list, invalid label or oversized definition."
+                        : "This configuration could not be read or changed while being inspected."
+                    findings.append(.init(file: file, root: root, reason: reason))
+                }
             }
         }
-        return (items, skipped)
+        return (items, skipped, findings)
     }
 
     static func mayChange(_ entry: StartupDefinition, uid: uid_t, registrations: BackgroundRegistrationCatalog) -> Bool {
-        guard entry.location == .user, !entry.systemOwned, !registrations.routesToSettings(entry.agent.label) else { return false }
+        guard entry.location == .user, !entry.systemOwned, entry.agent.executableIssue == nil, !registrations.routesToSettings(entry.agent.label) else { return false }
         var info = Darwin.stat()
         return lstat(entry.agent.file.url.path, &info) == 0 && info.st_uid == uid &&
             (info.st_mode & S_IFMT) == S_IFREG

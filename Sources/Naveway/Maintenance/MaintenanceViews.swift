@@ -243,6 +243,7 @@ struct AppsView: View {
     @ViewState private var specialReview = false
     @ViewState private var showingClassifiedJunk = false
     @ViewState private var showingOrphanedData = false
+    @ViewState private var showingAppLanguages = false
     @ViewState private var apps: [InstalledApp] = []
     @ViewState private var cleanup: CleanupPreview.Scope?
     @ViewState private var loaded = false
@@ -285,6 +286,7 @@ struct AppsView: View {
                     }
                     Button("Browser Caches") { cleanup = .browser }
                     Button("Browser Privacy Data") { cleanup = .browserPrivacy }
+                    Button("Application Languages…") { showingAppLanguages = true }
                     Button("Startup Items…") { cleanup = .launchAgents }
                 }.fixedSize()
             }
@@ -328,6 +330,7 @@ struct AppsView: View {
         }
         .sheet(isPresented: $specialReview) { SpecialStorageReview() }
         .sheet(isPresented: $showingClassifiedJunk) { ClassifiedJunkView() }
+        .sheet(isPresented: $showingAppLanguages) { AppLanguagesView() }
         .sheet(isPresented: $showingOrphanedData) { OrphanedAppDataView() }
         .sheet(item: $cleanup) { scope in
             if case .launchAgents = scope {
