@@ -6,6 +6,7 @@ struct TextToolsView: View {
     let selectionMessage: String?
     @ViewState private var translator = false
     @ViewState private var continuous = false
+    @ViewState private var recognitionMode: ImageTextRecognition.Mode = .textAndQR
     @ViewState private var autoCopy = false
     @ViewState private var presentationID = 0
     @ViewState private var recognitionTask: Task<Void, Never>?
@@ -26,12 +27,16 @@ struct TextToolsView: View {
                     text = contents
                     message = ""
                 }
-                Button("Recognize Image", systemImage: "text.viewfinder", action: selectImage)
+                Button("Recognize Images…", systemImage: "text.viewfinder", action: selectImages)
                 Button("Recognize Screen…", systemImage: "viewfinder", action: selectRegion)
                 if recognizing { ProgressView().controlSize(.small).accessibilityLabel("Recognizing text") }
             }
             .disabled(recognizing)
             HStack {
+                Picker("Offline OCR", selection: $recognitionMode) {
+                    ForEach(ImageTextRecognition.Mode.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .fixedSize()
                 Toggle("Append OCR", isOn: $continuous)
                 Toggle("Copy OCR Result", isOn: $autoCopy)
             }
@@ -82,17 +87,15 @@ struct TextToolsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    private func selectImage() {
+    private func selectImages() {
         let picker = NSOpenPanel()
-        picker.title = "Select an image to recognize"
+        picker.title = "Select Images to Recognize"
         picker.allowedContentTypes = [.image]
-        picker.allowsMultipleSelection = false
-        guard picker.runModal() == .OK, let url = picker.url else { return }
-        recognize {
-            try await Task.detached(priority: .userInitiated) {
-                try Data(contentsOf: url, options: .mappedIfSafe)
-            }.value
-        }
+        picker.allowsMultipleSelection = true
+        guard picker.runModal() == .OK else { return }
+        let urls = picker.urls
+        let mode = recognitionMode
+        recognize { try await ImageTextRecognition.recognizeFiles(urls, mode: mode) }
     }
 
     private func selectRegion() {
@@ -100,15 +103,25 @@ struct TextToolsView: View {
             message = "Allow screen recording for Naveway in System Settings, then reopen the app."
             return
         }
+        let mode = recognitionMode
         recognize {
-            NSApp.hide(nil)
-            defer { NSApp.unhide(nil); NSApp.activate() }
-            try await Task.sleep(for: .milliseconds(200))
-            return try await ScreenCapture.capture(.region)
+            guard let capture = try await captureRegion() else { return nil }
+            let text = try await ImageTextRecognition.recognize(capture, mode: mode)
+            return ImageTextRecognition.Batch(texts: [text])
         }
     }
 
-    private func recognize(load: @escaping @MainActor () async throws -> Data?) {
+    private func captureRegion() async throws -> Data? {
+        NSApp.hide(nil)
+        defer {
+            NSApp.unhide(nil)
+            NSApp.activate()
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        return try await ScreenCapture.capture(.region)
+    }
+
+    private func recognize(load: @escaping @MainActor () async throws -> ImageTextRecognition.Batch?) {
         recognizing = true
         message = ""
         let selectedAtStart = inbox.revision
@@ -119,13 +132,14 @@ struct TextToolsView: View {
                 if !Task.isCancelled, inbox.acceptsOCR(startedAt: selectedAtStart) { recognizing = false }
             }
             do {
-                guard let data = try await load(), !Task.isCancelled else { return }
-                let result = try await ImageTextRecognition.recognize(data)
-                guard !Task.isCancelled, inbox.acceptsOCR(startedAt: selectedAtStart) else { return }
-                text = append && !text.isEmpty ? text + "\n" + result : result
+                guard let batch = try await load(), !Task.isCancelled,
+                      inbox.acceptsOCR(startedAt: selectedAtStart) else { return }
+                message = batch.failureSummary ?? ""
+                guard !batch.texts.isEmpty else { return }
+                text = append && !text.isEmpty ? text + "\n" + batch.text : batch.text
                 if copy {
                     copyToClipboard(text)
-                    message = "OCR result copied."
+                    message = ["OCR result copied.", batch.failureSummary].compactMap { $0 }.joined(separator: " ")
                 }
             } catch {
                 if !Task.isCancelled, inbox.acceptsOCR(startedAt: selectedAtStart) { message = error.localizedDescription }

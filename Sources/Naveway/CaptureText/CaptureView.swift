@@ -192,6 +192,7 @@ struct CaptureView: View {
                     guard let frame = NSBitmapImageRep(data: data)?.cgImage else {
                         throw ScrollStitch.StitchError.render
                     }
+                    try ScrollStitch.validateFrame(width: frame.width, height: frame.height)
                     liveRegion = AnnotationSource(image: frame)
                     return
                 }
@@ -219,7 +220,12 @@ struct CaptureView: View {
                     preview = image
                     stitched = false
                 }
-                previousFrame = frame
+                if let frame, (try? ScrollStitch.validateFrame(width: frame.width, height: frame.height)) != nil {
+                    previousFrame = frame
+                } else {
+                    previousFrame = nil
+                    message = ScrollStitch.StitchError.limit.localizedDescription
+                }
                 recognized = ""
                 if !append {
                     switch quickAction {
@@ -232,7 +238,7 @@ struct CaptureView: View {
                     }
                 }
             } catch {
-                message = error.localizedDescription
+                message = append ? "Previous frames kept. \(error.localizedDescription)" : error.localizedDescription
             }
         }
     }
@@ -244,7 +250,7 @@ struct CaptureView: View {
             defer { busy = false }
             do {
                 try await Task.sleep(for: .milliseconds(260))
-                guard let (data, frames) = try await LiveScrollCapture.record(region: region, direction: direction),
+                guard let (data, frames, warning) = try await LiveScrollCapture.record(region: region, direction: direction),
                       let image = NSImage(data: data) else { return }
                 screenshot = data
                 preview = image
@@ -252,6 +258,7 @@ struct CaptureView: View {
                 recognized = ""
                 message = frames == 1 ? "Captured one frame. No additional overlap was detected."
                     : "Combined \(frames) scroll frames."
+                if let warning { message += " " + warning }
             } catch { message = error.localizedDescription }
         }
     }

@@ -34,6 +34,30 @@ struct ImageTextRecognitionTests {
 
     @Test func readsQRCodePayload() async throws {
         let payload = "https://example.com/naveway"
+        let recognized = try await ImageTextRecognition.recognize(try qrImage(payload))
+        #expect(recognized.split(separator: "\n").contains(Substring(payload)))
+    }
+
+    @Test func multiImageQROfflineRecognitionKeepsOrderAndContinuesAfterInvalidFile() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let first = folder.appendingPathComponent("First.png")
+        let broken = folder.appendingPathComponent("Broken.png")
+        let last = folder.appendingPathComponent("Last.png")
+        let firstPayload = "https://example.com/first"
+        let lastPayload = "https://example.com/last"
+        try qrImage(firstPayload).write(to: first)
+        try Data([1, 2, 3]).write(to: broken)
+        try qrImage(lastPayload).write(to: last)
+
+        let batch = try await ImageTextRecognition.recognizeFiles([first, broken, last], mode: .qrOnly)
+        #expect(batch.texts == [firstPayload, lastPayload])
+        #expect(batch.text == firstPayload + "\n\n" + lastPayload)
+        #expect(batch.failures.map(\.name) == ["Broken.png"])
+    }
+
+    private func qrImage(_ payload: String) throws -> Data {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(payload.utf8)
         let output = try #require(filter.outputImage).transformed(by: CGAffineTransform(scaleX: 10, y: 10))
@@ -43,8 +67,7 @@ struct ImageTextRecognitionTests {
         let destination = try #require(CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil))
         CGImageDestinationAddImage(destination, image, nil)
         try #require(CGImageDestinationFinalize(destination))
-        let recognized = try await ImageTextRecognition.recognize(data as Data)
-        #expect(recognized.split(separator: "\n").contains(Substring(payload)))
+        return data as Data
     }
 
     @Test func rejectsUnreadableImage() async {

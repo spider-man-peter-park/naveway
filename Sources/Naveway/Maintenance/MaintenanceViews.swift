@@ -214,16 +214,16 @@ struct AppsView: View {
         panel.allowedContentTypes = [.applicationBundle]
         panel.treatsFilePackagesAsDirectories = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        openAppData(bundleID: Bundle(url: url)?.bundleIdentifier, name: url.deletingPathExtension().lastPathComponent)
+        openAppData(bundleID: Bundle(url: url)?.bundleIdentifier, name: url.deletingPathExtension().lastPathComponent, bundle: url)
     }
 
-    private func openAppData(bundleID: String?, name: String) {
+    private func openAppData(bundleID: String?, name: String, bundle: URL? = nil) {
         guard let bundleID, CleanupCandidate.validBundleID(bundleID),
               bundleID != Bundle.main.bundleIdentifier else {
             bundleError = true
             return
         }
-        cleanup = .app(name: name, bundleID: bundleID)
+        cleanup = .app(name: name, data: AppDataScope(bundleID: bundleID, selectedBundle: bundle))
     }
 
     var body: some View {
@@ -253,7 +253,7 @@ struct AppsView: View {
                         Text(app.version).foregroundStyle(.secondary)
                         if !app.systemApp, app.file.url.path != Bundle.main.bundlePath {
                             Button("App Data…") {
-                                openAppData(bundleID: Bundle(url: app.file.url)?.bundleIdentifier, name: app.name)
+                                openAppData(bundleID: app.bundleID, name: app.name, bundle: app.file.url)
                             }
                         }
                         ItemActions(item: app.file, root: app.root, isApp: true,

@@ -7,11 +7,13 @@ struct PhotoSignature: Sendable {
     let difference: UInt64
     let aspect: Double
     let color: [Int]
+    let blockColors: [Int]
 
     func resembles(_ other: Self) -> Bool {
         abs(log(aspect / other.aspect)) < 0.12
             && (difference ^ other.difference).nonzeroBitCount <= 5
             && zip(color, other.color).allSatisfy { abs($0.0 - $0.1) <= 24 }
+            && zip(blockColors, other.blockColors).allSatisfy { abs($0.0 - $0.1) <= 36 }
     }
 }
 
@@ -81,7 +83,23 @@ struct SimilarPhotoReport: Sendable {
         let colors = (0..<3).map { channel in
             (0..<72).reduce(0) { $0 + Int(pixels[$1 * 4 + channel]) } / 72
         }
-        return PhotoSignature(difference: hash, aspect: Double(thumbnail.width) / Double(thumbnail.height), color: colors)
+        var blocks: [Int] = []
+        for rows in [0..<4, 4..<8] {
+            for columns in [0..<4, 4..<9] {
+                var totals = [0, 0, 0]
+                for row in rows {
+                    for column in columns {
+                        let offset = row * 36 + column * 4
+                        for channel in totals.indices {
+                            totals[channel] += Int(pixels[offset + channel])
+                        }
+                    }
+                }
+                blocks.append(contentsOf: totals.map { $0 / (rows.count * columns.count) })
+            }
+        }
+        return PhotoSignature(difference: hash, aspect: Double(thumbnail.width) / Double(thumbnail.height),
+                              color: colors, blockColors: blocks)
     }
 }
 

@@ -22,17 +22,47 @@ struct ScrollStitchTests {
         }
     }
 
-    private func makeImage() throws -> CGImage {
+    @Test func rejectsOverlapWhenOnlySampledColumnsMatch() throws {
+        let first = try makeImage(width: 800, height: 64) { x, y in
+            [UInt8(x % 250), UInt8(y), 0, 255]
+        }
+        let second = try makeImage(width: 800, height: 64) { x, y in
+            [UInt8(x % 250), UInt8(y + 16), x.isMultiple(of: 10) ? 0 : 255, 255]
+        }
+        #expect(throws: ScrollStitch.StitchError.overlap) {
+            _ = try ScrollStitch.append(combined: first, previous: first, next: second, direction: .down)
+        }
+    }
+
+    @Test func keepsExistingOverlapAndEnforcesInitialFrameBudget() throws {
+        let source = try makeImage()
+        let first = try #require(source.cropping(to: CGRect(x: 0, y: 0, width: 30, height: 30)))
+        let next = try #require(source.cropping(to: CGRect(x: 0, y: 15, width: 30, height: 30)))
+        let original = try makeImage(width: 30, height: 30) { x, y in
+            [UInt8(x), UInt8(y), 255, 255]
+        }
+        let stitched = try ScrollStitch.append(combined: original, previous: first, next: next, direction: .down)
+        let existing = try #require(stitched.cropping(to: CGRect(x: 0, y: 0, width: 30, height: 30)))
+        #expect(try pixels(existing) == pixels(original))
+        try ScrollStitch.validateFrame(width: 10_000, height: 5_000)
+        #expect(throws: ScrollStitch.StitchError.limit) {
+            try ScrollStitch.validateFrame(width: 10_001, height: 5_000)
+        }
+        #expect(throws: ScrollStitch.StitchError.limit) {
+            try ScrollStitch.validateFrame(width: 30_001, height: 1)
+        }
+    }
+
+    private func makeImage(width: Int = 45, height: Int = 45,
+                           pixel: (Int, Int) -> [UInt8] = { x, y in [UInt8(5 * x), UInt8(5 * y), UInt8(x + y), 255] }) throws -> CGImage {
         var bytes: [UInt8] = []
-        for y in 0..<45 {
-            for x in 0..<45 {
-                bytes.append(contentsOf: [UInt8(5 * x), UInt8(5 * y), UInt8(x + y), 255])
-            }
+        for y in 0..<height {
+            for x in 0..<width { bytes.append(contentsOf: pixel(x, y)) }
         }
         let provider = try #require(CGDataProvider(data: Data(bytes) as CFData))
         let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
-        return try #require(CGImage(width: 45, height: 45, bitsPerComponent: 8, bitsPerPixel: 32,
-            bytesPerRow: 180, space: space, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+        return try #require(CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: 4 * width, space: space, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
             provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
     }
 

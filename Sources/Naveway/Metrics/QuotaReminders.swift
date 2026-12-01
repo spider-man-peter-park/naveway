@@ -6,6 +6,14 @@ final class NavewayNotifications: NSObject, UNUserNotificationCenterDelegate {
     static let shared = NavewayNotifications()
 
     @MainActor
+    func isAuthorized() async -> Bool {
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        let status = await center.notificationSettings().authorizationStatus
+        return status == .authorized || status == .provisional
+    }
+
+    @MainActor
     func authorize() async throws -> Bool {
         let center = UNUserNotificationCenter.current()
         center.delegate = self
@@ -26,16 +34,36 @@ final class QuotaReminders {
     private(set) var changing = false
     private var engine: ReminderEngine
     @ObservationIgnored private var worker: Task<Void, Never>?
-    private static let optionsKey = "naveway.quota.options"
+    private let optionsKey: String
     private let stateKey: String
     private let home: URL
+    private let defaults: UserDefaults
+    private let isAuthorized: @MainActor () async -> Bool
+    private let requestAuthorization: @MainActor () async throws -> Bool
+    private let readQuota: @MainActor (URL) async throws -> QuotaSnapshot
+    private static let permissionMessage = "Allow notifications for Naveway in System Settings."
 
-    init() {
-        home = CodexUsageSections.codexHome
-        let scope = Data(home.standardizedFileURL.path.utf8).base64EncodedString()
+    init(home: URL = CodexUsageSections.codexHome,
+         defaults: UserDefaults = .standard,
+         isAuthorized: @escaping @MainActor () async -> Bool = {
+             await NavewayNotifications.shared.isAuthorized()
+         },
+         requestAuthorization: @escaping @MainActor () async throws -> Bool = {
+             try await NavewayNotifications.shared.authorize()
+         },
+         readQuota: @escaping @MainActor (URL) async throws -> QuotaSnapshot = {
+             try await AppServerClient().readQuota(codexHome: $0)
+         }) {
+        let normalizedHome = home.resolvingSymlinksInPath().standardizedFileURL
+        self.home = normalizedHome
+        self.defaults = defaults
+        self.isAuthorized = isAuthorized
+        self.requestAuthorization = requestAuthorization
+        self.readQuota = readQuota
+        let scope = Data(normalizedHome.path.utf8).base64EncodedString()
+        optionsKey = "naveway.quota.options." + scope
         stateKey = "naveway.quota.state." + scope
-        let defaults = UserDefaults.standard
-        options = defaults.data(forKey: Self.optionsKey)
+        options = defaults.data(forKey: optionsKey)
             .flatMap { try? JSONDecoder().decode(ReminderOptions.self, from: $0) } ?? ReminderOptions()
         let state = defaults.data(forKey: stateKey)
             .flatMap { try? JSONDecoder().decode(ReminderState.self, from: $0) } ?? ReminderState()
@@ -47,11 +75,14 @@ final class QuotaReminders {
         var next = options
         next[keyPath: keyPath] = value
         changing = true
-        defer { changing = false }
+        defer {
+            changing = false
+            start()
+        }
         do {
             if next.anyEnabled, !options.anyEnabled,
-               try await NavewayNotifications.shared.authorize() == false {
-                message = "Allow notifications for Naveway in System Settings."
+               try await requestAuthorization() == false {
+                message = Self.permissionMessage
                 return
             }
         } catch {
@@ -66,7 +97,7 @@ final class QuotaReminders {
         let removingCredits = options.creditExpiryEnabled
             && (!next.creditExpiryEnabled || options.creditLeadTime != next.creditLeadTime)
         options = next
-        UserDefaults.standard.set(try? JSONEncoder().encode(next), forKey: Self.optionsKey)
+        defaults.set(try? JSONEncoder().encode(next), forKey: optionsKey)
         persistState()
         if removingCredits {
             let center = UNUserNotificationCenter.current()
@@ -75,40 +106,51 @@ final class QuotaReminders {
                 .filter { $0.hasPrefix(engine.creditPrefix) })
         }
         message = nil
-        start()
     }
 
     func start() {
-        guard worker == nil, options.anyEnabled else { return }
-        UNUserNotificationCenter.current().delegate = NavewayNotifications.shared
+        guard worker == nil, !changing, options.anyEnabled else { return }
         worker = Task { [weak self] in
-            let client = AppServerClient()
-            while !Task.isCancelled, let home = self?.home {
-                do {
-                    let snapshot = try await client.readQuota(codexHome: home)
-                    guard !Task.isCancelled else { return }
-                    await self?.deliver(snapshot)
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    self?.message = "Codex quota could not be checked using the current sign-in."
-                }
+            defer { self?.worker = nil }
+            while !Task.isCancelled, await self?.pollOnce() == true {
                 try? await Task.sleep(for: .seconds(120))
             }
         }
     }
 
-    private func deliver(_ snapshot: QuotaSnapshot) async {
-        let now = Date()
-        guard ReminderEngine.isFresh(snapshot, now: now) else { return }
-        let center = UNUserNotificationCenter.current()
-        let settings = await center.notificationSettings()
-        guard !Task.isCancelled else { return }
-        guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else {
-            message = "Allow notifications for Naveway in System Settings."
-            return
+    @discardableResult
+    func pollOnce() async -> Bool {
+        guard options.anyEnabled, !Task.isCancelled else { return false }
+        let permitted = await isAuthorized()
+        guard !Task.isCancelled else { return false }
+        guard permitted else {
+            message = Self.permissionMessage
+            return false
         }
+
+        do {
+            let snapshot = try await readQuota(home)
+            guard !Task.isCancelled else { return false }
+            return await deliver(snapshot)
+        } catch {
+            guard !Task.isCancelled else { return false }
+            message = "Codex quota could not be checked using the current sign-in."
+            return true
+        }
+    }
+
+    private func deliver(_ snapshot: QuotaSnapshot) async -> Bool {
+        let now = Date()
+        guard ReminderEngine.isFresh(snapshot, now: now) else { return true }
+        let permitted = await isAuthorized()
+        guard !Task.isCancelled else { return false }
+        guard permitted else {
+            message = Self.permissionMessage
+            return false
+        }
+        let center = UNUserNotificationCenter.current()
         let pending = await center.pendingNotificationRequests()
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled else { return false }
         let pendingIDs = Set(pending.map(\.identifier))
         let quota = engine.quotaRequests(snapshot, options: options, now: now)
         let credits = engine.creditRequests(snapshot, options: options, now: now, pendingIdentifiers: pendingIDs)
@@ -139,10 +181,11 @@ final class QuotaReminders {
             engine.acknowledge(request, now: now)
         }
         persistState()
+        return !Task.isCancelled
     }
 
     private func persistState() {
-        UserDefaults.standard.set(try? JSONEncoder().encode(engine.state), forKey: stateKey)
+        defaults.set(try? JSONEncoder().encode(engine.state), forKey: stateKey)
     }
 }
 

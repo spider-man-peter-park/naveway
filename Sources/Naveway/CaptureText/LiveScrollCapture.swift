@@ -91,8 +91,8 @@ private final class LiveScrollControls: NSObject, NSWindowDelegate {
         panel.orderFrontRegardless()
     }
 
-    func update(_ frames: Int) {
-        status.stringValue = "\(frames) \(frames == 1 ? "frame" : "frames") captured"
+    func update(_ frames: Int, warning: String? = nil) {
+        status.stringValue = warning ?? "\(frames) \(frames == 1 ? "frame" : "frames") captured"
     }
 
     func close() { panel.close() }
@@ -107,7 +107,7 @@ private final class LiveScrollControls: NSObject, NSWindowDelegate {
 
 enum LiveScrollCapture {
     @MainActor
-    static func record(region: CGRect, direction: ScrollDirection) async throws -> (Data, Int)? {
+    static func record(region: CGRect, direction: ScrollDirection) async throws -> (Data, Int, String?)? {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else {
             throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "The main display is unavailable."])
@@ -119,6 +119,7 @@ enum LiveScrollCapture {
         let width = Int((region.width * screen.width * scale).rounded())
         let height = Int((region.height * screen.height * scale).rounded())
         guard width >= 16, height >= 16, scale > 0 else { throw ScrollStitch.StitchError.size }
+        try ScrollStitch.validateFrame(width: width, height: height)
         let config = SCStreamConfiguration()
         config.sourceRect = CGRect(x: (region.minX * screen.width * scale).rounded() / scale,
                                    y: (region.minY * screen.height * scale).rounded() / scale,
@@ -142,7 +143,9 @@ enum LiveScrollCapture {
         try await Task.sleep(for: .milliseconds(350))
         guard controls.result == nil else { return nil }
         var previous = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        try ScrollStitch.validateFrame(width: previous.width, height: previous.height)
         var combined = previous
+        var warning: String?
         var frames = 1
         controls.update(frames)
 
@@ -159,10 +162,13 @@ enum LiveScrollCapture {
                 combined = stitched
                 previous = next
                 frames += 1
+                warning = nil
                 controls.update(frames)
             } catch ScrollStitch.StitchError.overlap {
-                continue
-            } catch ScrollStitch.StitchError.limit {
+                warning = "Scroll in smaller steps and retry. Earlier frames are kept."
+                controls.update(frames, warning: warning)
+            } catch let error as ScrollStitch.StitchError {
+                warning = error.localizedDescription
                 break
             }
         }
@@ -171,6 +177,6 @@ enum LiveScrollCapture {
         guard let data = NSBitmapImageRep(cgImage: combined).representation(using: .png, properties: [:]) else {
             throw ScrollStitch.StitchError.render
         }
-        return (data, frames)
+        return (data, frames, warning)
     }
 }

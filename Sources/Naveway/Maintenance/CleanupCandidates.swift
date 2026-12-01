@@ -89,16 +89,41 @@ struct CleanupCandidate: Identifiable {
     }
 }
 
+struct AppDataScope {
+    let bundleID: String
+    let selectedBundle: URL?
+
+    func protectedInstallations(registeredURLs: [URL], searchRoots: [URL]) -> [URL] {
+        let selected = selectedBundle?.resolvingSymlinksInPath().standardizedFileURL
+        var roots = searchRoots
+        if let selected { roots.append(selected.deletingLastPathComponent()) }
+        let paths = registeredURLs + InstalledApp.discover(in: roots).filter {
+            $0.bundleID?.caseInsensitiveCompare(bundleID) == .orderedSame
+        }.map(\.id)
+
+        let selectedIdentity = selected.flatMap { InventoryItem(url: $0, directory: true)?.identity }
+        var identities: Set<InventoryItem.Identity> = []
+        return paths.map { $0.resolvingSymlinksInPath().standardizedFileURL }.sorted { $0.path < $1.path }.filter { url in
+            guard url.path != selected?.path,
+                  url.pathExtension.lowercased() == "app",
+                  let item = InventoryItem(url: url, directory: true),
+                  item.identity != selectedIdentity,
+                  Bundle(url: url)?.bundleIdentifier?.caseInsensitiveCompare(bundleID) == .orderedSame else { return false }
+            return identities.insert(item.identity).inserted
+        }
+    }
+}
+
 struct CleanupPreview: View {
     enum Scope: Identifiable {
-        case app(name: String, bundleID: String)
+        case app(name: String, data: AppDataScope)
         case browser
         case browserPrivacy
         case launchAgents
 
         var id: String {
             switch self {
-            case let .app(_, bundleID): "app:" + bundleID
+            case let .app(_, data): "app:" + data.bundleID
             case .browser: "browser"
             case .browserPrivacy: "browserPrivacy"
             case .launchAgents: "launchAgents"
@@ -117,6 +142,7 @@ struct CleanupPreview: View {
 
     let scope: Scope
     @Environment(\.dismiss) private var dismiss
+    @ViewState private var protectedInstallations: [URL] = []
     @ViewState private var candidates: [CleanupCandidate] = []
     @ViewState private var selected: Set<URL> = []
     @ViewState private var confirming = false
@@ -130,6 +156,12 @@ struct CleanupPreview: View {
             switch scope {
             case .app:
                 Text("Review separately from the application. Application Support and preferences may contain your data.")
+                if !protectedInstallations.isEmpty {
+                    Text("These files are shared with another installation. You can inspect the files while the other application uses them.")
+                    ForEach(protectedInstallations, id: \.self) { installation in
+                        Text(installation.path).font(.caption).textSelection(.enabled)
+                    }
+                }
             case .browser:
                 Text("Caches for Safari and Chrome’s default profile. Quit both browsers before cleanup.")
             case .browserPrivacy:
@@ -166,7 +198,7 @@ struct CleanupPreview: View {
                         ItemActions(item: candidate.item, root: candidate.root, isApp: false,
                                     canTrash: canTrash, isDirectory: candidate.isDirectory,
                                     beforeTrash: {
-                                        try requireClosed()
+                                        try requireTrashAllowed()
                                         try candidate.verifyReady()
                                     }, onChange: load)
                     }
@@ -196,18 +228,32 @@ struct CleanupPreview: View {
 
     private var canTrash: Bool {
         if case .launchAgents = scope { return false }
-        return true
+        return protectedInstallations.isEmpty
     }
 
-    private func requireClosed() throws {
+    private func relatedInstallations() -> [URL] {
+        guard case let .app(_, data) = scope else { return [] }
+        return data.protectedInstallations(
+            registeredURLs: NSWorkspace.shared.urlsForApplications(withBundleIdentifier: data.bundleID),
+            searchRoots: InstalledApp.standardRoots
+        )
+    }
+
+    private func requireTrashAllowed() throws {
+        guard relatedInstallations().isEmpty else {
+            throw CocoaError(.fileWriteNoPermission, userInfo: [
+                NSLocalizedDescriptionKey: "The application’s data is shared with another installation."
+            ])
+        }
         let bundleIDs: Set<String>
         switch scope {
-        case let .app(_, bundleID): bundleIDs = [bundleID]
+        case let .app(_, data): bundleIDs = [data.bundleID]
         case .browser, .browserPrivacy: bundleIDs = ["com.apple.Safari", "com.google.Chrome"]
         case .launchAgents: bundleIDs = []
         }
         guard !NSWorkspace.shared.runningApplications.contains(where: {
-            $0.bundleIdentifier.map(bundleIDs.contains) == true
+            guard let runningID = $0.bundleIdentifier else { return false }
+            return bundleIDs.contains { $0.caseInsensitiveCompare(runningID) == .orderedSame }
         }) else {
             throw CocoaError(.fileWriteNoPermission, userInfo: [
                 NSLocalizedDescriptionKey: "Quit the associated applications before moving their data to Trash."
@@ -218,7 +264,7 @@ struct CleanupPreview: View {
     private func trashSelection() {
         let items = selectedItems
         do {
-            try requireClosed()
+            try requireTrashAllowed()
             for candidate in items {
                 try candidate.verifyReady()
             }
@@ -232,7 +278,7 @@ struct CleanupPreview: View {
         var failures: [String] = []
         for candidate in items {
             do {
-                try requireClosed()
+                try requireTrashAllowed()
                 try candidate.verifyReady()
                 try FileManager.default.trashItem(at: candidate.item.url, resultingItemURL: nil)
                 moved += 1
@@ -246,9 +292,10 @@ struct CleanupPreview: View {
 
     private func load() {
         selected = []
+        protectedInstallations = relatedInstallations()
         let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().standardizedFileURL
         switch scope {
-        case let .app(_, bundleID): candidates = CleanupCandidate.appData(bundleID: bundleID, home: home)
+        case let .app(_, data): candidates = CleanupCandidate.appData(bundleID: data.bundleID, home: home)
         case .browser: candidates = CleanupCandidate.browserCaches(home: home)
         case .browserPrivacy: candidates = CleanupCandidate.browserPrivacyData(home: home)
         case .launchAgents: candidates = CleanupCandidate.launchAgents(home: home)

@@ -2,68 +2,7 @@ import Foundation
 import Security
 import SwiftUI
 import Translation
-
-struct SavedTranslation: Codable, Identifiable, Equatable {
-    let id: UUID
-    let source: String
-    let result: String
-    let provider: String
-    let language: String
-    var favorite: Bool
-}
-
-struct TranslationHistory: Codable {
-    private(set) var entries: [SavedTranslation] = []
-
-    mutating func record(source: String, result: String, provider: String, language: String) {
-        let index = entries.firstIndex {
-            $0.source == source && $0.result == result && $0.provider == provider && $0.language == language
-        }
-        let entry = index.map { entries.remove(at: $0) }
-            ?? SavedTranslation(id: UUID(), source: source, result: result, provider: provider,
-                                language: language, favorite: false)
-        entries.insert(entry, at: 0)
-        let recent = entries.filter { !$0.favorite }
-        if recent.count > 50 {
-            let retained = Set(recent.prefix(50).map(\.id))
-            entries.removeAll { !$0.favorite && !retained.contains($0.id) }
-        }
-    }
-
-    mutating func toggleFavorite(_ id: UUID) {
-        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
-        entries[index].favorite.toggle()
-    }
-}
-
-private enum TranslationProvider: String, CaseIterable, Identifiable {
-    case apple = "Apple"
-    case deepLFree = "DeepL Free"
-    case deepLPro = "DeepL Pro"
-
-    var id: Self { self }
-
-    var host: String {
-        self == .deepLFree ? "api-free.deepl.com" : "api.deepl.com"
-    }
-}
-
-private enum TranslationLanguage: String, CaseIterable, Identifiable {
-    case english = "en"
-    case chinese = "zh-Hans"
-    case french = "fr"
-    case german = "de"
-    case japanese = "ja"
-    case korean = "ko"
-    case spanish = "es"
-
-    var id: Self { self }
-    var title: String { Locale.current.localizedString(forIdentifier: rawValue) ?? rawValue }
-
-    var deepLCode: String {
-        self == .english ? "EN-US" : rawValue.uppercased()
-    }
-}
+import UniformTypeIdentifiers
 
 private enum TranslationProviderError: LocalizedError {
     case credential(OSStatus)
@@ -115,20 +54,23 @@ private enum TranslationKeychain {
 private struct DeepLRequest: Encodable {
     let text: [String]
     let target_lang: String
+    let source_lang: String?
 
     struct Response: Decodable {
         struct Result: Decodable { let text: String }
         let translations: [Result]
     }
 
-    static func translate(_ text: String, language: TranslationLanguage, provider: TranslationProvider) async throws -> String {
-        guard let url = URL(string: "https://\(provider.host)/v2/translate") else { throw URLError(.badURL) }
-        let key = try TranslationKeychain.read(for: provider)
+    static func translate(_ context: TranslationContext) async throws -> String {
+        guard let url = URL(string: "https://\(context.provider.host)/v2/translate") else { throw URLError(.badURL) }
+        let key = try TranslationKeychain.read(for: context.provider)
         var request = URLRequest(url: url, timeoutInterval: 25)
         request.httpMethod = "POST"
         request.setValue("DeepL-Auth-Key " + key, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(Self(text: [text], target_lang: language.deepLCode))
+        request.httpBody = try JSONEncoder().encode(Self(
+            text: [context.text], target_lang: context.target.deepLCode, source_lang: context.sourceLanguage?.deepLSourceCode
+        ))
         let (data, response) = try await URLSession.shared.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else { throw TranslationProviderError.requestFailed(status) }
@@ -146,14 +88,15 @@ struct TranslationWorkspace: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("translation.saveHistory") private var saveHistory = false
     @AppStorage("translation.history") private var savedHistory = Data()
+    @AppStorage("translation.recentHistoryLimit") private var recentLimit = 50
     @ViewState private var provider: TranslationProvider = .apple
     @ViewState private var language: TranslationLanguage = .english
+    @ViewState private var sourceLanguage: TranslationLanguage?
     @ViewState private var config: TranslationSession.Configuration?
-    @ViewState private var submitted: String?
-    @ViewState private var result = ""
+    @ViewState private var submitted: TranslationRequest?
+    @ViewState private var presentation: TranslationPresentation?
     @ViewState private var key = ""
     @ViewState private var message: String?
-    @ViewState private var busy = false
     @ViewState private var favoritesOnly = false
     @ViewState private var networkTask: Task<Void, Never>?
 
@@ -163,11 +106,16 @@ struct TranslationWorkspace: View {
                 Picker("Service", selection: $provider) {
                     ForEach(TranslationProvider.allCases) { Text($0.rawValue).tag($0) }
                 }
+                Picker("Source", selection: $sourceLanguage) {
+                    Text("Automatic").tag(nil as TranslationLanguage?)
+                    ForEach(TranslationLanguage.allCases) { Text($0.title).tag(Optional($0)) }
+                }
                 Picker("Target", selection: $language) {
                     ForEach(TranslationLanguage.allCases) { Text($0.title).tag($0) }
                 }
                 Button("Translate", action: submit)
-                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
+                    .disabled(context.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                              || sourceLanguage == language || busy)
                 if busy { ProgressView().controlSize(.small) }
             }
             .disabled(busy)
@@ -186,20 +134,25 @@ struct TranslationWorkspace: View {
                 .disabled(busy)
                 Text("DeepL receives the text when you press Translate.").foregroundStyle(.secondary)
             }
-            if !result.isEmpty {
-                ScrollView { Text(result).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
-                    .frame(maxHeight: 135)
-                HStack {
-                    SpeechActions(text: result)
-                    Button("Copy Result") { copyToClipboard(result) }
-                }
+            if let displayed = presentation?.visible(for: context) {
+                resultView(displayed).id(displayed.entry.id)
             }
             if let message { Text(message).foregroundStyle(.secondary) }
             HStack {
                 Toggle("Save history on this Mac", isOn: $saveHistory)
                 Toggle("Favorites only", isOn: $favoritesOnly)
+                Spacer()
+                Menu("Export…") {
+                    Button("Export History as Markdown…") { export(.history) }.disabled(history.entries.isEmpty)
+                    Button("Export Favorites as Markdown…") { export(.favorites) }
+                        .disabled(!history.entries.contains(where: \.favorite))
+                }
             }
             .toggleStyle(.checkbox)
+            Picker("Recent history capacity", selection: $recentLimit) {
+                ForEach([25, 50, 100, 250, 500], id: \.self) { limit in Text("\(limit)").tag(limit) }
+            }
+            .fixedSize()
             let entries = history.entries.filter { !favoritesOnly || $0.favorite }
             if entries.isEmpty {
                 ContentUnavailableView("No saved translations", systemImage: "clock")
@@ -209,16 +162,18 @@ struct TranslationWorkspace: View {
                         VStack(alignment: .leading) {
                             Text(entry.source).lineLimit(1)
                             Text(entry.result).lineLimit(2).foregroundStyle(.secondary)
+                            Text(provenance(entry)).font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
                         Button(entry.favorite ? "Remove Favorite" : "Favorite",
                                systemImage: entry.favorite ? "star.fill" : "star") {
                             var updated = history
-                            updated.toggleFavorite(entry.id)
+                            updated.toggleFavorite(entry.id, recentLimit: recentLimit)
                             store(updated)
                         }
                         .labelStyle(.iconOnly)
-                        Button("Show Result") { result = entry.result }
+                        Button("Show Saved Result") { presentation = .history(entry) }
+                            .disabled(busy)
                     }
                 }
             }
@@ -229,19 +184,31 @@ struct TranslationWorkspace: View {
         }
         .padding(24)
         .frame(minWidth: 600, minHeight: 450)
-        .translationTask(config) { session in
-            guard let submitted else { return }
+        .translationTask(config) { [submitted] session in
+            guard let request = submitted, request.context.provider == .apple else { return }
             do {
-                let response = try await session.translate(submitted)
+                let response = try await session.translate(request.context.text)
                 guard !Task.isCancelled else { return }
-                complete(response.targetText, source: submitted, via: .apple, target: language)
+                complete(response.targetText, for: request)
             } catch {
                 guard !Task.isCancelled else { return }
-                message = error.localizedDescription
-                busy = false
+                fail(error, for: request)
             }
         }
-        .onChange(of: provider) { key = ""; message = nil }
+        .onChange(of: provider) { key = "" }
+        .onChange(of: context) {
+            message = nil
+            if let presentation, !presentation.historical { self.presentation = nil }
+            if let submitted, submitted.context != context {
+                networkTask?.cancel()
+                submittedTranslationEnded()
+            }
+        }
+        .onChange(of: recentLimit) {
+            var updated = history
+            updated.trimRecent(to: recentLimit)
+            store(updated)
+        }
         .onDisappear { networkTask?.cancel() }
     }
 
@@ -253,39 +220,102 @@ struct TranslationWorkspace: View {
         if let data = try? JSONEncoder().encode(updated) { savedHistory = data }
     }
 
-    private func submit() {
-        let target = language
-        let service = provider
-        message = nil
-        result = ""
-        busy = true
-        if service == .apple {
-            submitted = text
-            let targetLanguage = Locale.Language(identifier: target.rawValue)
-            if config?.target == targetLanguage { config?.invalidate() }
-            else { config = TranslationSession.Configuration(source: nil, target: targetLanguage) }
-        } else {
-            networkTask = Task {
-                do {
-                    let output = try await DeepLRequest.translate(text, language: target, provider: service)
-                    guard !Task.isCancelled else { return }
-                    complete(output, source: text, via: service, target: target)
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    message = error.localizedDescription
-                    busy = false
+    private var context: TranslationContext {
+        TranslationContext(text: text, provider: provider, sourceLanguage: sourceLanguage, target: language)
+    }
+
+    private var busy: Bool { submitted != nil }
+
+    private func provenance(_ entry: SavedTranslation) -> String {
+        let source = entry.sourceLanguage.flatMap { Locale.current.localizedString(forIdentifier: $0) }
+            ?? entry.sourceLanguage ?? "Automatic"
+        let target = Locale.current.localizedString(forIdentifier: entry.language) ?? entry.language
+        return "\(entry.provider) · \(source) → \(target)"
+    }
+
+    private func resultView(_ displayed: TranslationPresentation) -> some View {
+        let entry = displayed.entry
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(displayed.historical ? "Saved Result · \(provenance(entry))" : provenance(entry))
+                .font(.callout.weight(.medium))
+            ScrollView {
+                Text(entry.result).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 135)
+            HStack {
+                SpeechActions(text: entry.result, language: entry.language,
+                              title: displayed.historical ? "Read Saved Result" : "Read Translation",
+                              original: .init(text: entry.source, language: entry.sourceLanguage,
+                                              title: displayed.historical ? "Read Saved Original" : "Read Original"))
+                Button(displayed.historical ? "Copy Saved Result" : "Copy Result") {
+                    copyToClipboard(entry.result)
                 }
             }
         }
     }
 
-    private func complete(_ output: String, source: String, via service: TranslationProvider, target: TranslationLanguage) {
-        result = output
+    private func export(_ selection: TranslationHistory.Export) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
+        panel.nameFieldStringValue = selection == .history ? "Translation History.md" : "Favorite Translations.md"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try history.exportMarkdown(selection).write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            message = error.localizedDescription
+        }
+    }
+
+    private func submit() {
+        let request = TranslationRequest(context: context)
+        message = nil
+        presentation = nil
+        submitted = request
+        if request.context.provider == .apple {
+            let source = request.context.sourceLanguage.map { Locale.Language(identifier: $0.rawValue) }
+            let target = Locale.Language(identifier: request.context.target.rawValue)
+            if config?.source == source, config?.target == target {
+                config?.invalidate()
+            } else {
+                config = TranslationSession.Configuration(source: source, target: target)
+            }
+        } else {
+            networkTask = Task {
+                do {
+                    let output = try await DeepLRequest.translate(request.context)
+                    guard !Task.isCancelled else { return }
+                    complete(output, for: request)
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    fail(error, for: request)
+                }
+            }
+        }
+    }
+
+    private func submittedTranslationEnded() {
         submitted = nil
-        busy = false
+        networkTask = nil
+    }
+
+    private func fail(_ error: Error, for request: TranslationRequest) {
+        guard submitted?.id == request.id, context == request.context else { return }
+        submittedTranslationEnded()
+        message = error.localizedDescription
+    }
+
+    private func complete(_ output: String, for request: TranslationRequest) {
+        guard submitted?.id == request.id, context == request.context else { return }
+        let submittedContext = request.context
+        let entry = SavedTranslation(id: UUID(), source: submittedContext.text, result: output,
+                                     provider: submittedContext.provider.rawValue, language: submittedContext.target.rawValue,
+                                     sourceLanguage: submittedContext.sourceLanguage?.rawValue, favorite: false)
+        presentation = .current(entry, submittedContext)
+        submittedTranslationEnded()
         if saveHistory {
             var updated = history
-            updated.record(source: source, result: output, provider: service.rawValue, language: target.rawValue)
+            updated.record(source: entry.source, result: entry.result, provider: entry.provider,
+                           language: entry.language, sourceLanguage: entry.sourceLanguage, recentLimit: recentLimit)
             store(updated)
         }
     }

@@ -35,18 +35,39 @@ struct SelectionInbox {
 }
 
 struct SpeechActions: View {
+    struct Original {
+        let text: String
+        let language: String?
+        let title: String
+    }
+
     let text: String
+    var language: String? = nil
+    var title = "Read Aloud"
+    var original: Original? = nil
     @ViewState private var synthesizer = AVSpeechSynthesizer()
 
     var body: some View {
-        Button("Read Aloud", systemImage: "speaker.wave.2") {
-            synthesizer.stopSpeaking(at: .immediate)
-            synthesizer.speak(AVSpeechUtterance(string: text))
+        if let original {
+            readButton(original.title, text: original.text, language: original.language)
         }
-        .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        readButton(title, text: text, language: language)
         Button("Stop", systemImage: "stop.fill") {
             synthesizer.stopSpeaking(at: .immediate)
         }
         .onDisappear { synthesizer.stopSpeaking(at: .immediate) }
+    }
+
+    private func readButton(_ title: String, text: String, language: String?) -> some View {
+        Button(title, systemImage: "speaker.wave.2") {
+            synthesizer.stopSpeaking(at: .immediate)
+            let utterance = AVSpeechUtterance(string: text)
+            if let language {
+                utterance.voice = AVSpeechSynthesisVoice(language: language)
+                    ?? AVSpeechSynthesisVoice.speechVoices().first { $0.language.hasPrefix(language + "-") }
+            }
+            synthesizer.speak(utterance)
+        }
+        .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 }

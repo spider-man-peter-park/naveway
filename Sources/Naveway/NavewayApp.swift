@@ -38,6 +38,7 @@ enum ToolPage: String, CaseIterable, Identifiable {
 
 @MainActor
 struct NavewayApplication: App {
+    @NSApplicationDelegateAdaptor(NavewayRecordingDelegate.self) private var recordingDelegate
     @ViewState private var selection: ToolPage? = .capture
     @ViewState private var monitor = MonitorModel()
     @ViewState private var reminders = QuotaReminders()
@@ -79,6 +80,7 @@ struct NavewayApplication: App {
             }
             .navigationTitle(selection?.rawValue ?? Brand.name)
             .frame(minWidth: 680, minHeight: 430)
+            .onOpenURL(perform: openTranslationLink)
             .onAppear {
                 monitor.reconcile()
                 reminders.start()
@@ -103,6 +105,8 @@ struct NavewayApplication: App {
         MenuBarExtra {
             Button(shortcutAvailable ? "Translate Selected Text (⌥⇧T)" : "Translate Selected Text",
                    systemImage: "character.cursor.ibeam", action: translateSelection)
+            Button("Open Translation Input", systemImage: "keyboard") { showTextTools() }
+            Button("Translate Clipboard", systemImage: "clipboard", action: translateClipboard)
             Button("Copy Screen Text…", systemImage: "text.viewfinder", action: copyScreenText)
                 .disabled(copyingScreen)
             Divider()
@@ -137,6 +141,30 @@ struct NavewayApplication: App {
         } label: {
             Text(monitor.menuTitle(readout)).monospacedDigit()
         }
+    }
+
+    private func openTranslationLink(_ url: URL) {
+        guard let command = TranslationLink(url: url) else { return }
+        switch command {
+        case .openInput: showTextTools()
+        case let .translate(text): showTextTools(translation: text)
+        }
+    }
+
+    private func translateClipboard() {
+        guard let text = NSPasteboard.general.string(forType: .string),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            showTextToolsError("The clipboard does not contain text.")
+            return
+        }
+        showTextTools(translation: text)
+    }
+
+    private func showTextTools(translation: String? = nil) {
+        selectionInbox.submit(translation)
+        selectionMessage = nil
+        selection = .text
+        show("workspace")
     }
 
     private func translateSelection() {
@@ -216,13 +244,20 @@ private struct AboutView: View {
 
 @available(macOS 15.0, *)
 private struct RecordingWindow: View {
-    @StateObject private var recorder = ScreenRecorder()
+    @ObservedObject private var recorder = ScreenRecorder.shared
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             RecordingView(recorder: recorder)
         }
         .padding(24)
-        .onDisappear { Task { await recorder.stop() } }
+        .onDisappear {
+            guard recorder.needsReview else { return }
+            Task {
+                let mayClose = await recorder.prepareToLeave("close the recording window")
+                if !mayClose { openWindow(id: "recorder") }
+            }
+        }
     }
 }

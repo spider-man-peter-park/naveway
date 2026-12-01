@@ -30,54 +30,102 @@ enum ScrollOverlap {
 enum ScrollStitch {
     static func append(combined: CGImage, previous: CGImage, next: CGImage, direction: ScrollDirection) throws -> CGImage {
         guard previous.width == next.width, previous.height == next.height else { throw StitchError.size }
-        let oldLines = try lineHashes(previous, direction: direction)
-        let newLines = try lineHashes(next, direction: direction)
-        guard let overlap = ScrollOverlap.length(oldLines, newLines) else { throw StitchError.overlap }
+        try validateFrame(width: combined.width, height: combined.height)
+        let oldPixels = try Raster(previous)
+        let newPixels = try Raster(next)
+        let oldLines = oldPixels.lineHashes(direction)
+        let newLines = newPixels.lineHashes(direction)
+        guard let overlap = ScrollOverlap.length(oldLines, newLines),
+              try oldPixels.matchesOverlap(newPixels, length: overlap, direction: direction) else {
+            throw StitchError.overlap
+        }
         let growth = oldLines.count - overlap
         let width = combined.width + (direction == .right ? growth : 0)
         let height = combined.height + (direction == .down ? growth : 0)
-        guard width <= 30_000, height <= 30_000, width * height <= 50_000_000 else { throw StitchError.limit }
+        try validateFrame(width: width, height: height)
         guard let context = bitmap(width: width, height: height) else { throw StitchError.render }
+        context.setBlendMode(.copy)
+        context.interpolationQuality = .none
         let previousRect = CGRect(x: 0, y: direction == .down ? growth : 0,
                                   width: combined.width, height: combined.height)
         context.draw(combined, in: previousRect)
-        let nextRect = CGRect(x: direction == .right ? width - next.width : 0,
-                              y: 0, width: next.width, height: next.height)
-        context.draw(next, in: nextRect)
+
+        let source = direction == .down
+            ? CGRect(x: 0, y: overlap, width: next.width, height: growth)
+            : CGRect(x: overlap, y: 0, width: growth, height: next.height)
+        let destination = direction == .down
+            ? CGRect(x: 0, y: 0, width: next.width, height: growth)
+            : CGRect(x: combined.width, y: 0, width: growth, height: next.height)
+        guard let strip = next.cropping(to: source) else { throw StitchError.render }
+        context.draw(strip, in: destination)
         guard let result = context.makeImage() else { throw StitchError.render }
         return result
     }
 
-    private static func lineHashes(_ image: CGImage, direction: ScrollDirection) throws -> [UInt64] {
-        guard image.width <= 30_000, image.height <= 30_000, image.width * image.height <= 50_000_000 else {
+    static func validateFrame(width: Int, height: Int) throws {
+        guard width > 0, height > 0, width <= 30_000, height <= 30_000, width <= 50_000_000 / height else {
             throw StitchError.limit
         }
-        guard let context = bitmap(width: image.width, height: image.height), let data = context.data else {
-            throw StitchError.render
+    }
+
+    private struct Raster {
+        let context: CGContext
+        let data: UnsafeRawPointer
+        let width: Int
+        let height: Int
+
+        init(_ image: CGImage) throws {
+            try ScrollStitch.validateFrame(width: image.width, height: image.height)
+            guard let bitmap = ScrollStitch.bitmap(width: image.width, height: image.height),
+                  let data = bitmap.data else { throw StitchError.render }
+            bitmap.setBlendMode(.copy)
+            bitmap.interpolationQuality = .none
+            bitmap.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            self.context = bitmap
+            self.data = UnsafeRawPointer(data)
+            width = image.width
+            height = image.height
         }
-        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        let pixels = data.assumingMemoryBound(to: UInt8.self)
-        let count = direction == .down ? image.height : image.width
-        let cross = direction == .down ? image.width : image.height
-        let stride = max(1, cross / 80)
-        return (0..<count).map { line in
-            var hash: UInt64 = 14695981039346656037
-            for offset in Swift.stride(from: 0, to: cross, by: stride) {
-                let x = direction == .down ? offset : line
-                let y = direction == .down ? line : offset
-                let index = y * context.bytesPerRow + x * 4
-                for channel in 0..<3 {
-                    hash = (hash ^ UInt64(pixels[index + channel])) &* 1099511628211
+
+        func lineHashes(_ direction: ScrollDirection) -> [UInt64] {
+            let count = direction == .down ? height : width
+            let cross = direction == .down ? width : height
+            let stride = max(1, cross / 80)
+            return (0..<count).map { line in
+                var hash: UInt64 = 14695981039346656037
+                for offset in Swift.stride(from: 0, to: cross, by: stride) {
+                    let x = direction == .down ? offset : line
+                    let y = direction == .down ? line : offset
+                    let pixel = data + y * context.bytesPerRow + x * 4
+                    for channel in 0..<4 {
+                        hash = (hash ^ UInt64(pixel.load(fromByteOffset: channel, as: UInt8.self))) &* 1099511628211
+                    }
+                }
+                return hash
+            }
+        }
+
+        func matchesOverlap(_ next: Raster, length: Int, direction: ScrollDirection) throws -> Bool {
+            let columns = direction == .down ? width : length
+            let rows = direction == .down ? length : height
+            let startX = direction == .right ? width - length : 0
+            let startY = direction == .down ? height - length : 0
+            for block in Swift.stride(from: 0, to: rows, by: 64) {
+                try Task.checkCancellation()
+                for row in block..<min(block + 64, rows) {
+                    let oldRow = data + (startY + row) * context.bytesPerRow + startX * 4
+                    let newRow = next.data + row * next.context.bytesPerRow
+                    guard memcmp(oldRow, newRow, columns * 4) == 0 else { return false }
                 }
             }
-            return hash
+            return true
         }
     }
 
     private static func bitmap(width: Int, height: Int) -> CGContext? {
         CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                   space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
-                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
     }
 
     enum StitchError: LocalizedError {
@@ -87,7 +135,7 @@ enum ScrollStitch {
             switch self {
             case .size: "Select a region with the same pixel dimensions as the previous frame."
             case .overlap: "No unique overlap. Retake the same viewport after scrolling about half a page."
-            case .limit: "The stitched image would exceed the size limit. Save the current image first."
+            case .limit: "Scroll capture supports up to 50 million pixels and 30,000 pixels per edge. Save your current result or retry with a smaller region."
             case .render: "The frames could not be converted to a stitched image."
             }
         }

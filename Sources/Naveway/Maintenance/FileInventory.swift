@@ -105,22 +105,27 @@ struct InstalledApp: Identifiable, Sendable {
     let root: URL
     let name: String
     let version: String
+    let bundleID: String?
     var id: URL { file.url }
     var systemApp: Bool { root.path.hasPrefix("/System/") }
 
-    static func discover() -> [Self] {
+    static var standardRoots: [URL] {
+        [URL(fileURLWithPath: "/Applications"), URL(fileURLWithPath: "/System/Applications"),
+         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
+    }
+
+    static func discover(in roots: [URL] = standardRoots) -> [Self] {
         let files = FileManager.default
-        let roots = [URL(fileURLWithPath: "/Applications"), URL(fileURLWithPath: "/System/Applications"),
-                     files.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
         return roots.flatMap { root -> [Self] in
             let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL
             let children = (try? files.contentsOfDirectory(at: canonicalRoot, includingPropertiesForKeys: nil,
                                                            options: .skipsHiddenFiles)) ?? []
             return children.compactMap { url in
                 guard url.pathExtension.lowercased() == "app", let file = InventoryItem(url: url, directory: true) else { return nil }
-                let version = Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+                let bundle = Bundle(url: url)
+                let version = bundle?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
                 return Self(file: file, root: canonicalRoot, name: url.deletingPathExtension().lastPathComponent,
-                            version: version ?? "—")
+                            version: version ?? "—", bundleID: bundle?.bundleIdentifier)
             }
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
