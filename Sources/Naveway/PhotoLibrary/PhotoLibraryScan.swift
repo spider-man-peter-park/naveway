@@ -14,7 +14,7 @@ struct PhotoDeletionPlan: Sendable {
 
     init(keeper: LibraryPhoto, members: [LibraryPhoto], selectedIDs: Set<String>) throws {
         let selected = members.filter { selectedIDs.contains($0.id) }
-        guard !selected.isEmpty, selected.count <= 30, selected.count == selectedIDs.count,
+        guard !selected.isEmpty, selected.count <= 30, Set(selected.map(\.id)) == selectedIDs, selected.count == selectedIDs.count,
               !selectedIDs.contains(keeper.id) else { throw PhotoReviewError.selection }
         self.keeper = keeper
         self.selected = selected
@@ -65,9 +65,10 @@ actor PhotoLibraryScan {
         return state
     }
 
-    func groups(after cursor: Int64) throws -> [LibraryMatchGroup] {
+    func groups(after cursor: Int64) throws -> (items: [LibraryMatchGroup], hasNext: Bool) {
         guard Self.hasAccess, let index else { throw PhotoReviewError.permission }
-        return try index.groups(after: cursor)
+        let page = try index.groups(after: cursor, limit: 13)
+        return (Array(page.prefix(12)), page.count > 12)
     }
     func members(_ group: LibraryMatchGroup, after cursor: String) throws -> [LibraryPhoto] {
         guard Self.hasAccess, let index else { throw PhotoReviewError.permission }

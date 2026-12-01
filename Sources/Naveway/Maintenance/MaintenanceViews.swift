@@ -110,15 +110,13 @@ struct StorageView: View {
                     }
                 }
                 Button("Disk Map…", systemImage: "rectangle.3.group") { showingDiskMap = true }
-                Menu("More Tools") {
-                    Button("Photos Library…", systemImage: "photo.stack") { photoLibrary = true }
-                    Button("Media Migration…", systemImage: "externaldrive") { showingMediaMigration = true }
-                }
+                Button("Media Migration…", systemImage: "externaldrive") { showingMediaMigration = true }
                 if root != nil {
                     Button("Rescan", systemImage: "arrow.clockwise") { scanID += 1 }
                     Button("Similar Photos…", systemImage: "photo.on.rectangle") { similarPhotos = true }
                 }
             }
+            Button("Photos Library…", systemImage: "photo.stack") { photoLibrary = true }
             if let root {
                 Picker("Report", selection: $duplicateMode) {
                     Text("Largest Files").tag(false)

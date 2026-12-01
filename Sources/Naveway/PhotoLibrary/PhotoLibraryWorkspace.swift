@@ -11,6 +11,7 @@ struct PhotoLibraryWorkspace: View {
     @ViewState private var running: UUID?
     @ViewState private var progress = LibraryScanProgress()
     @ViewState private var groups: [LibraryMatchGroup] = []
+    @ViewState private var hasNext = false
     @ViewState private var reviewing: LibraryMatchGroup?
     @ViewState private var cursors: [Int64] = [0]
     @ViewState private var note: String?
@@ -37,7 +38,7 @@ struct PhotoLibraryWorkspace: View {
                             .font(.caption).monospacedDigit()
                     }
                 }
-                Text("Compares locally available still images. Cloud-only items, bursts and Live Photos are skipped.")
+                Text("Compares local still-image thumbnails. Missing thumbnails, bursts, animations and Live Photos are skipped.")
                     .font(.callout).foregroundStyle(.secondary)
                 if let scan, running == nil {
                     if groups.isEmpty {
@@ -64,7 +65,7 @@ struct PhotoLibraryWorkspace: View {
                     HStack {
                         Button("Previous") { cursors.removeLast() }.disabled(cursors.count == 1)
                         Text("Page \(cursors.count)").monospacedDigit()
-                        Button("Next") { if let last = groups.last { cursors.append(last.id) } }.disabled(groups.count < 12)
+                        Button("Next") { if let last = groups.last { cursors.append(last.id) } }.disabled(!hasNext)
                     }
                 }
             } else {
@@ -101,7 +102,8 @@ struct PhotoLibraryWorkspace: View {
                 let first = try await session.groups(after: 0)
                 guard !Task.isCancelled, running == token else { return }
                 scan = session
-                groups = first
+                groups = first.items
+                hasNext = first.hasNext
                 progress = result
                 running = nil
             } catch {
@@ -112,7 +114,7 @@ struct PhotoLibraryWorkspace: View {
             guard let scan, running == nil, let cursor = cursors.last else { return }
             do {
                 let page = try await scan.groups(after: cursor)
-                if !Task.isCancelled { groups = page }
+                if !Task.isCancelled { groups = page.items; hasNext = page.hasNext }
             } catch { if !Task.isCancelled { note = error.localizedDescription } }
         }
         .onChange(of: phase) {
@@ -187,7 +189,7 @@ private struct PhotoGroupReview: View {
             HStack {
                 Button("Previous") { cursors.removeLast() }.disabled(cursors.count == 1)
                 Text("Page \(cursors.count)").monospacedDigit()
-                Button("Next") { if let last = photos.last { cursors.append(last.id) } }.disabled(photos.count < 30)
+                Button("Next") { if let last = photos.last { cursors.append(last.id) } }.disabled(photos.isEmpty || cursors.count * 30 >= group.count - 1)
                 Spacer()
                 Button("Move \(selected.count) to Recently Deleted…", role: .destructive) {
                     do { pending = try PhotoDeletionPlan(keeper: group.keeper, members: photos, selectedIDs: selected) }
