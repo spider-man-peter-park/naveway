@@ -26,7 +26,11 @@ final class BobPluginHTTP: NSObject, URLSessionDataDelegate, @unchecked Sendable
                 else { throw BobPluginFailure("Invalid binary request body.") }
             } else if let body = spec["body"], !(body is NSNull) {
                 if let string = body as? String { request.httpBody = Data(string.utf8) }
-                else if let fields = body as? [String: Any], request.value(forHTTPHeaderField: "Content-Type")?.hasPrefix("application/x-www-form-urlencoded") == true {
+                else if let fields = body as? [String: Any],
+                        (request.value(forHTTPHeaderField: "Content-Type") ?? "application/x-www-form-urlencoded").lowercased().hasPrefix("application/x-www-form-urlencoded") {
+                    if request.value(forHTTPHeaderField: "Content-Type") == nil {
+                        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                    }
                     var parts = URLComponents()
                     parts.queryItems = fields.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: String(describing: $0.value)) }
                     request.httpBody = Data((parts.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B").utf8)

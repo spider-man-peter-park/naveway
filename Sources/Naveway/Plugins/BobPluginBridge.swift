@@ -13,12 +13,13 @@ enum BobPluginBridge {
       for (const field of info.options || []) options[field.identifier] = field.defaultValue || "";
       Object.assign(options, service.options, job.sessionOptions);
       globalThis.$option = Object.freeze(options);
-      globalThis.$info = Object.freeze(info);
+      globalThis.$info = Object.freeze(service.package.originalManifest ? JSON.parse(service.package.originalManifest) : info);
       globalThis.$log = Object.freeze({info() {}, warn() {}, error() {}});
       const blob = value => Object.freeze({toBase64: () => value, toUTF8: () => decode(value)});
       globalThis.$data = Object.freeze({fromBase64: value => blob(String(value)), fromUTF8: value => blob(encode(String(value)))});
       function request(params) {
         if (!params || typeof params.url !== "string") throw Error("A URL is required.");
+        if (params.files?.length) throw Error("Multipart uploads are unavailable in this plugin host.");
         const spec = {method: params.method, url: params.url, header: params.header, body: params.body};
         if (spec.body && typeof spec.body.toBase64 === "function") {
           spec.bodyBase64 = spec.body.toBase64(); delete spec.body;

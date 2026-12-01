@@ -14,9 +14,9 @@ struct BobPluginTests {
             try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
             file = root.appendingPathComponent("fixture.bobplugin")
             let manifest: [String: Any] = ["identifier": "example.naveway." + kind.rawValue, "version": version,
-                "category": kind.rawValue, "name": "Fixture", "options": [
-                    ["identifier": "prefix", "type": "text", "title": "Prefix", "defaultValue": "default"],
-                    ["identifier": "secret", "type": "text", "title": "Token", "textConfig": ["type": "secure"]]
+                "category": kind.rawValue, "name": "Fixture", "sampleSource": "original", "options": [
+                    ["identifier": "prefix", "type": "text", "title": "Prefix", "defaultValue": "default", "textConfig": ["type": "visible"]],
+                    ["identifier": "secret", "type": "text", "title": "Token"]
                 ]]
             try JSONSerialization.data(withJSONObject: manifest).write(to: contents.appendingPathComponent("info.json"))
             try script.write(to: contents.appendingPathComponent("main.js"), atomically: true, encoding: .utf8)
@@ -40,6 +40,7 @@ struct BobPluginTests {
         let first = try Fixture(kind: .translate, script: """
             const helper = require('./helper');
             exports.supportLanguages = () => ['auto','en','fr'];
+            if ($info.sampleSource !== "original" || typeof $file !== "undefined") throw Error("Unexpected environment");
             exports.translate = q => q.onCompletion({result:{content:{format:'plain',text:$option.prefix + ':' + helper.render(q)}}});
             """, helper: "exports.render = q => q.detectTo + ':' + q.originalText.toUpperCase();")
         defer { first.close() }
@@ -67,6 +68,10 @@ struct BobPluginTests {
         let updated = try #require(try await reopened.list().first)
         #expect(updated.package.info.version == "1.1")
         #expect(!updated.enabled && updated.hosts.isEmpty)
+        try await reopened.configure(id: package.id, version: "1.1", enabled: true, options: [:], hosts: [])
+        var legacy = BobJob(service: try #require(try await reopened.list().first), inspect: false)
+        legacy.text = "legacy result"
+        #expect(try await BobPluginRunner.invoke(legacy, executable: update.executable).text == "legacy result")
         try await reopened.remove(id: package.id)
         #expect(try await store.list().isEmpty)
     }

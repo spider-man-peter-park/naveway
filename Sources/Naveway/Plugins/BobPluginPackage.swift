@@ -14,7 +14,7 @@ struct BobPluginOption: Codable, Identifiable {
     let menuValues: [Choice]?
     let textConfig: TextConfig?
     var id: String { identifier }
-    var secret: Bool { textConfig?.type == "secure" }
+    var secret: Bool { type == "text" && textConfig?.type != "visible" }
 }
 
 struct BobPluginManifest: Codable {
@@ -30,6 +30,7 @@ struct BobPluginPackage: Codable, Identifiable {
     var id: String { info.identifier }
     let info: BobPluginManifest
     let scripts: [String: String]
+    var originalManifest: String?
 }
 
 struct BobService: Codable, Identifiable {
@@ -72,7 +73,8 @@ enum BobPluginArchive {
                 throw BobPluginFailure("Unexpected member name in the plugin package.")
             }
         }
-        let manifest = try JSONDecoder().decode(BobPluginManifest.self, from: member(["-p", archive.path, "info.json"], limit: 96 * 1024))
+        let manifestData = try member(["-p", archive.path, "info.json"], limit: 96 * 1024)
+        let manifest = try JSONDecoder().decode(BobPluginManifest.self, from: manifestData)
         guard manifest.identifier.range(of: #"^[a-z0-9]+(\.[a-z0-9]+)*$"#, options: .regularExpression) != nil,
               !manifest.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               manifest.version.range(of: #"^[a-z0-9]+(\.[a-z0-9]+)*$"#, options: .regularExpression) != nil else {
@@ -97,7 +99,7 @@ enum BobPluginArchive {
             remaining -= bytes.count
             scripts[name] = source
         }
-        return BobPluginPackage(info: manifest, scripts: scripts)
+        return BobPluginPackage(info: manifest, scripts: scripts, originalManifest: String(data: manifestData, encoding: .utf8))
     }
 
     private static func member(_ arguments: [String], limit: Int) throws -> Data {
