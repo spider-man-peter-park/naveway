@@ -196,9 +196,10 @@ struct CaptureView: View {
             }
         }
         .sheet(item: $liveRegion) { source in
-            ScrollRegionPicker(image: source.image) { region, direction in
+            ScrollRegionPicker(image: source.image, allowsAutomatic: source.source.display.id == CGMainDisplayID()) {
+                region, direction, automatic in
                 liveRegion = nil
-                startLiveScroll(source.source, region: region, direction: direction)
+                startLiveScroll(source.source, region: region, direction: direction, automatic: automatic)
             }
         }
         .onAppear { displays = CaptureDisplay.connected() }
@@ -356,14 +357,14 @@ struct CaptureView: View {
         }
     }
 
-    private func startLiveScroll(_ source: PinnedDisplayCapture, region: CGRect, direction: LiveScrollMode) {
+    private func startLiveScroll(_ source: PinnedDisplayCapture, region: CGRect, direction: LiveScrollMode, automatic: Bool) {
         busy = true
         message = ""
         Task {
             defer { busy = false }
             do {
                 try await Task.sleep(for: .milliseconds(260))
-                guard let (data, frames, warning) = try await LiveScrollCapture.record(source: source, region: region, mode: direction),
+                guard let (data, frames, warning) = try await LiveScrollCapture.record(source: source, region: region, mode: direction, automatic: automatic),
                       let image = NSImage(data: data) else { return }
                 screenshot = data
                 preview = image
