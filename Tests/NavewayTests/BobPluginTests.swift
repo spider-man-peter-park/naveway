@@ -773,8 +773,11 @@ extension BobPluginTests {
         #expect(result == 0 && polls >= 2)
 
         // An explicit caller deadline still wins over the plugin's 95-second declaration.
-        await #expect(throws: BobPluginFailure.self) {
-            try await BobPluginRunner.invoke(job, timeout: 0.07, executable: fixture.executable)
+        do {
+            _ = try await BobPluginRunner.invoke(job, timeout: 0.07, executable: fixture.executable)
+            Issue.record("The explicit deadline did not stop the worker.")
+        } catch let failure as BobPluginFailure {
+            #expect(failure.errorDescription == "Plugin timed out.")
         }
     }
 
