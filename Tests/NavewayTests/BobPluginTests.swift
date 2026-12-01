@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import Naveway
@@ -172,6 +173,54 @@ struct BobPluginTests {
         let oversized = try Fixture(kind: .translate, script: String(repeating: " ", count: 2 * 1024 * 1024 + 1))
         defer { oversized.close() }
         #expect(throws: BobPluginFailure.self) { try BobPluginArchive.read(oversized.file) }
+    }
+
+    @Test func repeatedConcurrentWorkerSuccessTimeoutAndCancellationActuallyReapChildren() async throws {
+        let fixture = try Fixture(kind: .translate, script: """
+            function supportLanguages(){return ['en']}
+            function translate(q,done){
+                if (q.text === 'wait') { while(true){} }
+                done({result:{toParagraphs:['ok']}});
+            }
+            """)
+        defer { fixture.close() }
+        let service = try fixture.service()
+        for _ in 0..<3 {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for index in 0..<9 {
+                    group.addTask {
+                        let mode = index % 3
+                        var job = BobJob(service: service, inspect: false)
+                        job.text = mode == 0 ? "finish" : "wait"
+                        let token = UUID().uuidString
+                        let input = fixture.root.appendingPathComponent(token + ".input")
+                        let output = fixture.root.appendingPathComponent(token + ".output")
+                        try JSONEncoder().encode(job).write(to: input)
+                        try Data().write(to: output)
+                        let reader = try FileHandle(forReadingFrom: input)
+                        let writer = try FileHandle(forWritingTo: output)
+                        defer { try? reader.close(); try? writer.close() }
+                        let child = try BobChildProcess.launch(executable: fixture.executable, input: reader.fileDescriptor, output: writer.fileDescriptor)
+                        if mode == 0 {
+                            #expect(try await child.wait(timeout: 15) == 0)
+                            #expect(try JSONDecoder().decode(BobReply.self, from: Data(contentsOf: output)).text == "ok")
+                        } else if mode == 1 {
+                            await #expect(throws: BobPluginFailure.self) { try await child.wait(timeout: 0.13) }
+                        } else {
+                            let waiting = Task { try await child.wait(timeout: 15) }
+                            try await Task.sleep(for: .milliseconds(40))
+                            waiting.cancel()
+                            await #expect(throws: CancellationError.self) { try await waiting.value }
+                        }
+                        var status: Int32 = 0
+                        let remaining = waitpid(child.pid, &status, WNOHANG)
+                        let code = errno
+                        #expect(remaining == -1 && code == ECHILD)
+                    }
+                }
+                try await group.waitForAll()
+            }
+        }
     }
 
     @Test func deniesUnapprovedNetworkAndTerminatesAnUnresponsivePlugin() async throws {

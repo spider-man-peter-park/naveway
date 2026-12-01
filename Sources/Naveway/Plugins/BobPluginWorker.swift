@@ -39,28 +39,12 @@ enum BobPluginRunner {
             let inputHandle = try FileHandle(forReadingFrom: input)
             let outputHandle = try FileHandle(forWritingTo: output)
             defer { try? inputHandle.close(); try? outputHandle.close() }
-            let worker = Process()
-            worker.executableURL = executable
-            worker.arguments = ["--bob-plugin-worker"]
-            worker.environment = [:]
-            worker.standardInput = inputHandle
-            worker.standardOutput = outputHandle
-            worker.standardError = FileHandle.nullDevice
             try Task.checkCancellation()
-            try worker.run()
-            defer {
-                if worker.isRunning { kill(worker.processIdentifier, SIGKILL) }
-                worker.waitUntilExit()
-            }
-            let clock = ContinuousClock()
-            let deadline = clock.now + .seconds(timeout)
-            while worker.isRunning {
-                try Task.checkCancellation()
-                guard clock.now < deadline else { throw BobPluginFailure("Plugin timed out.") }
-                try await Task.sleep(for: .milliseconds(25))
-            }
+            let worker = try BobChildProcess.launch(executable: executable, input: inputHandle.fileDescriptor, output: outputHandle.fileDescriptor)
+            let exitStatus = try await worker.wait(timeout: timeout)
+            try Task.checkCancellation()
             let values = try output.resourceValues(forKeys: [.fileSizeKey])
-            guard worker.terminationStatus == 0, (values.fileSize ?? 0) < 16 * 1024 * 1024,
+            guard exitStatus == 0, (values.fileSize ?? 0) < 16 * 1024 * 1024,
                   let result = try? JSONDecoder().decode(BobReply.self, from: Data(contentsOf: output)) else {
                 throw BobPluginFailure("The plugin worker stopped without returning a valid response.")
             }
