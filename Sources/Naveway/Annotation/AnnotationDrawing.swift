@@ -56,6 +56,7 @@ struct AnnotationMark {
     var label = ""
     var ink: AnnotationInk = .red
     var weight: CGFloat = 1
+    var style = AnnotationStyle()
 
     func position(_ point: CGPoint, size: CGSize) -> CGPoint {
         CGPoint(x: point.x * size.width, y: point.y * size.height)
@@ -67,6 +68,7 @@ struct AnnotationMark {
     }
 
     var isValid: Bool {
+        if usesBrush { return !points.isEmpty || start != end || style.mask == .brush }
         switch tool {
         case .text: return !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .step: return true
@@ -84,7 +86,7 @@ enum AnnotationDrawing {
         let a = mark.position(mark.start, size: size), b = mark.position(mark.end, size: size)
         let box = mark.bounds(in: size)
         let unit = max(1.5, min(size.width, size.height) / 280) * mark.weight
-        let ink = mark.ink.color
+        let ink = mark.style.customInk?.color ?? mark.ink.color
         context.saveGState()
         defer { context.restoreGState() }
         context.setStrokeColor(ink)
@@ -93,9 +95,26 @@ enum AnnotationDrawing {
         context.setLineJoin(.round)
         context.setLineCap(.round)
         switch mark.tool {
-        case .rectangle: context.stroke(box)
-        case .oval: context.strokeEllipse(in: box)
+        case .rectangle, .oval:
+            mark.style.applyStroke(to: context, unit: unit)
+            if mark.tool == .rectangle { context.addRect(box) } else { context.addEllipse(in: box) }
+            context.drawPath(using: mark.style.filled ? .fillStroke : .stroke)
         case .line, .arrow:
+            mark.style.applyStroke(to: context, unit: unit)
+            if mark.tool == .arrow && mark.style.head == .concave {
+                let length = hypot(b.x-a.x, b.y-a.y)
+                guard length > 0 else { return }
+                let ux = (b.x-a.x)/length, uy = (b.y-a.y)/length
+                let head = min(length*0.55, unit*8), halfWidth = head*0.48
+                let notch = CGPoint(x: b.x-ux*head*0.62, y: b.y-uy*head*0.62)
+                context.move(to: a); context.addLine(to: notch); context.strokePath()
+                context.move(to: b)
+                context.addLine(to: CGPoint(x: b.x-ux*head-uy*halfWidth, y: b.y-uy*head+ux*halfWidth))
+                context.addLine(to: notch)
+                context.addLine(to: CGPoint(x: b.x-ux*head+uy*halfWidth, y: b.y-uy*head-ux*halfWidth))
+                context.closePath(); context.fillPath()
+                return
+            }
             context.move(to: a)
             context.addLine(to: b)
             context.strokePath()
@@ -110,6 +129,7 @@ enum AnnotationDrawing {
                 context.strokePath()
             }
         case .pen:
+            mark.style.applyStroke(to: context, unit: unit)
             if a == b && mark.points.allSatisfy({ $0 == mark.start }) {
                 context.fillEllipse(in: CGRect(x: a.x - unit / 2, y: a.y - unit / 2, width: unit, height: unit))
                 return
@@ -118,19 +138,33 @@ enum AnnotationDrawing {
             for point in mark.points { context.addLine(to: mark.position(point, size: size)) }
             context.addLine(to: b)
             context.strokePath()
-        case .highlighter:
-            context.setAlpha(0.36)
-            context.fill(box)
-        case .mosaic:
-            mosaic(source: source, box: box, block: max(8, unit * 5), in: context)
+        case .highlighter, .mosaic:
+            let path = mark.maskPath(in: size, unit: unit)
+            context.addPath(path)
+            if mark.tool == .highlighter {
+                context.setAlpha(0.36)
+                context.setFillColor(mark.style.highlightColor(ink))
+                context.fillPath()
+            } else {
+                context.clip()
+                let area = path.boundingBoxOfPath
+                let block = mark.style.blockSize > 0 ? mark.style.blockSize : max(8, unit * 5)
+                if mark.style.mosaic == .square {
+                    mosaic(source: source, box: area, block: block, in: context)
+                } else {
+                    AnnotationEffects.mosaic(mark.style.mosaic, source: source, box: area, block: block, in: context)
+                }
+            }
         case .text:
-            text(mark.label, at: a, size: max(12, unit * 7), color: ink, centered: false, in: context)
+            text(mark.label, at: a, size: mark.style.fontSize > 0 ? mark.style.fontSize : max(12, unit * 7), style: mark.style, color: ink, centered: false, in: context)
         case .step:
             let radius = max(9, unit * 5)
-            context.fillEllipse(in: CGRect(x: a.x-radius, y: a.y-radius, width: radius*2, height: radius*2))
-            let foreground = (mark.ink == .yellow || mark.ink == .white) ? AnnotationInk.black : .white
+            AnnotationEffects.badge(mark.style.badge, at: a, radius: radius, in: context)
+            let channels = ink.components ?? [0, 0, 0, 1]
+            let lightness = channels[0] * 0.3 + channels[1] * 0.59 + channels[2] * 0.11
+            let foreground: AnnotationInk = lightness > 0.65 ? .black : .white
             let fontSize = radius * (mark.label.count > 2 ? 0.82 : 1.12)
-            text(mark.label, at: a, size: fontSize, color: foreground.color, centered: true, in: context)
+            text(mark.label, at: a, size: fontSize, style: mark.style, color: foreground.color, centered: true, in: context)
         case .measure:
             context.setStrokeColor(CGColor(srgbRed: 0.1, green: 0.82, blue: 1, alpha: 1))
             context.setLineDash(phase: 0, lengths: [unit*3, unit*2])
@@ -141,9 +175,9 @@ enum AnnotationDrawing {
         }
     }
 
-    private static func text(_ string: String, at point: CGPoint, size: CGFloat, color: CGColor,
+    private static func text(_ string: String, at point: CGPoint, size: CGFloat, style: AnnotationStyle, color: CGColor,
                              centered: Bool, in context: CGContext) {
-        let font = CTFontCreateUIFontForLanguage(.system, size, nil) ?? CTFontCreateWithName("Helvetica" as CFString, size, nil)
+        let font = style.font(size: size)
         let string = NSAttributedString(string: string, attributes: [
             NSAttributedString.Key(kCTFontAttributeName as String): font,
             NSAttributedString.Key(kCTForegroundColorAttributeName as String): color

@@ -5,9 +5,11 @@ struct CaptureAnnotationView: View {
     let onApply: (Data) -> Void
     @Environment(\.dismiss) private var dismiss
     @ViewState private var tool: AnnotationTool = .rectangle
-    @ViewState private var ink: AnnotationInk = .red
+    @ViewState private var ink: AnnotationInk? = .red
+    @ViewState private var customInk = Color.red
     @ViewState private var weight: CGFloat = 1
     @ViewState private var label = ""
+    @ViewState private var style = AnnotationStyle()
     @ViewState private var marks: [AnnotationMark] = []
     @ViewState private var undone: [AnnotationMark] = []
     @ViewState private var pending: AnnotationMark?
@@ -28,9 +30,14 @@ struct CaptureAnnotationView: View {
                 .fixedSize()
                 if tool != .measure && tool != .mosaic {
                     Picker("Color", selection: $ink) {
-                        ForEach(AnnotationInk.allCases) { Text($0.rawValue.capitalized).tag($0) }
+                        ForEach(AnnotationInk.allCases) { Text($0.rawValue.capitalized).tag(Optional($0)) }
+                        Text("Custom").tag(nil as AnnotationInk?)
                     }
                     .fixedSize()
+                    if ink == nil {
+                        ColorPicker("Custom color", selection: $customInk, supportsOpacity: false)
+                            .labelsHidden().accessibilityLabel("Custom ink color")
+                    }
                 }
                 if tool != .measure {
                     Picker("Size", selection: $weight) {
@@ -40,6 +47,7 @@ struct CaptureAnnotationView: View {
                     }.fixedSize()
                 }
             }
+            AnnotationStyleControls(tool: tool, style: $style)
             if tool == .text {
                 TextField("Text to place on the image", text: $label)
                     .textFieldStyle(.roundedBorder)
@@ -110,12 +118,16 @@ struct CaptureAnnotationView: View {
                     let text: String
                     if tool == .step { text = String(1 + marks.filter { $0.tool == .step }.count) }
                     else { text = String(label.prefix(256)) }
+                    var appearance = style
+                    if ink == nil, let rgb = NSColor(customInk).usingColorSpace(.sRGB) {
+                        appearance.customInk = .init(red: rgb.redComponent, green: rgb.greenComponent, blue: rgb.blueComponent)
+                    }
                     pending = AnnotationMark(tool: tool, start: start, end: end,
-                                             label: text, ink: ink, weight: weight)
+                                             label: text, ink: ink ?? .red, weight: weight, style: appearance)
                     message = nil
                 }
                 pending?.end = end
-                if tool == .pen, pending?.points.last != end { pending?.points.append(end) }
+                if pending?.usesBrush == true, pending?.points.last != end { pending?.points.append(end) }
             }
             .onEnded { value in
                 guard var mark = pending else { return }
