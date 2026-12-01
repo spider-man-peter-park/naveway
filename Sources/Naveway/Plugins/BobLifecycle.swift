@@ -4,6 +4,7 @@ enum BobLifecycle {
       "use strict";
       const clock=globalThis.__bobClock, cancelled=globalThis.__bobCancelled, command=globalThis.__bobSockets;
       delete globalThis.__bobClock; delete globalThis.__bobCancelled; delete globalThis.__bobSockets;
+      globalThis.$env=Object.freeze(JSON.parse(globalThis.__bobHostEnvironment)); delete globalThis.__bobHostEnvironment;
       function signal() {
         const listeners=new Set();
         return Object.freeze({

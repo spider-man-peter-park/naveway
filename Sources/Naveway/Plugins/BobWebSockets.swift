@@ -7,6 +7,8 @@ final class BobWebSockets: @unchecked Sendable {
     private final class Session {
         let connection: NWConnection
         var total = 0
+        var frames = 0
+        var pendingSends = 0
         var open = false
         init(_ connection: NWConnection) { self.connection = connection }
     }
@@ -77,7 +79,12 @@ final class BobWebSockets: @unchecked Sendable {
         let interval = (options["timeoutInterval"] as? NSNumber)?.doubleValue ?? 60
         guard interval.isFinite, interval > 0 else { throw BobPluginFailure("Invalid WebSocket timeout.") }
         var request = URLRequest(url:url)
-        try BobHTTPRequest.setHeaders(options["header"] as? [String:String] ?? [:], on:&request)
+        let headersValue = options["header"] ?? [String:String]()
+        guard let requestedHeaders = headersValue as? [String:String], requestedHeaders.count <= 64,
+              requestedHeaders.reduce(0, { $0 + $1.key.utf8.count + $1.value.utf8.count }) <= 8192 else {
+            throw BobPluginFailure("Invalid or oversized WebSocket headers.")
+        }
+        try BobHTTPRequest.setHeaders(requestedHeaders, on:&request)
         let settings = NWProtocolWebSocket.Options()
         settings.maximumMessageSize = Self.frameLimit
         settings.autoReplyPing = false
@@ -119,7 +126,8 @@ final class BobWebSockets: @unchecked Sendable {
             }
             let data = bytes ?? Data()
             session.total += data.count
-            guard data.count <= Self.frameLimit, session.total <= 6 * Self.frameLimit else { fail(id,"WebSocket byte limit exceeded."); return }
+            session.frames += 1
+            guard session.frames <= 4096, data.count <= Self.frameLimit, session.total <= 6 * Self.frameLimit else { fail(id,"WebSocket byte limit exceeded."); return }
             switch meta.opcode {
             case .text:
                 guard let text = String(data:data,encoding:.utf8) else { fail(id,"Invalid WebSocket UTF-8."); return }
@@ -160,7 +168,10 @@ final class BobWebSockets: @unchecked Sendable {
         }
         let limit = opcode == .ping || opcode == .pong ? 125 : Self.frameLimit
         guard bytes.count <= limit, session.total + bytes.count <= 6 * Self.frameLimit else { throw BobPluginFailure("WebSocket byte limit exceeded.") }
+        guard session.pendingSends < 32, session.frames < 4096 else { throw BobPluginFailure("WebSocket message limit exceeded.") }
         session.total += bytes.count
+        session.frames += 1
+        session.pendingSends += 1
         let metadata = NWProtocolWebSocket.Metadata(opcode:opcode)
         if opcode == .ping {
             metadata.setPongHandler(queue) { [weak self, weak session] error in
@@ -170,8 +181,9 @@ final class BobWebSockets: @unchecked Sendable {
             }
         }
         write(bytes,metadata:metadata,on:session) { [weak self, weak session] error in
-            guard let self, let session, sessions[id] === session, let error else { return }
-            fail(id,error.localizedDescription)
+            guard let self, let session, sessions[id] === session else { return }
+            session.pendingSends -= 1
+            if let error { fail(id,error.localizedDescription) }
         }
     }
 

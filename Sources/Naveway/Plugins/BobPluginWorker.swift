@@ -161,6 +161,7 @@ enum BobPluginWorker {
         context.setObject(socketCommand, forKeyedSubscript:"__bobSockets" as NSString)
         context.setObject(clock, forKeyedSubscript:"__bobClock" as NSString)
         context.setObject(isCancelled, forKeyedSubscript:"__bobCancelled" as NSString)
+        context.setObject(BobHostEnvironment.json(), forKeyedSubscript:"__bobHostEnvironment" as NSString)
         context.evaluateScript(BobRuntimeLibrary.source)
         let pump = context.evaluateScript(BobLifecycle.source)
         guard exception == nil else { throw BobPluginFailure("Cannot initialize plugin host.") }

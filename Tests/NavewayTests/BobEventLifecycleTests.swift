@@ -29,6 +29,17 @@ struct BobEventLifecycleTests {
         #expect(try BobPluginWorker.evaluate(plugin).text == "once,2")
     }
 
+    @Test func pluginCanReadTheDocumentedOSAndModelFields() throws {
+        let plugin = job("""
+            function supportLanguages(){return ['en']}
+            function translate(q){q.onCompletion({result:{toParagraphs:[$env.macOSVersion+'|'+($env.macModel||'')]}})}
+            """)
+        let value = try #require(try BobPluginWorker.evaluate(plugin).text)
+        let parts = value.components(separatedBy:"|")
+        #expect(parts.first?.hasPrefix("macOS ") == true)
+        #expect(parts.count == 2 && !parts[1].isEmpty)
+    }
+
     @Test func hostCancellationEmitsQuerySignalAndDropsOutstandingTimers() throws {
         let plugin = job("""
             function supportLanguages(){return ['en']}
@@ -87,20 +98,24 @@ struct BobEventLifecycleTests {
             function supportLanguages(){return ['en']}
             function translate(q){
               const s=$websocket.new({url:'wss://fixture.invalid/echo',timeoutInterval:3});
-              let text=false, binary=false, pong=false;
-              function check(){ if(text && binary && pong && s.readyState===1) s.close({code:1000}); }
+              let text=false, binary=false, pong=false, serverPing=false, serverAck=false, oversized=false;
+              function check(){ if(text && binary && pong && serverPing && serverAck && oversized && s.readyState===1) s.close({code:1000}); }
               s.listenError((_,e)=>q.onCompletion({error:{message:e.message}}));
-              s.listenOpen(()=>{s.sendString('héllo');s.sendData($data.fromByteArray([0,255]));s.ping($data.fromUTF8('ping'));});
-              s.listenReceiveString((_,v)=>{text=v==='héllo';check()});
+              s.listenOpen(()=>{
+                try{s.ping($data.fromByteArray(new Uint8Array(126)))}catch(e){oversized=e.message.includes('limit')}
+                s.sendString('héllo');s.sendString('ask-for-ping');s.sendData($data.fromByteArray([0,255]));s.ping($data.fromUTF8('ping'));
+              });
+              s.listenReceiveString((_,v)=>{if(v==='héllo')text=true;if(v==='server-pong')serverAck=true;check()});
               s.listenReceiveData((_,v)=>{binary=v.toHex()==='00ff';check()});
+              s.listenReceivePing((_,v)=>{serverPing=v.toUTF8()==='server';s.pong(v);check()});
               s.listenReceivePong((_,v)=>{pong=v.toUTF8()==='ping';check()});
-              s.listenClose((_,code)=>q.onCompletion({result:{toParagraphs:[[text,binary,pong,code,s.readyState].join('|')]}}));
+              s.listenClose((_,code)=>q.onCompletion({result:{toParagraphs:[[text,binary,pong,serverPing,serverAck,oversized,code,s.readyState].join('|')]}}));
               s.open();
             }
             """,hosts:["fixture.invalid"])
         let reply = try BobPluginWorker.evaluate(plugin,socketConnect:fixture.connect)
         #expect(reply.error == nil)
-        #expect(reply.text == "true|true|true|1000|3")
+        #expect(reply.text == "true|true|true|true|true|true|1000|3")
         #expect(fixture.accepted == 1)
     }
 
@@ -173,7 +188,16 @@ private final class LocalWebSocketPeer: @unchecked Sendable {
             guard let self, let client, error == nil,
                   let meta = ctx?.protocolMetadata(definition:NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata else { return }
             if meta.opcode == .close { client.cancel(); return }
-            if meta.opcode == .text || meta.opcode == .binary {
+            if meta.opcode == .text, data == Data("ask-for-ping".utf8) {
+                let ping = NWProtocolWebSocket.Metadata(opcode:.ping)
+                ping.setPongHandler(queue) { [weak client] error in
+                    guard let client, error == nil else { return }
+                    let ack = NWConnection.ContentContext(identifier:"ack",metadata:[NWProtocolWebSocket.Metadata(opcode:.text)])
+                    client.send(content:Data("server-pong".utf8),contentContext:ack,isComplete:true,completion:.idempotent)
+                }
+                let message = NWConnection.ContentContext(identifier:"server-ping",metadata:[ping])
+                client.send(content:Data("server".utf8),contentContext:message,isComplete:true,completion:.idempotent)
+            } else if meta.opcode == .text || meta.opcode == .binary {
                 let reply = NWConnection.ContentContext(identifier:"echo",metadata:[NWProtocolWebSocket.Metadata(opcode:meta.opcode)])
                 client.send(content:data,contentContext:reply,isComplete:true,completion:.idempotent)
             }
