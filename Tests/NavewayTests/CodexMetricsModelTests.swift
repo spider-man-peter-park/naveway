@@ -30,9 +30,10 @@ struct CodexMetricsModelTests {
         var readings = CodexMetricReadings()
         var logs = LogSnapshot(latestSample: invalid, cachedQuota: nil, latestResponseAt: invalid.completedAt,
                                hasUnmeasurableResponse: true)
-        logs.recentSamples = [sample]
+        logs.recentSamples = [sample, sample]
         readings.logs = logs
         #expect(readings.lastValidResponse == sample)
+        #expect(readings.validResponses == [sample])
         #expect(readings.lastValidResponse?.tokensPerSecond == 30)
         #expect(readings.logs?.todayUsage == nil)
     }

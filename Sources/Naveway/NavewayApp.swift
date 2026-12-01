@@ -156,7 +156,7 @@ struct NavewayApplication: App {
             Button("Open Monitor") { selection = .monitor; show("workspace") }
             Button("Show Floating Monitor") { monitor.showHUD() }
         } label: {
-            Text(monitor.menuTitle(readout)).monospacedDigit()
+            HardwareMetricLabel(model: monitor, readout: readout)
         }
     }
 

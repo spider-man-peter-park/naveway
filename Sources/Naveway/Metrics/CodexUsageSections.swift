@@ -49,6 +49,14 @@ struct CodexUsageSections: View {
                 if logs?.historyIsUnattributed == true {
                     Text("The session source is unknown and may be the Codex CLI.").foregroundStyle(.secondary)
                 }
+                DisclosureGroup("Recent measured responses") {
+                    responseChart(model.readings.validResponses)
+                    if logs?.historyBackfilling == true {
+                        Text("More measurable responses may appear while local logs are indexed.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             } else {
                 Text("No measurable response timing is available.").foregroundStyle(.secondary)
             }
@@ -135,5 +143,19 @@ struct CodexUsageSections: View {
         .frame(height: 150)
         .chartYAxis { AxisMarks(position: .leading) }
         .accessibilityLabel("Account token usage by reported day")
+    }
+
+    private func responseChart(_ samples: [TPSSample]) -> some View {
+        Chart(samples) { sample in
+            LineMark(x: .value("Completed", sample.completedAt),
+                     y: .value("Tokens per second", sample.tokensPerSecond))
+            PointMark(x: .value("Completed", sample.completedAt),
+                      y: .value("Tokens per second", sample.tokensPerSecond))
+                .accessibilityLabel(Text(sample.completedAt.formatted()))
+                .accessibilityValue(Text(sample.tokensPerSecond.formatted(.number.precision(.fractionLength(1))) + " TPS"))
+        }
+        .frame(height: 140)
+        .chartYAxis { AxisMarks(position: .leading) }
+        .accessibilityLabel("Measured local Codex response speeds")
     }
 }

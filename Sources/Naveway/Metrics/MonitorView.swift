@@ -45,6 +45,31 @@ enum MonitorReadout: String, CaseIterable, Identifiable {
         case .network: "monitor.menuNetwork"
         }
     }
+
+    var metric: MenuBarMetric {
+        switch self {
+        case .cpu: .cpu
+        case .gpu: .gpu
+        case .memory: .ram
+        case .network: .network
+        }
+    }
+
+    func item(snapshot: SystemMetricsSnapshot?, appearance: DisplayOptions,
+              now: Date = Date()) -> MenuBarItem? {
+        var options = appearance
+        options.showFiveHour = false
+        options.showWeekly = false
+        options.showTPS = false
+        options.showTodayTokens = false
+        options.showCPU = self == .cpu
+        options.showGPU = self == .gpu
+        options.showRAM = self == .memory
+        options.showNetworkUpload = self == .network && options.showNetworkUpload
+        options.showNetworkDownload = self == .network && options.showNetworkDownload
+        return MenuBarFormatter.items(quota: nil, sample: nil, options: options, now: now,
+                                      systemMetrics: snapshot).first { $0.metric == metric }
+    }
 }
 
 @MainActor
@@ -59,15 +84,47 @@ final class MonitorModel: NSObject, NSWindowDelegate {
         set { demand.paused = newValue; reconcile() }
     }
     private var enabledReadouts: Set<MonitorReadout> = []
+    private(set) var menuAppearance = DisplayOptions(itemStyle: .plain)
 
-    func readoutEnabled(_ readout: MonitorReadout) -> Bool { enabledReadouts.contains(readout) }
+    func readoutEnabled(_ readout: MonitorReadout) -> Bool {
+        guard enabledReadouts.contains(readout) else { return false }
+        return readout != .network || menuAppearance.showNetworkUpload || menuAppearance.showNetworkDownload
+    }
 
     func setReadout(_ readout: MonitorReadout, enabled: Bool) {
         if enabled { enabledReadouts.insert(readout) }
         else { enabledReadouts.remove(readout) }
-        demand.menu = !enabledReadouts.isEmpty
+        if enabled, readout == .network, !menuAppearance.showNetworkUpload, !menuAppearance.showNetworkDownload {
+            menuAppearance.showNetworkUpload = true
+            menuAppearance.showNetworkDownload = true
+            persistMenuAppearance()
+        }
+        demand.menu = enabledReadouts.contains(where: readoutEnabled)
         UserDefaults.standard.set(enabled, forKey: readout.preferenceKey)
         reconcile()
+    }
+
+    func updateMenuAppearance<Value>(_ keyPath: WritableKeyPath<DisplayOptions, Value>, to value: Value) {
+        menuAppearance[keyPath: keyPath] = value
+        persistMenuAppearance()
+        demand.menu = enabledReadouts.contains(where: readoutEnabled)
+        reconcile()
+    }
+
+    func applyMenuPreset(_ preset: DisplayPreset) {
+        menuAppearance.applyPreset(preset)
+        persistMenuAppearance()
+    }
+
+    private func persistMenuAppearance() {
+        if let data = try? JSONEncoder().encode(menuAppearance) {
+            UserDefaults.standard.set(data, forKey: "monitor.menuAppearance")
+        }
+    }
+
+    func menuItem(_ readout: MonitorReadout) -> MenuBarItem? {
+        guard !paused else { return nil }
+        return readout.item(snapshot: snapshot, appearance: menuAppearance)
     }
 
     func menuTitle(_ readout: MonitorReadout) -> String {
@@ -106,8 +163,12 @@ final class MonitorModel: NSObject, NSWindowDelegate {
         let defaults = UserDefaults.standard
         cpuLimit = min(100, max(5, defaults.object(forKey: "monitor.cpuLimit") as? Int ?? 85))
         super.init()
+        if let data = defaults.data(forKey: "monitor.menuAppearance"),
+           let appearance = try? JSONDecoder().decode(DisplayOptions.self, from: data) {
+            menuAppearance = appearance
+        }
         enabledReadouts = Set(MonitorReadout.allCases.filter { defaults.bool(forKey: $0.preferenceKey) })
-        demand.menu = !enabledReadouts.isEmpty
+        demand.menu = enabledReadouts.contains(where: readoutEnabled)
         demand.alerts = defaults.bool(forKey: "monitor.cpuNotifications")
     }
 
@@ -316,6 +377,7 @@ struct MonitorView: View {
                         set: { model.setReadout(readout, enabled: $0) }
                     ))
                 }
+                HardwareMenuSettings(model: model)
                 Toggle("Notify on high CPU usage", isOn: Binding(
                     get: { model.cpuAlerts },
                     set: { enabled in

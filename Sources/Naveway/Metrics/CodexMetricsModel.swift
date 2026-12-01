@@ -12,13 +12,20 @@ struct CodexMetricReadings {
         self.fiveHourAvailable = fiveHourAvailable
     }
 
-    var lastValidResponse: TPSSample? {
-        guard let logs else { return nil }
-        let current = logs.latestSample.map { [$0] } ?? []
-        return (current + logs.recentSamples).filter {
-            $0.elapsedSeconds.isFinite && $0.elapsedSeconds > 0 && $0.outputTokens >= 0
-                && $0.tokensPerSecond.isFinite
-        }.max { $0.completedAt < $1.completedAt }
+    var lastValidResponse: TPSSample? { validResponses.last }
+
+    var validResponses: [TPSSample] {
+        guard let logs else { return [] }
+        let candidates = logs.recentSamples + (logs.latestSample.map { [$0] } ?? [])
+        var byID: [String: TPSSample] = [:]
+        for sample in candidates where sample.elapsedSeconds.isFinite && sample.elapsedSeconds > 0
+            && sample.outputTokens >= 0 && sample.tokensPerSecond.isFinite {
+            byID[sample.id] = sample
+        }
+        return byID.values.sorted {
+            if $0.completedAt == $1.completedAt { return $0.id < $1.id }
+            return $0.completedAt < $1.completedAt
+        }
     }
 
     var displayQuota: QuotaSnapshot? {

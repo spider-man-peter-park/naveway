@@ -18,6 +18,7 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
     private var movie: URL?
     private var stopWhenStarted = false
     private var reviewing = false
+    private var countdown: Task<Void, Error>?
 
     override init() {
         super.init()
@@ -70,14 +71,14 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
         }
     }
 
-    func restart(source: RecordingSource, systemAudio: Bool, microphone: Bool) async {
+    func restart(source: RecordingSource, systemAudio: Bool, microphone: Bool, delay: Int) async {
         guard await prepareToLeave("record again") else { return }
         movie = nil
         phase = .idle
-        await start(source: source, systemAudio: systemAudio, microphone: microphone)
+        await start(source: source, systemAudio: systemAudio, microphone: microphone, delay: delay)
     }
 
-    func start(source: RecordingSource, systemAudio: Bool, microphone: Bool) async {
+    func start(source: RecordingSource, systemAudio: Bool, microphone: Bool, delay: Int) async {
         guard phase == .idle else { return }
         stopWhenStarted = false
         phase = .starting
@@ -102,10 +103,13 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
         }
         message = ""
         do {
-            let (filter, width, height) = try await RecordingSourcePicker.filter(for: source)
+            try await waitBeforeRecording(seconds: delay)
+            if stopWhenStarted { throw CancellationError() }
+            let selected = try await RecordingSourcePicker.filter(for: source)
             let config = SCStreamConfiguration()
-            config.width = width
-            config.height = height
+            config.width = selected.width
+            config.height = selected.height
+            if let sourceRect = selected.sourceRect { config.sourceRect = sourceRect }
             config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
             config.capturesAudio = systemAudio
             config.excludesCurrentProcessAudio = true
@@ -122,7 +126,7 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
             let output = SCRecordingOutputConfiguration()
             output.outputURL = movie
             output.outputFileType = .mp4
-            let stream = SCStream(filter: filter, configuration: config, delegate: nil)
+            let stream = SCStream(filter: selected.filter, configuration: config, delegate: nil)
             self.stream = stream
             self.movie = movie
             let recording = SCRecordingOutput(configuration: output, delegate: self)
@@ -133,12 +137,37 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
                 phase = .recording
                 if stopWhenStarted { await stop() }
             }
+        } catch is CancellationError where output == nil {
+            restoreDraft()
+            message = "Recording cancelled."
         } catch { fail(error) }
+    }
+
+    private func waitBeforeRecording(seconds: Int) async throws {
+        guard seconds > 0, !stopWhenStarted else { return }
+        let task = Task {
+            for remaining in (1...seconds).reversed() {
+                try Task.checkCancellation()
+                message = "Recording starts in \(remaining)…"
+                try await Task.sleep(for: .seconds(1))
+            }
+        }
+        countdown = task
+        defer {
+            countdown = nil
+            message = ""
+        }
+        try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     func stop() async {
         if phase == .starting {
             stopWhenStarted = true
+            countdown?.cancel()
             return
         }
         guard phase == .recording, let stream else { return }
@@ -227,27 +256,43 @@ struct RecordingView: View {
     @ViewState private var systemAudio = false
     @ViewState private var microphone = false
     @ViewState private var discardPrompt = false
-    @ViewState private var windowMode = false
+    private enum Mode: String, CaseIterable, Identifiable {
+        case display = "Main Display"
+        case window = "Window"
+        case region = "Region"
+
+        var id: Self { self }
+    }
+
+    @ViewState private var mode = Mode.display
+    @ViewState private var regionPreview: RecordingRegionPreview?
+    @ViewState private var selectedRegion: RecordingSource?
+    @ViewState private var preparingRegion = false
+    @ViewState private var regionError: String?
+    @ViewState private var delay = 0
     @ViewState private var windowID: CGWindowID?
     @ViewState private var windows: [RecordingWindowOption] = []
     @ViewState private var windowsAreLoading = false
     @ViewState private var windowError: String?
 
     private var source: RecordingSource? {
-        windowMode ? windowID.map(RecordingSource.window) : .mainDisplay
+        switch mode {
+        case .display: .mainDisplay
+        case .window: windowID.map(RecordingSource.window)
+        case .region: selectedRegion
+        }
     }
 
     private var canChoose: Bool { recorder.phase == .idle || recorder.phase == .ready }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Picker("Source", selection: $windowMode) {
-                Text("Main Display").tag(false)
-                Text("Window").tag(true)
+            Picker("Source", selection: $mode) {
+                ForEach(Mode.allCases) { Text($0.rawValue).tag($0) }
             }
             .pickerStyle(.segmented)
             .disabled(!canChoose)
-            if windowMode {
+            if mode == .window {
                 HStack {
                     Picker("Window", selection: $windowID) {
                         Text("Choose a window").tag(nil as CGWindowID?)
@@ -264,7 +309,28 @@ struct RecordingView: View {
                 .task { await loadWindows() }
                 if let windowError { Text(windowError).foregroundStyle(.secondary) }
             }
+            if mode == .region {
+                HStack {
+                    Button(selectedRegion == nil ? "Select Region…" : "Change Region…",
+                           systemImage: "viewfinder") { Task { await loadRegionPreview() } }
+                        .disabled(!canChoose || preparingRegion)
+                    if preparingRegion { ProgressView().controlSize(.small) }
+                    if let regionError { Text(regionError).foregroundStyle(.secondary) }
+                }
+            }
+            Picker("Start Delay", selection: $delay) {
+                Text("Off").tag(0)
+                Text("3 seconds").tag(3)
+                Text("5 seconds").tag(5)
+                Text("10 seconds").tag(10)
+            }
+            .disabled(!canChoose)
             recordingControls
+        }
+        .sheet(item: $regionPreview) { preview in
+            RecordingRegionPicker(preview: preview) { rect in
+                selectedRegion = .region(display: preview.displayID, rect: rect)
+            }
         }
     }
 
@@ -279,16 +345,16 @@ struct RecordingView: View {
             case .idle:
                 Button("Record", systemImage: "record.circle") {
                     guard let source else { return }
-                    Task { await recorder.start(source: source, systemAudio: systemAudio, microphone: microphone) }
+                    Task { await recorder.start(source: source, systemAudio: systemAudio, microphone: microphone, delay: delay) }
                 }
-                .disabled(source == nil)
+                .disabled(source == nil || preparingRegion)
             case .ready:
                 Button("Save MP4…") { recorder.save() }
                 Button("Record Again…") {
                     guard let source else { return }
-                    Task { await recorder.restart(source: source, systemAudio: systemAudio, microphone: microphone) }
+                    Task { await recorder.restart(source: source, systemAudio: systemAudio, microphone: microphone, delay: delay) }
                 }
-                .disabled(source == nil)
+                .disabled(source == nil || preparingRegion)
                 Button("Discard…") { discardPrompt = true }
             case .recording:
                 Button("Stop Recording", systemImage: "stop.circle") { Task { await recorder.stop() } }
@@ -304,6 +370,20 @@ struct RecordingView: View {
             Button("Cancel", role: .cancel) {}
         }
         if !recorder.message.isEmpty { Text(recorder.message).foregroundStyle(.secondary) }
+    }
+
+    private func loadRegionPreview() async {
+        guard canChoose, !preparingRegion else { return }
+        preparingRegion = true
+        regionError = nil
+        defer { preparingRegion = false }
+        do {
+            let preview = try await RecordingSourcePicker.previewMainDisplay()
+            guard mode == .region, canChoose else { return }
+            regionPreview = RecordingRegionPreview(displayID: preview.displayID, image: preview.image)
+        } catch {
+            regionError = error.localizedDescription
+        }
     }
 
     private func loadWindows() async {
