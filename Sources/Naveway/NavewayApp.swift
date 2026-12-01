@@ -210,8 +210,8 @@ struct NavewayApplication: App {
             get: { codexMetrics.menuInserted(metric) },
             set: { codexMetrics.setMenuInserted(metric, $0) }
         )) {
-            CodexMetricDetails(model: codexMetrics, metric: metric) {
-                providerMetrics.select(.codex)
+            UsageSourceMenu(initialProvider: .codex, codexMetric: metric, codex: codexMetrics, providers: providerMetrics) { chosen in
+                providerMetrics.select(chosen)
                 selection = .usage
                 show("workspace")
             }
@@ -226,8 +226,8 @@ struct NavewayApplication: App {
             get: { providerMetrics.isInserted(provider) },
             set: { providerMetrics.setInserted(provider, $0) }
         )) {
-            ProviderMetricDetails(model: providerMetrics, provider: provider) {
-                providerMetrics.select(provider)
+            UsageSourceMenu(initialProvider: provider, codexMetric: .fiveHour, codex: codexMetrics, providers: providerMetrics) { chosen in
+                providerMetrics.select(chosen)
                 selection = .usage
                 show("workspace")
             }

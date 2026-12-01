@@ -119,6 +119,33 @@ struct HardwareMetricDetails: View {
     }
 }
 
+struct UsageSourceMenu: View {
+    let initialProvider: AssistantProvider
+    let codexMetric: MenuBarMetric
+    let codex: CodexMetricsModel
+    let providers: ProviderMetricsModel
+    let openUsage: (AssistantProvider) -> Void
+    @ViewState private var selected: AssistantProvider?
+
+    var body: some View {
+        let active = selected ?? initialProvider
+        VStack(alignment: .leading, spacing: 0) {
+            Picker("Usage source", selection: Binding(get: { active }, set: { selected = $0 })) {
+                ForEach(AssistantProvider.allCases) { Text($0.title).tag($0) }
+            }
+            .padding([.top, .horizontal], 14)
+            if active == .codex {
+                let metric = initialProvider != .codex && !codex.readings.fiveHourAvailable ? .weekly : codexMetric
+                CodexMetricDetails(model: codex, metric: metric) { openUsage(.codex) }
+            } else {
+                ProviderMetricDetails(model: providers, provider: active) { openUsage(active) }
+            }
+        }
+        .frame(width: 300)
+        .onDisappear { selected = nil }
+    }
+}
+
 struct ProviderMetricDetails: View {
     let model: ProviderMetricsModel
     let provider: AssistantProvider
