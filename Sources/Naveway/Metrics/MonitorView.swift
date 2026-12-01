@@ -63,6 +63,7 @@ final class MonitorModel: NSObject, NSWindowDelegate {
             clearAlert()
         }
     }
+    private var showDetails = false
     private var threshold = CPUThreshold()
     private var hud: NSPanel?
     @ObservationIgnored private var sampling: Task<Void, Never>?
@@ -77,7 +78,12 @@ final class MonitorModel: NSObject, NSWindowDelegate {
 
     func setPageVisible(_ visible: Bool) {
         demand.page = visible
+        if !visible { showDetails = false }
         reconcile()
+    }
+
+    func setDetailsVisible(_ visible: Bool) {
+        showDetails = visible
     }
 
     func reconcile() {
@@ -90,8 +96,10 @@ final class MonitorModel: NSObject, NSWindowDelegate {
         if demand.alerts { UNUserNotificationCenter.current().delegate = NavewayNotifications.shared }
         sampling = Task { [weak self] in
             let monitor = SystemMetricsMonitor()
-            while !Task.isCancelled, self != nil {
-                let next = await monitor.sample(demand: SystemMetricsDetailDemand())
+            while !Task.isCancelled, let details = self.map({ $0.demand.page && $0.showDetails }) {
+                let next = await monitor.sample(demand: SystemMetricsDetailDemand(
+                    processes: details, networkProcesses: details, gpuHardware: details
+                ))
                 guard !Task.isCancelled else { return }
                 self?.accept(next)
                 try? await Task.sleep(for: .seconds(2))
@@ -107,16 +115,17 @@ final class MonitorModel: NSObject, NSWindowDelegate {
 
     struct Point: Identifiable {
         let date: Date
-        let cpu: Double
+        let cpu: Double?
+        let gpu: Double?
+        let memory: Double?
         var id: Date { date }
     }
 
     private func accept(_ next: SystemMetricsSnapshot) {
         snapshot = next
         history.removeAll { next.sampledAt.timeIntervalSince($0.date) > 120 }
-        if let cpu = next.cpuUsagePercent {
-            history.append(Point(date: next.sampledAt, cpu: cpu))
-        }
+        history.append(Point(date: next.sampledAt, cpu: next.cpuUsagePercent,
+                             gpu: next.gpuUsagePercent, memory: next.memoryUsagePercent))
 
         guard demand.alerts else { return }
         if threshold.update(next.cpuUsagePercent, limit: cpuLimit) {
@@ -181,6 +190,7 @@ private struct MonitorHUD: View {
 
 struct MonitorView: View {
     @Bindable var model: MonitorModel
+    @ViewState private var details = false
     @ViewState private var requesting = false
     @ViewState private var notificationMessage: String?
 
@@ -192,21 +202,63 @@ struct MonitorView: View {
                 LabeledContent("Memory in use", value: SystemMetricsFormatter.bytes(model.snapshot?.memoryUsedBytes))
                 LabeledContent("Physical memory", value: SystemMetricsFormatter.bytes(model.snapshot?.memoryTotalBytes))
             }
-            Section("CPU · Last Two Minutes") {
+            Section("Usage · Last Two Minutes") {
+                let series: [(String, KeyPath<MonitorModel.Point, Double?>)] = [
+                    ("CPU", \.cpu), ("GPU", \.gpu), ("Memory", \.memory)
+                ]
                 if model.history.count < 2 {
-                    Text("Waiting for CPU samples…").foregroundStyle(.secondary)
+                    Text("Waiting for samples…").foregroundStyle(.secondary)
                 } else {
-                    Chart(model.history) { point in
-                        LineMark(x: .value("Time", point.date), y: .value("CPU %", point.cpu))
+                    Chart {
+                        ForEach(series, id: \.0) { name, keyPath in
+                            ForEach(model.history) { point in
+                                if let value = point[keyPath: keyPath] {
+                                    LineMark(x: .value("Time", point.date), y: .value("Usage %", value))
+                                        .foregroundStyle(by: .value("Metric", name))
+                                }
+                            }
+                        }
                     }
                     .chartYScale(domain: 0...100)
-                    .frame(height: 120)
-                    .accessibilityLabel("CPU usage over time")
+                    .frame(height: 140)
+                    .accessibilityLabel("CPU, GPU and memory usage over time")
                 }
             }
             Section("Network transfer") {
                 LabeledContent("Upload", value: SystemMetricsFormatter.rate(model.snapshot?.networkUploadBytesPerSecond))
                 LabeledContent("Download", value: SystemMetricsFormatter.rate(model.snapshot?.networkDownloadBytesPerSecond))
+            }
+            Section("Details") {
+                DisclosureGroup("Hardware and Processes", isExpanded: $details) {
+                    if let snapshot = model.snapshot {
+                        if !snapshot.gpuDeviceNames.isEmpty {
+                            LabeledContent("GPU devices", value: snapshot.gpuDeviceNames.joined(separator: ", "))
+                        }
+                        if let cores = snapshot.logicalCoreCount {
+                            LabeledContent("Logical CPU cores", value: cores.formatted())
+                        }
+                        if !snapshot.cpuTopProcesses.isEmpty {
+                            Text("Top CPU processes").font(.headline)
+                            ForEach(snapshot.cpuTopProcesses) { process in
+                                LabeledContent(process.name, value: SystemMetricsFormatter.percent(process.cpuUsagePercent))
+                            }
+                        }
+                        if !snapshot.memoryTopProcesses.isEmpty {
+                            Text("Top memory processes").font(.headline)
+                            ForEach(snapshot.memoryTopProcesses) { process in
+                                LabeledContent(process.name, value: SystemMetricsFormatter.bytes(process.memoryBytes))
+                            }
+                        }
+                        if !snapshot.networkTopProcesses.isEmpty {
+                            Text("Top network processes").font(.headline)
+                            ForEach(snapshot.networkTopProcesses) { process in
+                                LabeledContent(process.name, value: "↑ " + SystemMetricsFormatter.rate(process.uploadBytesPerSecond)
+                                               + "  ↓ " + SystemMetricsFormatter.rate(process.downloadBytesPerSecond))
+                            }
+                        }
+                    } else { Text("Waiting for a sample…").foregroundStyle(.secondary) }
+                }
+                .onChange(of: details) { model.setDetailsVisible(details) }
             }
             Section("Displays and Alerts") {
                 Toggle("Show CPU in the menu bar", isOn: $model.menuCPU)

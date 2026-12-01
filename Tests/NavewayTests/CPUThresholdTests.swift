@@ -4,13 +4,13 @@ import Testing
 struct CPUThresholdTests {
     @Test func alertsOnceUntilUsageDropsBelowHysteresis() {
         var threshold = CPUThreshold()
-        #expect(!threshold.update(nil, limit: 80))
-        #expect(threshold.update(80, limit: 80))
-        #expect(!threshold.update(95, limit: 80))
-        #expect(!threshold.update(nil, limit: 80))
-        #expect(!threshold.update(78, limit: 80))
-        #expect(!threshold.update(81, limit: 80))
-        #expect(!threshold.update(76, limit: 80))
-        #expect(threshold.update(81, limit: 80))
+        let sequence: [(Double?, Bool)] = [
+            (nil, false), (80, true), (95, false), (nil, false),
+            (78, false), (81, false), (76, false), (81, true)
+        ]
+        for (value, expected) in sequence {
+            let alerted = threshold.update(value, limit: 80)
+            #expect(alerted == expected)
+        }
     }
 }

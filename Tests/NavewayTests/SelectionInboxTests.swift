@@ -8,10 +8,13 @@ struct SelectionInboxTests {
         inbox.submit("first")
         inbox.submit("latest")
         #expect(inbox.revision != ocrRevision)
-        #expect(inbox.consume() == "latest")
-        #expect(inbox.consume() == nil)
+        let delivered = inbox.consume()
+        let replay = inbox.consume()
+        #expect(delivered == "latest")
+        #expect(replay == nil)
         inbox.submit("superseded")
         inbox.submit(nil)
-        #expect(inbox.consume() == nil)
+        let cleared = inbox.consume()
+        #expect(cleared == nil)
     }
 }

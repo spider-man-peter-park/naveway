@@ -13,6 +13,9 @@ struct CaptureView: View {
     @ViewState private var delay = 0
     @ViewState private var pin = ScreenshotPin()
     @ViewState private var annotation: AnnotationSource?
+    @ViewState private var previousFrame: CGImage?
+    @ViewState private var scrollDirection: ScrollDirection = .down
+    @ViewState private var stitched = false
     @ViewState private var colorSampler = NSColorSampler()
 
     private struct AnnotationSource: Identifiable {
@@ -32,7 +35,7 @@ struct CaptureView: View {
                     Text("3 seconds").tag(3)
                     Text("5 seconds").tag(5)
                 }.fixedSize()
-                Button("Capture", systemImage: "viewfinder", action: capture)
+                Button("Capture", systemImage: "viewfinder") { capture() }
                     .buttonStyle(.borderedProminent)
                 if let screenshot {
                     Button("Save PNG", systemImage: "square.and.arrow.down") { save(screenshot) }
@@ -65,11 +68,24 @@ struct CaptureView: View {
                         self.screenshot = imageData
                         self.preview = NSImage(data: imageData)
                         recognized = ""
+                        previousFrame = nil
                         annotation = nil
                     }
                 }
             }
 
+            if previousFrame != nil {
+                HStack {
+                    Picker("Scroll", selection: $scrollDirection) {
+                        ForEach(ScrollDirection.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .fixedSize()
+                    .disabled(stitched)
+                    Button("Capture Next Scroll Frame", systemImage: "rectangle.stack") { capture(append: true) }
+                    Text("Scroll first, then select the same region.").foregroundStyle(.secondary)
+                }
+                .disabled(busy)
+            }
             HStack {
                 Button("Pick Screen Color", systemImage: "eyedropper", action: pickColor)
                     .disabled(busy)
@@ -126,7 +142,7 @@ struct CaptureView: View {
         }
     }
 
-    private func capture() {
+    private func capture(append: Bool = false) {
         guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
             message = "Allow screen recording for Naveway in System Settings → Privacy & Security, then reopen the app."
             return
@@ -143,13 +159,32 @@ struct CaptureView: View {
             do {
                 try await Task.sleep(for: .milliseconds(200))
                 if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
-                guard let data = try await ScreenCapture.capture(mode) else { return }
+                guard let data = try await ScreenCapture.capture(append ? .region : mode) else { return }
                 guard let image = NSImage(data: data) else {
                     message = "The screenshot could not be decoded."
                     return
                 }
-                screenshot = data
-                preview = image
+                let frame = NSBitmapImageRep(data: data)?.cgImage
+                if append, let previousFrame, let frame, let screenshot,
+                   let combined = NSBitmapImageRep(data: screenshot)?.cgImage {
+                    let direction = scrollDirection
+                    let result = try await Task.detached(priority: .userInitiated) {
+                        try ScrollStitch.append(combined: combined, previous: previousFrame, next: frame, direction: direction)
+                    }.value
+                    guard let png = NSBitmapImageRep(cgImage: result).representation(using: .png, properties: [:]) else {
+                        throw ScrollStitch.StitchError.render
+                    }
+                    self.screenshot = png
+                    preview = NSImage(cgImage: result, size: .zero)
+                    stitched = true
+                } else if append {
+                    throw ScrollStitch.StitchError.render
+                } else {
+                    screenshot = data
+                    preview = image
+                    stitched = false
+                }
+                previousFrame = frame
                 recognized = ""
             } catch {
                 message = error.localizedDescription

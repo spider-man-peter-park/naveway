@@ -85,6 +85,7 @@ struct ItemActions: View {
 }
 
 struct StorageView: View {
+    @ViewState private var similarPhotos = false
     @ViewState private var duplicateMode = false
     @ViewState private var duplicates: DuplicateReport?
     @ViewState private var root: URL?
@@ -106,6 +107,7 @@ struct StorageView: View {
                 }
                 if root != nil {
                     Button("Rescan", systemImage: "arrow.clockwise") { scanID += 1 }
+                    Button("Similar Photos…", systemImage: "photo.on.rectangle") { similarPhotos = true }
                 }
             }
             if let root {
@@ -171,6 +173,9 @@ struct StorageView: View {
             }
         }
         .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .sheet(isPresented: $similarPhotos) {
+            if let root { SimilarPhotosView(root: root) }
+        }
         .task(id: scanID) {
             guard let root else { return }
             report = nil
