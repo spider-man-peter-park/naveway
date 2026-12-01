@@ -48,6 +48,7 @@ struct NavewayApplication: App {
         AppFootprintTracker.shared.restore()
     }
 
+    @ObservedObject private var thermalMenu = ThermalMenu.shared
     @ObservedObject private var preferences = NavewayPreferences.shared
     @NSApplicationDelegateAdaptor(NavewayRecordingDelegate.self) private var recordingDelegate
     @ViewState private var selection: ToolPage? = .capture
@@ -174,6 +175,14 @@ struct NavewayApplication: App {
         }
 
         metricMenus
+        MenuBarExtra(isInserted: Binding(get: { thermalMenu.enabled }, set: { thermalMenu.setEnabled($0) })) {
+            Text("Highest CPU sensor: " + thermalMenu.readings.temperatureLabel)
+            Text("Fastest fan: " + thermalMenu.readings.fanLabel)
+            Button("Open Monitor") { selection = .monitor; show("workspace") }
+        } label: {
+            Text(thermalMenu.readings.temperatureLabel + " · " + thermalMenu.readings.fanLabel)
+                .monospacedDigit().accessibilityLabel("Highest CPU temperature and fastest fan")
+        }
     }
 
     @SceneBuilder

@@ -64,7 +64,8 @@ struct DeviceHealthView: View {
     @ViewState private var power: [PowerReading] = []
     @ViewState private var thermal = ""
     @ViewState private var cycles: Int?
-    @ViewState private var sensors = HardwareReadings()
+    @ObservedObject private var thermalMenu = ThermalMenu.shared
+    private var sensors: HardwareReadings { thermalMenu.readings }
     @ViewState private var confirmCacheRelease = false
     @ViewState private var releasingCache = false
     @ViewState private var cacheMessage: String?
@@ -93,6 +94,8 @@ struct DeviceHealthView: View {
                     if let permissionMessage { Text(permissionMessage).foregroundStyle(.secondary) }
                 }
                 Section("Power and temperature") {
+                    Toggle("Show CPU temperature and fan speed in the menu bar", isOn: Binding(
+                        get: { thermalMenu.enabled }, set: { thermalMenu.setEnabled($0) }))
                     LabeledContent("System thermal state", value: thermal.isEmpty ? "—" : thermal)
                     if let hottest = sensors.temperatures.values.max() {
                         LabeledContent("Highest CPU sensor", value: hottest.formatted(.number.precision(.fractionLength(1))) + " °C")
@@ -159,8 +162,8 @@ struct DeviceHealthView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { Text("macOS will reload recently used disk data on demand. Application memory stays allocated.") }
-        .onAppear { activity.setVisible(true) }
-        .onDisappear { activity.setVisible(false); testing = nil }
+        .onAppear { activity.setVisible(true); thermalMenu.showSheet(true) }
+        .onDisappear { activity.setVisible(false); thermalMenu.showSheet(false); testing = nil }
         .task {
             while !Task.isCancelled {
                 let values = await Task.detached(priority: .utility) {
@@ -168,7 +171,6 @@ struct DeviceHealthView: View {
                 }.value
                 guard !Task.isCancelled else { return }
                 (power, cycles, thermal) = values
-                sensors = await HardwareSensors.shared.read()
                 try? await Task.sleep(for: .seconds(15))
             }
         }
