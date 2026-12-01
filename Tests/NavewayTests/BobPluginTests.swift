@@ -1,0 +1,121 @@
+import Foundation
+import Testing
+@testable import Naveway
+
+struct BobPluginTests {
+    private struct Fixture {
+        let root: URL
+        let file: URL
+        let executable: URL
+
+        init(kind: BobPluginKind, script: String, version: String = "1.0", helper: String? = nil) throws {
+            root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let contents = root.appendingPathComponent("contents")
+            try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+            file = root.appendingPathComponent("fixture.bobplugin")
+            let manifest: [String: Any] = ["identifier": "example.naveway." + kind.rawValue, "version": version,
+                "category": kind.rawValue, "name": "Fixture", "options": [
+                    ["identifier": "prefix", "type": "text", "title": "Prefix", "defaultValue": "default"],
+                    ["identifier": "secret", "type": "text", "title": "Token", "textConfig": ["type": "secure"]]
+                ]]
+            try JSONSerialization.data(withJSONObject: manifest).write(to: contents.appendingPathComponent("info.json"))
+            try script.write(to: contents.appendingPathComponent("main.js"), atomically: true, encoding: .utf8)
+            if let helper { try helper.write(to: contents.appendingPathComponent("helper.js"), atomically: true, encoding: .utf8) }
+            let zip = Process()
+            zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+            zip.currentDirectoryURL = contents
+            zip.arguments = ["-q", "-r", file.path, "."]
+            try zip.run()
+            zip.waitUntilExit()
+            guard zip.terminationStatus == 0 else { throw BobPluginFailure("Fixture ZIP failed.") }
+            let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            executable = packageRoot.appendingPathComponent(".build/debug/Naveway")
+        }
+
+        func close() { try? FileManager.default.removeItem(at: root) }
+        func service() throws -> BobService { BobService(package: try BobPluginArchive.read(file), enabled: true) }
+    }
+
+    @Test func installsRunsUpdatesAndRemovesExternalJavaScript() async throws {
+        let first = try Fixture(kind: .translate, script: """
+            const helper = require('./helper');
+            exports.supportLanguages = () => ['auto','en','fr'];
+            exports.translate = q => q.onCompletion({result:{content:{format:'plain',text:$option.prefix + ':' + helper.render(q)}}});
+            """, helper: "exports.render = q => q.detectTo + ':' + q.originalText.toUpperCase();")
+        defer { first.close() }
+        let package = try BobPluginArchive.read(first.file)
+        let store = BobPluginStore(file: first.root.appendingPathComponent("state/services.json"))
+        let inspection = try await BobPluginRunner.invoke(BobJob(service: BobService(package: package), inspect: true), executable: first.executable)
+        #expect(inspection.languages == ["auto", "en", "fr"])
+        try await store.install(package)
+        let initially = try #require(try await store.list().first)
+        #expect(!initially.enabled)
+        await #expect(throws: BobPluginFailure.self) {
+            try await BobPluginRunner.invoke(BobJob(service: initially, inspect: false), executable: first.executable)
+        }
+        try await store.configure(id: package.id, version: "1.0", enabled: true, options: ["prefix": "checked", "secret": "ephemeral"], hosts: ["api.example.org"])
+        let reopened = BobPluginStore(file: first.root.appendingPathComponent("state/services.json"))
+        let active = try #require(try await reopened.list().first)
+        #expect(active.options["secret"] == nil)
+        var job = BobJob(service: active, inspect: false)
+        job.text = "bonjour"; job.to = "en"; job.detectFrom = "fr"
+        let reply = try await BobPluginRunner.invoke(job, executable: first.executable)
+        #expect(reply.text == "checked:en:BONJOUR")
+        let update = try Fixture(kind: .translate, script: "function supportLanguages(){return ['en']} function translate(q,c){c({result:{toParagraphs:[q.text]}})}", version: "1.1")
+        defer { update.close() }
+        try await store.install(BobPluginArchive.read(update.file))
+        let updated = try #require(try await reopened.list().first)
+        #expect(updated.package.info.version == "1.1")
+        #expect(!updated.enabled && updated.hosts.isEmpty)
+        try await reopened.remove(id: package.id)
+        #expect(try await store.list().isEmpty)
+    }
+
+    @Test func imageAndSpeechCallbacksReachTheirNativeResults() async throws {
+        let ocr = try Fixture(kind: .ocr, script: """
+            function supportLanguages() { return ['auto','en']; }
+            function ocr(q, done) { done({result:{regionInfos:[{paragraphInfos:[{texts:[
+                {text:q.pixelWidth+'x'+q.pixelHeight},{text:q.image.toBase64().slice(0,8)}
+            ]}]}]}}); }
+            """)
+        defer { ocr.close() }
+        var job = BobJob(service: try ocr.service(), inspect: false)
+        job.image = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        job.pixelWidth = 1; job.pixelHeight = 1
+        let lines = try await BobPluginRunner.invoke(job, executable: ocr.executable)
+        #expect(lines.text == "1x1\niVBORw0K")
+        let audio = Data(base64Encoded: "UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQIAAACAgA==")!
+        let tts = try Fixture(kind: .tts, script: """
+            function supportLanguages() { return ['en']; }
+            function tts(q, done) {
+                if (q.text !== 'speak' || q.lang !== 'en') return done({error:{type:'param',message:'wrong query'}});
+                done({result:{type:'base64',value:'\(audio.base64EncodedString())'}});
+            }
+            """)
+        defer { tts.close() }
+        var speech = BobJob(service: try tts.service(), inspect: false)
+        speech.text = "speak"
+        let sound = try await BobPluginRunner.invoke(speech, executable: tts.executable)
+        #expect(sound.audio == audio)
+    }
+
+    @Test func deniesUnapprovedNetworkAndTerminatesAnUnresponsivePlugin() async throws {
+        let denied = try Fixture(kind: .translate, script: """
+            function supportLanguages(){return ['en']}
+            function translate(q,done){
+                $http.get({url:'https://example.org',handler:r=>done({error:{message:r.error.message}})});
+            }
+            """)
+        defer { denied.close() }
+        do {
+            _ = try await BobPluginRunner.invoke(BobJob(service: try denied.service(), inspect: false), executable: denied.executable)
+            Issue.record("Network should require an exact host grant")
+        } catch { #expect(error.localizedDescription.contains("HTTPS permission")) }
+        let wait = try Fixture(kind: .translate, script: "function supportLanguages(){return ['en']} function translate(){while(true){}}")
+        defer { wait.close() }
+        do {
+            _ = try await BobPluginRunner.invoke(BobJob(service: try wait.service(), inspect: false), timeout: 0.7, executable: wait.executable)
+            Issue.record("An unresponsive worker must not outlive its deadline")
+        } catch { #expect(error.localizedDescription.contains("timed out")) }
+    }
+}
