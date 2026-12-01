@@ -280,6 +280,7 @@ struct TranslationWorkspace: View {
                               title: displayed.historical ? "Read Saved Result" : "Read Translation",
                               original: .init(text: entry.source, language: entry.sourceLanguage,
                                               title: displayed.historical ? "Read Saved Original" : "Read Original"))
+                TranslationCopyMenu(text: entry.result)
                 Button(displayed.historical ? "Copy Saved Result" : "Copy Result") {
                     copyToClipboard(entry.result)
                 }

@@ -232,6 +232,7 @@ struct ComparisonWorkspace: View {
             TranslationResultText(text: payload.text, format: payload.format)
             HStack {
                 Button("Copy Result") { copyToClipboard(payload.text) }
+                TranslationCopyMenu(text: payload.text)
                 SpeechActions(text: payload.text, language: payload.reportedTargetLanguage ?? result.request.targetLanguage, title: "Read Translation")
             }
         case .failed(let error):

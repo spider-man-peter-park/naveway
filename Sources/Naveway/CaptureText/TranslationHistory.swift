@@ -83,25 +83,50 @@ enum TranslationProvider: String, CaseIterable, Identifiable {
     }
 }
 
-enum TranslationLanguage: String, CaseIterable, Identifiable {
-    case english = "en"
-    case chinese = "zh-Hans"
-    case french = "fr"
-    case german = "de"
-    case japanese = "ja"
-    case korean = "ko"
-    case spanish = "es"
+struct TranslationLanguage: RawRepresentable, CaseIterable, Hashable, Identifiable, Sendable {
+    let rawValue: String
+    var id: String { rawValue }
 
-    var id: Self { self }
+    init?(rawValue value: String) {
+        guard !value.isEmpty, value.utf8.count <= 32 else { return nil }
+        let parts = value.split(separator: "-", omittingEmptySubsequences: false)
+        let letters: (Substring) -> Bool = { part in
+            part.utf8.allSatisfy { (65...90).contains($0) || (97...122).contains($0) }
+        }
+        guard let base = parts.first, (2...3).contains(base.count), letters(base),
+              base.lowercased() != "und", parts.dropFirst().allSatisfy({ part in
+                (part.count == 2 || part.count == 4) && letters(part) ||
+                    part.count == 3 && part.utf8.allSatisfy { (48...57).contains($0) }
+              }), parts.count <= 3 else { return nil }
+        var codes = [base.lowercased()]
+        for suffix in parts.dropFirst() { codes.append(suffix.count == 4 ? suffix.capitalized : suffix.uppercased()) }
+        rawValue = codes.joined(separator: "-")
+    }
+
+    static let english = Self(rawValue: "en")!
+    static let chinese = Self(rawValue: "zh-Hans")!
+    static let french = Self(rawValue: "fr")!
+    static let german = Self(rawValue: "de")!
+    static let japanese = Self(rawValue: "ja")!
+    static let korean = Self(rawValue: "ko")!
+    static let spanish = Self(rawValue: "es")!
+
+    static let allCases: [Self] = {
+        let base = "en zh-Hans zh-Hant fr de ja ko es it pt pt-BR pt-PT en-GB en-US ru ar id vi nl pl th tr sv uk bg cs da el et fi he hi hu lt lv nb ro sk sl ms bn ca fa fil hr is kk km kn lo ml mr my pa sr sw ta te ur yue".split(separator: " ")
+        return base.compactMap { Self(rawValue: String($0)) }
+    }()
+
     var title: String { Locale.current.localizedString(forIdentifier: rawValue) ?? rawValue }
 
     var deepLCode: String {
-        self == .english ? "EN-US" : rawValue.uppercased()
+        switch rawValue {
+        case "en": return "EN-US"
+        case "pt": return "PT-PT"
+        default: return rawValue.uppercased()
+        }
     }
 
-    var deepLSourceCode: String {
-        self == .chinese ? "ZH" : rawValue.uppercased()
-    }
+    var deepLSourceCode: String { String(rawValue.split(separator: "-")[0]).uppercased() }
 }
 
 struct TranslationContext: Equatable {
