@@ -1,0 +1,5 @@
+#popclip
+name: Translate in Naveway
+icon: symbol:translate
+url: "naveway://translate?text={popclip text}"
+cleanQuery: false

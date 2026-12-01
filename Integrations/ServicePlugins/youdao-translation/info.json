@@ -1,0 +1,29 @@
+{
+  "identifier": "io.github.naveway.youdao.translation",
+  "version": "1.0.0",
+  "name": "Youdao Translate",
+  "category": "translate",
+  "author": "Naveway contributors",
+  "homepage": "https://ai.youdao.com/DOCSIRMA/html/trans/api/wbfy/index.html",
+  "summary": "Connect to Youdao Translate using your own account.",
+  "minBobVersion": "1.8.0",
+  "navewayHost": "openapi.youdao.com",
+  "options": [
+    {
+      "identifier": "appID",
+      "type": "text",
+      "title": "Application ID",
+      "textConfig": {
+        "type": "visible"
+      }
+    },
+    {
+      "identifier": "secret",
+      "type": "text",
+      "title": "Application secret",
+      "textConfig": {
+        "type": "secure"
+      }
+    }
+  ]
+}

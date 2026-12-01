@@ -1,0 +1,29 @@
+{
+  "identifier": "io.github.naveway.openai.translation",
+  "version": "1.0.0",
+  "name": "OpenAI",
+  "category": "translate",
+  "author": "Naveway contributors",
+  "homepage": "https://platform.openai.com/docs/api-reference/chat/create",
+  "summary": "Translate with your OpenAI account and selected model.",
+  "minBobVersion": "1.21.0",
+  "navewayHost": "api.openai.com",
+  "options": [
+    {
+      "identifier": "key",
+      "type": "text",
+      "title": "API key",
+      "textConfig": {
+        "type": "secure"
+      }
+    },
+    {
+      "identifier": "model",
+      "type": "text",
+      "title": "Model ID",
+      "textConfig": {
+        "type": "visible"
+      }
+    }
+  ]
+}

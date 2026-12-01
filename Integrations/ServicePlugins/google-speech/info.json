@@ -1,0 +1,21 @@
+{
+  "identifier": "io.github.naveway.google.speech",
+  "version": "1.0.0",
+  "name": "Google Cloud Text-to-Speech",
+  "category": "tts",
+  "author": "Naveway contributors",
+  "homepage": "https://cloud.google.com/text-to-speech/docs/reference/rest/v1/text/synthesize",
+  "summary": "Connect to Google Cloud Text-to-Speech using your own account.",
+  "minBobVersion": "1.8.0",
+  "navewayHost": "texttospeech.googleapis.com",
+  "options": [
+    {
+      "identifier": "key",
+      "type": "text",
+      "title": "API key",
+      "textConfig": {
+        "type": "secure"
+      }
+    }
+  ]
+}

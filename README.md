@@ -35,7 +35,7 @@ Powerful capabilities should not come at the cost of clarity.
 
 ## Try the macOS app
 
-Build with the macOS Command Line Tools or Xcode, Swift 6, and a macOS 15 or newer SDK. The app runs on macOS 14 or later. The system translation panel requires macOS 14.4 or later and language availability depends on macOS.
+macOS CI builds with Xcode 26.6. For a local build, use a Swift toolchain and macOS SDK that provide SwiftUI’s `@ViewState` and the ScreenCaptureKit recording APIs. The app runs on macOS 14 or later. The system translation panel requires macOS 14.4 or later and language availability depends on macOS.
 
 ```sh
 git clone https://github.com/spider-man-peter-park/naveway.git
@@ -46,18 +46,19 @@ open build/Naveway.app
 
 The menu-bar mark opens any tool directly. The app requests screen-recording access when you first capture a region.
 
-| Module | Available in this build |
+| Module | What you can do |
 | --- | --- |
-| Capture | Select a screen region, preview it, save a PNG, or recognize and translate the captured text. |
-| OCR & Translate | Recognize text in an image on device using Apple Vision. Type or paste text and open the macOS translation panel. |
-| Apps | Search the applications in the top level of the standard Applications folders, check versions, and reveal bundles in Finder. Eligible applications can be moved to Trash after confirmation. |
-| Storage | Choose a folder, see its total logical file size, and inspect up to 100 of its largest visible files. Reveal a result in Finder or confirm a move to Trash. |
-| Usage | Inspect Codex local token estimates, response speed and recorded limits, DeepSeek Harness local session totals, or explicitly request Codex or Cursor account usage. |
-| Monitor | Sample CPU, GPU, memory and network throughput while the page is open. Available readings depend on the machine. |
+| Capture | Capture one or more windows or a selected display, take scrolling screenshots, annotate and pin images, or record a screen, application, region or audio track. Video drafts support MP4 and MOV. |
+| OCR & Translate | Recognize screen or image text, translate a selection in place, compare providers, read streaming results and save favorites. Formatted documents support offline math, tables and diagrams. |
+| Service Plugins | Install external Bob translation, OCR and speech packages, or add one of nine bundled service adapters. Choose permitted hosts, supply provider credentials, validate supported settings and review plugin updates before installation. |
+| Apps | Inspect installed apps, startup items, managed login items and possible leftovers. Review browser data and Xcode, Mail and Sketch storage by path. |
+| Storage | Explore a folder or volume as a disk map, filter large files by size or access time, find duplicates and similar photos, or migrate chat media with checksum verification. |
+| Usage | View Codex, Cursor and DeepSeek Harness usage. Compare quota, reset dates, token counts and response rates when supplied by the selected source. |
+| Monitor | Configure menu-bar readouts and quota or CPU alerts, inspect process and device activity and show a floating or projection dashboard. Supported hardware can supply temperature and fan readings. |
 
 ## Product scope
 
-The starting points are Bob (translation and OCR), Longshot (capture), Tencent Lemon (Mac maintenance) and CodexMeter (AI usage and system metrics). The first build covers a practical workflow from each. Planned extensions include selection translation and speech, scrolling capture, annotation, desktop pinning and recording, duplicate and similar-file discovery, app leftovers, login items, and configurable monitoring alerts. See the [brand and product specification](docs/BRAND.md) for the long-term direction.
+Naveway implements workflows from Bob 1.21.3, Longshot 1.5.3, Tencent Lemon 5.1.13 and the pinned CodexMeter core. The [feature and acceptance matrix](docs/FEATURE-MATRIX.md) maps each workflow to its app entry point, automated checks and remaining Mac or account verification. The [plugin API table](docs/BOB-PLUGIN-API.md) documents compatibility for external service authors.
 
 ## Design
 
@@ -79,6 +80,8 @@ For Codex Cloud tasks, select the environment bound to this repository and start
 
 ## Local verification on macOS
 
-Run `./scripts/test.sh` for the automated checks. The Swift package uses [CodexMeterCore](https://github.com/spider-man-peter-park/CodexMeter) at a pinned revision for AI usage and system metrics. Naveway has its own application identifier and preferences.
+In **Monitor → Projection HUD**, enable the orb to see a dashboard over your desktop. Hover over the orb to open it, drag it to a screen edge, or select another display. The dashboard accepts click-through. Pin it open or enable click-through on the orb as well. Dashboard rings can animate, and the system Reduce Motion setting takes precedence. The selected assistant and saved position are restored the next time Naveway opens.
+
+Run `./scripts/test.sh` for the automated checks. The Swift package uses [CodexMeterCore](https://github.com/spider-man-peter-park/CodexMeter) at a pinned revision for AI usage and system metrics. Its OrbMotionKit and ProjectionMotionKit products render the optional projection HUD. Naveway has its own application identifier and preferences.
 
 Naveway is available under the [MIT License](LICENSE). The [CodexMeter copyright and license](Packaging/CodexMeter-LICENSE.txt) are included in the app.

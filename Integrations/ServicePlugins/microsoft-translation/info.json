@@ -1,0 +1,29 @@
+{
+  "identifier": "io.github.naveway.microsoft.translation",
+  "version": "1.0.0",
+  "name": "Microsoft Translator",
+  "category": "translate",
+  "author": "Naveway contributors",
+  "homepage": "https://learn.microsoft.com/en-us/azure/ai-services/translator/text-translation/reference/v3/translate",
+  "summary": "Connect to Microsoft Translator using your own account.",
+  "minBobVersion": "1.8.0",
+  "navewayHost": "api.cognitive.microsofttranslator.com",
+  "options": [
+    {
+      "identifier": "key",
+      "type": "text",
+      "title": "API key",
+      "textConfig": {
+        "type": "secure"
+      }
+    },
+    {
+      "identifier": "region",
+      "type": "text",
+      "title": "Resource region (if required)",
+      "textConfig": {
+        "type": "visible"
+      }
+    }
+  ]
+}

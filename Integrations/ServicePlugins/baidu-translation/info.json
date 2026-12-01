@@ -1,0 +1,29 @@
+{
+  "identifier": "io.github.naveway.baidu.translation",
+  "version": "1.0.0",
+  "name": "Baidu Translate",
+  "category": "translate",
+  "author": "Naveway contributors",
+  "homepage": "https://api.fanyi.baidu.com/product/113",
+  "summary": "Connect to Baidu Translate using your own account.",
+  "minBobVersion": "1.8.0",
+  "navewayHost": "fanyi-api.baidu.com",
+  "options": [
+    {
+      "identifier": "appID",
+      "type": "text",
+      "title": "Application ID",
+      "textConfig": {
+        "type": "visible"
+      }
+    },
+    {
+      "identifier": "secret",
+      "type": "text",
+      "title": "Application secret",
+      "textConfig": {
+        "type": "secure"
+      }
+    }
+  ]
+}
