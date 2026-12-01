@@ -21,8 +21,9 @@ struct TranslationStreamActivityTests {
         #expect(activity.finish(.init(text:"stale final"),for:first,in:context) == nil)
         activity.receive(.init(text:"Bon"),for:replacement,in:context)
         #expect(history.entries.isEmpty && activity.preview?.text == "Bon")
-        let result = try #require(activity.finish(.init(text:"Bonjour",detectedSourceLanguage:"en",reportedTargetLanguage:"fr",format:.markdown),
-                                                  for:replacement,in:context))
+        let finished = activity.finish(.init(text:"Bonjour",detectedSourceLanguage:"en",reportedTargetLanguage:"fr",format:.markdown),
+                                                  for:replacement,in:context)
+        let result = try #require(finished)
         history.record(source:result.source,result:result.result,provider:result.provider,language:result.language,
                        sourceLanguage:result.sourceLanguage,format:result.format ?? .plain)
         #expect(history.entries.map(\.result) == ["Bonjour"])
