@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 private func sizeLabel(_ bytes: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
@@ -204,6 +205,20 @@ struct AppsView: View {
     @ViewState private var loaded = false
     @ViewState private var refreshID = 0
     @ViewState private var query = ""
+    @ViewState private var bundleError = false
+
+    private func chooseBundle() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.treatsFilePackagesAsDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let identifier = Bundle(url: url)?.bundleIdentifier,
+              identifier != Bundle.main.bundleIdentifier else {
+            bundleError = true
+            return
+        }
+        cleanup = .app(name: url.deletingPathExtension().lastPathComponent, bundleID: identifier)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -211,6 +226,7 @@ struct AppsView: View {
                 TextField("Find an application", text: $query).textFieldStyle(.roundedBorder)
                 Button("Refresh", systemImage: "arrow.clockwise") { refreshID += 1 }
                 Menu("Review") {
+                    Button("Choose App Bundle…", action: chooseBundle)
                     Button("Browser Caches") { cleanup = .browser }
                     Button("User LaunchAgents") { cleanup = .launchAgents }
                 }.fixedSize()
@@ -237,6 +253,11 @@ struct AppsView: View {
             } else { ProgressView("Reading applications…") }
         }
         .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .alert("Choose another application", isPresented: $bundleError) {
+            Button("OK") {}
+        } message: {
+            Text("Use a bundle with a valid identifier other than Naveway’s.")
+        }
         .sheet(item: $cleanup) { CleanupPreview(scope: $0) }
         .task(id: refreshID) {
             let result = await Task.detached(priority: .utility) { InstalledApp.discover() }.value

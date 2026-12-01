@@ -14,9 +14,11 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
     private var stream: SCStream?
     private var directory: URL?
     private var movie: URL?
+    private var stopWhenStarted = false
 
     func start(systemAudio: Bool, microphone: Bool) async {
         guard phase == .idle || phase == .ready else { return }
+        stopWhenStarted = false
         if microphone, AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
             phase = .starting
             guard await AVCaptureDevice.requestAccess(for: .audio) else {
@@ -66,11 +68,18 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
             self.output = recording
             try stream.addRecordingOutput(recording)
             try await stream.startCapture()
-            if phase == .starting { phase = .recording }
+            if phase == .starting {
+                phase = .recording
+                if stopWhenStarted { await stop() }
+            }
         } catch { fail(error) }
     }
 
     func stop() async {
+        if phase == .starting {
+            stopWhenStarted = true
+            return
+        }
         guard phase == .recording, let stream else { return }
         phase = .finishing
         do { try await stream.stopCapture() }
@@ -118,6 +127,10 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
         movie = nil
         if let directory { try? FileManager.default.removeItem(at: directory) }
         directory = nil
+    }
+
+    deinit {
+        if let directory { try? FileManager.default.removeItem(at: directory) }
     }
 
     private func fail(_ error: any Error) {

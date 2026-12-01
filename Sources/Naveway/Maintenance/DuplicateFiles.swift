@@ -73,9 +73,9 @@ struct DuplicateReport: Sendable {
         try Task.checkCancellation()
         try verifyPair(first, second, in: root)
         guard first.identity != second.identity, first.bytes == second.bytes else { return false }
-        let firstHandle = try FileHandle(forReadingFrom: first.url)
+        let firstHandle = try first.openForReading()
         defer { try? firstHandle.close() }
-        let secondHandle = try FileHandle(forReadingFrom: second.url)
+        let secondHandle = try second.openForReading()
         defer { try? secondHandle.close() }
         while true {
             try Task.checkCancellation()
@@ -88,7 +88,7 @@ struct DuplicateReport: Sendable {
     }
 
     private static func fingerprint(_ item: InventoryItem) throws -> SHA256.Digest {
-        let handle = try FileHandle(forReadingFrom: item.url)
+        let handle = try item.openForReading()
         defer { try? handle.close() }
         var hash = SHA256()
         while let bytes = try handle.read(upToCount: 1024 * 1024), !bytes.isEmpty {

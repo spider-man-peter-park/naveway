@@ -32,6 +32,8 @@ struct CaptureAnnotationView: View {
     @Environment(\.dismiss) private var dismiss
     @ViewState private var marks: [CGRect] = []
     @ViewState private var pending: CGRect?
+    @ViewState private var measurement: CGRect?
+    @ViewState private var measuring = false
     @ViewState private var message: String?
 
     var body: some View {
@@ -45,8 +47,12 @@ struct CaptureAnnotationView: View {
                     ZStack {
                         Image(decorative: image, scale: 1).resizable()
                         Canvas { context, size in
-                            for mark in marks + (pending.map { [$0] } ?? []) {
+                            for mark in marks {
                                 context.stroke(Path(inImage(mark, size: size)), with: .color(.red), lineWidth: 3)
+                            }
+                            if let overlay = pending ?? (measuring ? measurement : nil) {
+                                context.stroke(Path(inImage(overlay, size: size)),
+                                               with: .color(measuring ? .cyan : .red), lineWidth: 3)
                             }
                         }
                     }
@@ -58,12 +64,29 @@ struct CaptureAnnotationView: View {
                         pending = CGRect(x: min(a.x, b.x), y: min(a.y, b.y),
                                          width: abs(a.x - b.x), height: abs(a.y - b.y))
                     }.onEnded { _ in
-                        if let pending, pending.width > 0, pending.height > 0 { marks.append(pending) }
+                        if let pending, pending.width > 0, pending.height > 0 {
+                            if measuring { measurement = pending }
+                            else { marks.append(pending) }
+                        }
                         pending = nil
                     })
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                Text("Drag to draw a red rectangle.").foregroundStyle(.secondary)
+                HStack {
+                    Picker("Tool", selection: $measuring) {
+                        Text("Rectangle").tag(false)
+                        Text("Measure").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    if measuring, let measure = pending ?? measurement {
+                        let width = Int((measure.width * CGFloat(image.width)).rounded())
+                        let height = Int((measure.height * CGFloat(image.height)).rounded())
+                        Text("\(width) × \(height) px").monospacedDigit()
+                    } else {
+                        Text(measuring ? "Drag to measure in image pixels." : "Drag to draw a red rectangle.")
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 HStack {
                     Button("Undo") { if !marks.isEmpty { marks.removeLast() } }.disabled(marks.isEmpty)
                     Spacer()

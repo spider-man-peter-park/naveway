@@ -27,6 +27,26 @@ struct InventoryItem: Identifiable, Equatable, Sendable {
         modifiedNanoseconds = info.st_mtimespec.tv_nsec
     }
 
+    func openForReading() throws -> FileHandle {
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: url.path])
+        }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_dev == device, info.st_ino == inode, info.st_size == bytes,
+              info.st_mtimespec.tv_sec == modifiedSeconds,
+              info.st_mtimespec.tv_nsec == modifiedNanoseconds else {
+            Darwin.close(descriptor)
+            throw CocoaError(.fileReadUnknown, userInfo: [
+                NSFilePathErrorKey: url.path,
+                NSLocalizedDescriptionKey: "The file changed while opening it. Rescan before cleaning up."
+            ])
+        }
+        return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    }
+
     func verify(in root: URL, directory: Bool, unchanged: Bool = false) throws {
         let canonical = url.resolvingSymlinksInPath().standardizedFileURL
         let parent = root.standardizedFileURL

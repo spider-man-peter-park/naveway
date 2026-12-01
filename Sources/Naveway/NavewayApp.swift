@@ -178,5 +178,6 @@ private struct RecordingWindow: View {
             RecordingView(recorder: recorder)
         }
         .padding(24)
+        .onDisappear { Task { await recorder.stop() } }
     }
 }

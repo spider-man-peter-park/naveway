@@ -37,4 +37,22 @@ struct DuplicateReportTests {
         #expect(throws: CocoaError.self) { try DuplicateReport.verifyPair(original, copy, in: root) }
         #expect(throws: CocoaError.self) { try DuplicateReport.sameContents(original, copy, in: root) }
     }
+
+    @Test func aCancelledComparisonStopsBeforeOpeningFiles() async throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: root) }
+        let first = root.appendingPathComponent("a")
+        let second = root.appendingPathComponent("b")
+        try Data([1]).write(to: first)
+        try Data([1]).write(to: second)
+        let selected = try #require(InventoryItem(url: first))
+        let keeper = try #require(InventoryItem(url: second))
+        let work = Task.detached {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try DuplicateReport.sameContents(selected, keeper, in: root)
+        }
+        await #expect(throws: CancellationError.self) { try await work.value }
+    }
 }

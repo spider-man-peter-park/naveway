@@ -1,4 +1,6 @@
 import CoreGraphics
+import CoreImage
+import CoreImage.CIFilterBuiltins
 import CoreText
 import Foundation
 import ImageIO
@@ -28,6 +30,21 @@ struct ImageTextRecognitionTests {
         try #require(CGImageDestinationFinalize(output))
         let recognized = try await ImageTextRecognition.recognize(data as Data)
         #expect(recognized.trimmingCharacters(in: .whitespacesAndNewlines) == text)
+    }
+
+    @Test func readsQRCodePayload() async throws {
+        let payload = "https://example.com/naveway"
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(payload.utf8)
+        let output = try #require(filter.outputImage).transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        let image = try #require(context.createCGImage(output, from: output.extent))
+        let data = NSMutableData()
+        let destination = try #require(CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        try #require(CGImageDestinationFinalize(destination))
+        let recognized = try await ImageTextRecognition.recognize(data as Data)
+        #expect(recognized.split(separator: "\n").contains(Substring(payload)))
     }
 
     @Test func rejectsUnreadableImage() async {

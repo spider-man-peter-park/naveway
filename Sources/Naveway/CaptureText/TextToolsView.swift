@@ -6,6 +6,7 @@ struct TextToolsView: View {
     let selectionMessage: String?
     @ViewState private var translator = false
     @ViewState private var continuous = false
+    @ViewState private var autoCopy = false
     @ViewState private var presentationID = 0
     @ViewState private var recognitionTask: Task<Void, Never>?
     @ViewState private var text = ""
@@ -26,9 +27,15 @@ struct TextToolsView: View {
                     message = ""
                 }
                 Button("Recognize Image", systemImage: "text.viewfinder", action: selectImage)
-                Toggle("Append OCR", isOn: $continuous).toggleStyle(.checkbox)
+                Button("Recognize Screen…", systemImage: "viewfinder", action: selectRegion)
                 if recognizing { ProgressView().controlSize(.small).accessibilityLabel("Recognizing text") }
             }
+            .disabled(recognizing)
+            HStack {
+                Toggle("Append OCR", isOn: $continuous)
+                Toggle("Copy OCR Result", isOn: $autoCopy)
+            }
+            .toggleStyle(.checkbox)
             .disabled(recognizing)
             TextEditor(text: $text)
                 .font(.body)
@@ -81,20 +88,45 @@ struct TextToolsView: View {
         picker.allowedContentTypes = [.image]
         picker.allowsMultipleSelection = false
         guard picker.runModal() == .OK, let url = picker.url else { return }
+        recognize {
+            try await Task.detached(priority: .userInitiated) {
+                try Data(contentsOf: url, options: .mappedIfSafe)
+            }.value
+        }
+    }
+
+    private func selectRegion() {
+        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
+            message = "Allow screen recording for Naveway in System Settings, then reopen the app."
+            return
+        }
+        recognize {
+            NSApp.hide(nil)
+            defer { NSApp.unhide(nil); NSApp.activate() }
+            try await Task.sleep(for: .milliseconds(200))
+            return try await ScreenCapture.capture(.region)
+        }
+    }
+
+    private func recognize(load: @escaping @MainActor () async throws -> Data?) {
         recognizing = true
         message = ""
         let selectedAtStart = inbox.revision
+        let append = continuous
+        let copy = autoCopy
         recognitionTask = Task {
             defer {
                 if !Task.isCancelled, inbox.revision == selectedAtStart { recognizing = false }
             }
             do {
-                let data = try await Task.detached(priority: .userInitiated) {
-                    try Data(contentsOf: url, options: .mappedIfSafe)
-                }.value
+                guard let data = try await load(), !Task.isCancelled else { return }
                 let result = try await ImageTextRecognition.recognize(data)
                 guard !Task.isCancelled, inbox.revision == selectedAtStart else { return }
-                text = continuous && !text.isEmpty ? text + "\n" + result : result
+                text = append && !text.isEmpty ? text + "\n" + result : result
+                if copy {
+                    copyToClipboard(text)
+                    message = "OCR result copied."
+                }
             } catch {
                 if !Task.isCancelled, inbox.revision == selectedAtStart { message = error.localizedDescription }
             }
