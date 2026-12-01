@@ -90,6 +90,7 @@ struct NavewayApplication: App {
                 reminders.start()
             }
             .onAppear {
+                DeviceActivityObserver.shared.restore()
                 monitor.reconcile()
                 reminders.start()
                 shortcutAvailable = shortcut.install(action: translateSelection)

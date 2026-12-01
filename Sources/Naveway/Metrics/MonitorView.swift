@@ -229,6 +229,7 @@ private struct MonitorHUD: View {
 
 struct MonitorView: View {
     @Bindable var model: MonitorModel
+    @ViewState private var deviceHealth = false
     @ViewState private var details = false
     @ViewState private var requesting = false
     @ViewState private var notificationMessage: String?
@@ -236,6 +237,7 @@ struct MonitorView: View {
     var body: some View {
         Form {
             Section("This Mac") {
+                Button("Devices, Power and Network…", systemImage: "stethoscope") { deviceHealth = true }
                 LabeledContent("CPU usage", value: SystemMetricsFormatter.percent(model.snapshot?.cpuUsagePercent))
                 LabeledContent("GPU usage", value: SystemMetricsFormatter.percent(model.snapshot?.gpuUsagePercent))
                 LabeledContent("Memory in use", value: SystemMetricsFormatter.bytes(model.snapshot?.memoryUsedBytes))
@@ -336,6 +338,7 @@ struct MonitorView: View {
                 Text("Samples every two seconds. A dash indicates that a reading is unavailable.")
             }
         }
+        .sheet(isPresented: $deviceHealth) { DeviceHealthView() }
         .onAppear { model.setPageVisible(true) }
         .onDisappear { model.setPageVisible(false) }
         .formStyle(.grouped)
