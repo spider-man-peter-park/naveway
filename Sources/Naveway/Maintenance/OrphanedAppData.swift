@@ -100,6 +100,15 @@ struct OrphanedAppDataView: View {
     @ViewState private var problem: String?
     @ViewState private var revision = 0
     @ViewState private var search = ""
+    @ObservedObject private var tracker = AppFootprintTracker.shared
+    @ViewState private var installations = AppRootScan()
+    @ViewState private var selected: Review?
+
+    private struct Review: Identifiable {
+        let group: OrphanedAppDataGroup
+        let file: OrphanedAppDataItem
+        var id: URL { file.id }
+    }
 
     private var shownGroups: [OrphanedAppDataGroup] {
         let groups = catalog?.groups ?? []
@@ -111,6 +120,7 @@ struct OrphanedAppDataView: View {
             Text("Possible App Leftovers").font(.title2.bold())
             Text("These user Library paths match bundle identifiers with no installation found in known locations or Launch Services. Apps in other locations may still use the files.")
                 .foregroundStyle(.secondary)
+            TrackedLeftoverControls(tracker: tracker)
             if let catalog {
                 TextField("Filter by bundle identifier", text: $search).textFieldStyle(.roundedBorder)
                 if shownGroups.isEmpty {
@@ -118,7 +128,12 @@ struct OrphanedAppDataView: View {
                 } else {
                     List {
                         ForEach(shownGroups) { group in
-                            Section(group.bundleID) {
+                            Section {
+                                let status = tracker.history.status(for: group.id, scan: installations,
+                                                                   registered: [], running: [])
+                                Text(status == .removed ? "Previously recorded installation is missing." :
+                                     status == .incomplete ? "Installation folders unavailable. Review in Finder." :
+                                     "No recorded installation. Review in Finder.").font(.caption).foregroundStyle(.secondary)
                                 ForEach(group.items) { file in
                                     HStack {
                                         VStack(alignment: .leading) {
@@ -127,10 +142,13 @@ struct OrphanedAppDataView: View {
                                                 .textSelection(.enabled)
                                         }
                                         Spacer()
+                                        if status == .removed {
+                                            Button("Review Cleanup…") { selected = Review(group: group, file: file) }
+                                        }
                                         Button("Show in Finder") { reveal(file) }
                                     }
                                 }
-                            }
+                            } header: { Text(group.bundleID) }
                         }
                     }
                 }
@@ -150,6 +168,10 @@ struct OrphanedAppDataView: View {
         }
         .padding(24)
         .frame(minWidth: 680, minHeight: 420)
+        .sheet(item: $selected) { selection in
+            TrackedLeftoverReview(group: selection.group, file: selection.file) { revision += 1 }
+        }
+        .onChange(of: tracker.revision) { revision += 1 }
         .task(id: revision) { await scan() }
         .alert("Couldn’t show the file", isPresented: Binding(
             get: { problem != nil && catalog != nil }, set: { if !$0 { problem = nil } }
@@ -164,12 +186,14 @@ struct OrphanedAppDataView: View {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let excluded = Set([Bundle.main.bundleIdentifier].compactMap { $0 })
         let runningIDs = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+        let history = tracker.history
         let worker = Task.detached(priority: .utility) {
-            let installedIDs = Set(InstalledApp.discover().compactMap(\.bundleID))
-            return try OrphanedAppDataCatalog.scan(home: home, installedIDs: installedIDs.union(runningIDs), excludedIDs: excluded)
+            let roots = try AppRootScan.read(roots: history.roots, optionalMissing: history.optionalRootPaths)
+            let catalog = try OrphanedAppDataCatalog.scan(home: home, installedIDs: Set(roots.apps.keys).union(runningIDs), excludedIDs: excluded)
+            return (catalog, roots)
         }
         do {
-            let result = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+            let (result, roots) = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
             var groups: [OrphanedAppDataGroup] = []
             for group in result.groups {
                 try Task.checkCancellation()
@@ -179,7 +203,10 @@ struct OrphanedAppDataView: View {
                 if !group.hasRegisteredInstallation(locations) { groups.append(group) }
                 await Task.yield()
             }
-            if !Task.isCancelled { catalog = OrphanedAppDataCatalog(groups: groups, unreadableFolders: result.unreadableFolders) }
+            if !Task.isCancelled {
+                installations = roots
+                catalog = OrphanedAppDataCatalog(groups: groups, unreadableFolders: result.unreadableFolders + roots.incomplete.count)
+            }
         } catch {
             if !Task.isCancelled { problem = error.localizedDescription }
         }

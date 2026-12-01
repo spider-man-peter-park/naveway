@@ -43,7 +43,10 @@ enum ToolPage: String, CaseIterable, Identifiable {
 
 @MainActor
 struct NavewayApplication: App {
-    init() { DeviceActivityObserver.shared.restore() }
+    init() {
+        DeviceActivityObserver.shared.restore()
+        AppFootprintTracker.shared.restore()
+    }
 
     @NSApplicationDelegateAdaptor(NavewayRecordingDelegate.self) private var recordingDelegate
     @ViewState private var selection: ToolPage? = .capture

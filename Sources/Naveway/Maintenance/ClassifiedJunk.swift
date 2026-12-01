@@ -5,6 +5,10 @@ enum JunkCategory: String, CaseIterable, Identifiable, Sendable {
     case diagnostics = "Diagnostic Reports"
     case rotatedLogs = "Rotated Application Logs"
     case homebrew = "Homebrew Download Cache"
+    case codeExtensions = "VS Code · Cached Extension Downloads (7+ days)"
+    case codeLogs = "VS Code · Dated Session Logs (14+ days)"
+    case jetBrainsLogs = "JetBrains · Rotated Diagnostic Logs (7+ days)"
+    case goBuild = "Go · Compiled Build Cache (7+ days)"
 
     var id: Self { self }
 }
@@ -12,7 +16,19 @@ enum JunkCategory: String, CaseIterable, Identifiable, Sendable {
 struct JunkFile: Identifiable, Sendable {
     let item: InventoryItem
     let root: URL
+    var blockedBundle: String? = nil
     var id: URL { item.id }
+
+    func verifyAppsClosed(_ ids: [String]) throws {
+        if let blockedBundle {
+            let app = blockedBundle.lowercased()
+            let running = ids.contains {
+                let id = $0.lowercased()
+                return app.hasSuffix(".") ? id.hasPrefix(app) : (id == app || id.hasPrefix(app + ".helper"))
+            }
+            if running { throw CocoaError(.fileWriteNoPermission, userInfo: [NSLocalizedDescriptionKey: "Quit the associated app before moving this item to Trash."]) }
+        }
+    }
 
     func verifyReady() throws {
         try item.verify(in: root, directory: false, unchanged: true)
@@ -22,6 +38,7 @@ struct JunkFile: Identifiable, Sendable {
 struct ClassifiedJunk: Sendable {
     let groups: [JunkCategory: [JunkFile]]
     let unreadableFolders: Int
+    var limitedAppResults = false
 
     static func scan(home: URL) throws -> Self {
         var groups: [JunkCategory: [JunkFile]] = [:]
@@ -69,13 +86,16 @@ struct ClassifiedJunk: Sendable {
 
         let brewDownloads = home.appendingPathComponent("Library/Caches/Homebrew/downloads").standardizedFileURL
         try include(.homebrew, from: brewDownloads, named: isCompleteHomebrewDownload)
+        let apps = try AppJunkRules.scan(home: home)
+        for (category, items) in apps.groups { groups[category, default: []].append(contentsOf: items) }
+        unreadable += apps.unreadable
         groups = groups.mapValues { files in
             files.sorted {
                 if $0.item.bytes != $1.item.bytes { return $0.item.bytes > $1.item.bytes }
                 return $0.item.url.path < $1.item.url.path
             }
         }
-        return Self(groups: groups, unreadableFolders: unreadable)
+        return Self(groups: groups, unreadableFolders: unreadable, limitedAppResults: apps.truncated)
     }
 
     private static func isRotatedLog(_ name: String) -> Bool {
@@ -110,6 +130,7 @@ struct ClassifiedJunkView: View {
                 } else {
                     junkList(report)
                 }
+                if report.limitedAppResults { Text("Showing up to 600 matching files per app rule. Refresh after cleanup to see more.").foregroundStyle(.secondary) }
                 if report.unreadableFolders > 0 {
                     Text("\(report.unreadableFolders) folders could not be read.").foregroundStyle(.secondary)
                 }
@@ -158,7 +179,10 @@ struct ClassifiedJunkView: View {
                                 Text(ByteCountFormatter.string(fromByteCount: file.item.bytes, countStyle: .file))
                                     .monospacedDigit()
                                 ItemActions(item: file.item, root: file.root, isApp: false,
-                                            beforeTrash: file.verifyReady) { revision += 1 }
+                                            beforeTrash: {
+                                                try file.verifyAppsClosed(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+                                                try file.verifyReady()
+                                            }) { revision += 1 }
                             }
                         }
                     }
