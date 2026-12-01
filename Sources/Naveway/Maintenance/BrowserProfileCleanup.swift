@@ -5,9 +5,16 @@ enum BrowserProfileCleanup {
         let name: String
         let profilePath: String
         let bundleID: String
+        var hasRootProfile = false
 
         static let families = [
             Self(name: "Chrome", profilePath: "Google/Chrome", bundleID: "com.google.Chrome"),
+            Self(name: "Chromium", profilePath: "Chromium", bundleID: "org.chromium.Chromium"),
+            Self(name: "Opera", profilePath: "com.operasoftware.Opera", bundleID: "com.operasoftware.Opera", hasRootProfile: true),
+            Self(name: "QQBrowser", profilePath: "QQBrowser2", bundleID: "com.tencent.QQBrowser"),
+            Self(name: "Edge Beta", profilePath: "Microsoft Edge Beta", bundleID: "com.microsoft.edgemac.Beta"),
+            Self(name: "Edge Dev", profilePath: "Microsoft Edge Dev", bundleID: "com.microsoft.edgemac.Dev"),
+            Self(name: "Edge Canary", profilePath: "Microsoft Edge Canary", bundleID: "com.microsoft.edgemac.Canary"),
             Self(name: "Edge", profilePath: "Microsoft Edge", bundleID: "com.microsoft.edgemac"),
             Self(name: "Brave", profilePath: "BraveSoftware/Brave-Browser",
                  bundleID: "com.brave.Browser")
@@ -21,9 +28,10 @@ enum BrowserProfileCleanup {
             let supportRoot = support.appendingPathComponent(family.profilePath)
             let cacheRoot = cache.appendingPathComponent(family.profilePath)
             let roots = caches ? [cacheRoot, supportRoot] : [supportRoot]
-            let profiles = Set(roots.flatMap { directoryNames(in: $0, include: chromiumProfileName) }).sorted()
-            return profiles.flatMap { profile in
-                let name = "\(family.name) · \(profile)"
+            var profiles = Set(roots.flatMap { directoryNames(in: $0, include: chromiumProfileName) })
+            if family.hasRootProfile { profiles.insert("") }
+            return profiles.sorted().flatMap { profile in
+                let name = profile.isEmpty ? family.name : "\(family.name) · \(profile)"
                 let profileSupport = supportRoot.appendingPathComponent(profile)
                 let profileCache = cacheRoot.appendingPathComponent(profile)
                 let browserIDs: Set<String> = [family.bundleID]

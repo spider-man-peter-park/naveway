@@ -70,7 +70,7 @@ struct StorageReport: Sendable {
     var unreadable = 0
     var largest: [InventoryItem] = []
 
-    static func scan(_ root: URL, limit: Int = 100) throws -> Self {
+    static func scan(_ root: URL, limit: Int = 100, largerThan minimum: Int64? = nil) throws -> Self {
         var result = Self()
         let keys: [URLResourceKey] = [.isSymbolicLinkKey, .isRegularFileKey, .isPackageKey]
         guard let walk = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys,
@@ -88,6 +88,10 @@ struct StorageReport: Sendable {
                   let item = InventoryItem(url: url) else { continue }
             result.count += 1
             result.bytes += item.bytes
+            if let minimum {
+                if item.bytes > minimum { result.largest.append(item) }
+                continue
+            }
             if limit > 0, result.largest.count < limit || item.bytes >= (result.largest.last?.bytes ?? 0) {
                 let index = result.largest.firstIndex {
                     $0.bytes < item.bytes || ($0.bytes == item.bytes && $0.url.path > item.url.path)
@@ -95,6 +99,9 @@ struct StorageReport: Sendable {
                 result.largest.insert(item, at: index)
                 if result.largest.count > limit { result.largest.removeLast() }
             }
+        }
+        if minimum != nil {
+            result.largest.sort { $0.bytes == $1.bytes ? $0.url.path < $1.url.path : $0.bytes > $1.bytes }
         }
         return result
     }

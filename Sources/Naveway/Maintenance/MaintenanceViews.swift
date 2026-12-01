@@ -90,6 +90,7 @@ struct StorageView: View {
     @ViewState private var showingDiskMap = false
     @ViewState private var showingMediaMigration = false
     @ViewState private var similarPhotos = false
+    @ViewState private var largeFileMode = false
     @ViewState private var duplicateMode = false
     @ViewState private var duplicates: DuplicateReport?
     @ViewState private var root: URL?
@@ -123,6 +124,10 @@ struct StorageView: View {
                     Text("Exact Duplicates").tag(true)
                 }.pickerStyle(.segmented)
                 .onChange(of: duplicateMode) { scanID += 1 }
+                if !duplicateMode {
+                    Toggle("Show every file larger than 50 MB", isOn: $largeFileMode)
+                        .onChange(of: largeFileMode) { scanID += 1 }
+                }
                 Text(root.path).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                 if let error { Text(error) }
                 else if duplicateMode {
@@ -159,7 +164,8 @@ struct StorageView: View {
                 }
                 else if let report {
                     Text("\(sizeLabel(report.bytes)) across \(report.count.formatted()) files").font(.headline)
-                    Text("Largest files by logical size · up to 100 results. Hidden items and package contents are skipped.")
+                    Text(largeFileMode ? "\(report.largest.count) files larger than 50 MB. Hidden items and package contents are skipped."
+                         : "Largest files by logical size · up to 100 results. Hidden items and package contents are skipped.")
                         .font(.callout).foregroundStyle(.secondary)
                     if report.unreadable > 0 { Text("\(report.unreadable) unreadable items skipped.") }
                     List(report.largest) { item in
@@ -206,7 +212,8 @@ struct StorageView: View {
                 } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
                 return
             }
-            let work = Task.detached(priority: .utility) { try StorageReport.scan(root) }
+            let minimum: Int64? = largeFileMode ? 50_000_000 : nil
+            let work = Task.detached(priority: .utility) { try StorageReport.scan(root, largerThan: minimum) }
             do {
                 let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
                 if !Task.isCancelled { report = result }
@@ -216,6 +223,7 @@ struct StorageView: View {
 }
 
 struct AppsView: View {
+    @ViewState private var specialReview = false
     @ViewState private var showingClassifiedJunk = false
     @ViewState private var showingOrphanedData = false
     @ViewState private var apps: [InstalledApp] = []
@@ -250,6 +258,7 @@ struct AppsView: View {
                 TextField("Find an application", text: $query).textFieldStyle(.roundedBorder)
                 Button("Refresh", systemImage: "arrow.clockwise") { refreshID += 1 }
                 Menu("Review") {
+                    Button("Xcode, Mail and Sketch…") { specialReview = true }
                     Button("Classified Junk…") { showingClassifiedJunk = true }
                     Button("Possible App Leftovers…") { showingOrphanedData = true }
                     Button("Choose App Bundle…", action: chooseBundle)
@@ -300,6 +309,7 @@ struct AppsView: View {
         } message: {
             Text("Use a bundle with a valid identifier other than Naveway’s.")
         }
+        .sheet(isPresented: $specialReview) { SpecialStorageReview() }
         .sheet(isPresented: $showingClassifiedJunk) { ClassifiedJunkView() }
         .sheet(isPresented: $showingOrphanedData) { OrphanedAppDataView() }
         .sheet(item: $cleanup) { scope in
