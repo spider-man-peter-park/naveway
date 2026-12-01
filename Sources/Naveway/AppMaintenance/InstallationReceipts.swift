@@ -9,7 +9,8 @@ struct InstallationReceipt: Codable, Equatable, Sendable {
 }
 
 struct AppRootScan: Sendable {
-    var roots: [String: InstallationReceipt] = [:]
+    struct RootIdentity: Equatable, Sendable { let device: Int64; let inode: UInt64 }
+    var roots: [String: RootIdentity] = [:]
     var apps: [String: [InstallationReceipt]] = [:]
     var incomplete: Set<String> = []
 
@@ -22,7 +23,7 @@ struct AppRootScan: Sendable {
                 if !optionalMissing.contains(root.path) || files.fileExists(atPath: root.path) { report.incomplete.insert(root.path) }
                 continue
             }
-            let stamp = InstallationReceipt(bundleID:"", bundlePath:"", rootPath: root.path, rootDevice: Int64(item.device), rootInode: UInt64(item.inode))
+            let stamp = RootIdentity(device: Int64(item.device), inode: UInt64(item.inode))
             report.roots[root.path] = stamp
             var errors = false
             let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey]
@@ -35,10 +36,13 @@ struct AppRootScan: Sendable {
                 if path.pathExtension.lowercased() == "app" {
                     walker.skipDescendants()
                     let url = path.resolvingSymlinksInPath().standardizedFileURL
-                    guard let bundleID = bundleID(at: url) else { continue }
+                    guard let bundleID = bundleID(at: url) else {
+                        if files.fileExists(atPath: url.appendingPathComponent("Contents/Info.plist").path) { errors = true }
+                        continue
+                    }
                     report.apps[bundleID.lowercased(), default: []].append(.init(
                         bundleID: bundleID, bundlePath: url.path, rootPath: root.path,
-                        rootDevice: stamp.rootDevice, rootInode: stamp.rootInode))
+                        rootDevice: stamp.device, rootInode: stamp.inode))
                 } else {
                     guard let info = try? path.resourceValues(forKeys: Set(keys)) else { errors = true; walker.skipDescendants(); continue }
                     if info.isSymbolicLink == true || info.isPackage == true { walker.skipDescendants() }
@@ -81,7 +85,7 @@ struct InstallHistory: Codable, Sendable {
         guard let receipts = known[id], !receipts.isEmpty else { return .untracked }
         guard scan.incomplete.isEmpty, receipts.allSatisfy({ r in
             guard let now = scan.roots[r.rootPath] else { return false }
-            return r.rootDevice == now.rootDevice && r.rootInode == now.rootInode
+            return r.rootDevice == now.device && r.rootInode == now.inode
         }) else { return .incomplete }
         return .removed
     }
@@ -123,5 +127,18 @@ struct CleanupSpace: Sendable {
             } else { partial = true }
         }
         return Self(bytes: bytes, partial: partial)
+    }
+}
+
+extension OrphanedAppDataGroup {
+    func moveRecordedItem(_ file: OrphanedAppDataItem, history: InstallHistory, scan: AppRootScan,
+                          registered: [URL], running: Set<String>, move: (URL) throws -> Void) throws {
+        guard items.contains(where: { $0.id == file.id && $0.item.identity == file.item.identity }),
+              history.status(for: bundleID, scan: scan, registered: registered, running: running) == .removed else {
+            throw CocoaError(.fileWriteNoPermission, userInfo: [NSLocalizedDescriptionKey:
+                "A copy is installed, running, or its folder could not be verified. Refresh the list."])
+        }
+        try file.item.verify(in: file.root, directory: file.isDirectory, unchanged: true)
+        try move(file.item.url)
     }
 }

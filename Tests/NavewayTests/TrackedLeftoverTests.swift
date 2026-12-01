@@ -60,6 +60,37 @@ struct TrackedLeftoverTests {
         #expect(history.status(for: id, scan: replacement, registered: [], running: ["org.example.Fixture.helper.renderer"]) == .installed)
     }
 
+    @Test func reevaluatesRemovalAtActionTimeAndAllowsPutBackOfTheExactItem() throws {
+        let base = try folder(), root = base.appendingPathComponent("Apps")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let bundle = try app("One.app", in: root)
+        var history = InstallHistory()
+        let installed = try AppRootScan.read(roots: [root])
+        history.record(installed)
+        try FileManager.default.removeItem(at: bundle)
+        let cache = base.appendingPathComponent("Library/Caches/org.example.Fixture")
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        let data = cache.appendingPathComponent("object")
+        try Data([8,4,2]).write(to: data)
+        let catalog = try OrphanedAppDataCatalog.scan(home: base, installedIDs: [])
+        let group = try #require(catalog.groups.first), candidate = try #require(group.items.first)
+        let removed = try AppRootScan.read(roots: [root])
+        let testTrash = base.appendingPathComponent("recoverable-fixture")
+        func stage(_ url: URL) throws { try FileManager.default.moveItem(at: url, to: testTrash) }
+        #expect(throws: CocoaError.self) {
+            try group.moveRecordedItem(candidate, history: history, scan: installed, registered: [], running: [], move: stage)
+        }
+        try group.moveRecordedItem(candidate, history: history, scan: removed, registered: [], running: [], move: stage)
+        #expect(!FileManager.default.fileExists(atPath: cache.path))
+        try FileManager.default.moveItem(at: testTrash, to: cache)
+        #expect(try Data(contentsOf: data) == Data([8,4,2]))
+        try FileManager.default.moveItem(at: cache, to: testTrash)
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: false)
+        #expect(throws: CocoaError.self) {
+            try group.moveRecordedItem(candidate, history: history, scan: removed, registered: [], running: [], move: stage)
+        }
+    }
+
     @Test func rulesMatchOnlyOldRebuildableCacheAndRotatedDiagnostics() throws {
         let root = try folder(); defer { try? FileManager.default.removeItem(at: root) }
         let now = Date()

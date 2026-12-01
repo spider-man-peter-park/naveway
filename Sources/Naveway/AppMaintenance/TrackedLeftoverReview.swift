@@ -104,13 +104,13 @@ struct TrackedLeftoverReview: View {
                 let scan = try await Task.detached(priority: .userInitiated) {
                     try AppRootScan.read(roots: history.roots, optionalMissing: history.optionalRootPaths)
                 }.value
-                guard tracker.history.roots == history.roots,
-                      tracker.history.status(for: group.bundleID, scan: scan, registered: tracker.registeredCopies(id: group.bundleID),
-                                             running: tracker.runningIDs) == .removed else {
-                    throw CocoaError(.fileWriteNoPermission, userInfo: [NSLocalizedDescriptionKey: "A copy is installed, running, or its folder could not be verified. Refresh the list."])
+                guard tracker.history.roots == history.roots else {
+                    throw CocoaError(.fileWriteNoPermission, userInfo: [NSLocalizedDescriptionKey: "The installation folders changed. Refresh the list."])
                 }
-                try file.item.verify(in: file.root, directory: file.isDirectory, unchanged: true)
-                try FileManager.default.trashItem(at: file.item.url, resultingItemURL: nil)
+                try group.moveRecordedItem(file, history: tracker.history, scan: scan,
+                                           registered: tracker.registeredCopies(id: group.bundleID), running: tracker.runningIDs) {
+                    try FileManager.default.trashItem(at: $0, resultingItemURL: nil)
+                }
                 dismiss()
                 changed()
             } catch { message = error.localizedDescription }
