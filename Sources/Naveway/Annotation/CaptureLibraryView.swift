@@ -1,5 +1,16 @@
 import SwiftUI
 import QuickLook
+import CoreTransferable
+import UniformTypeIdentifiers
+
+struct ShareableScreenshot: Transferable {
+    let png: Data
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .png) { $0.png }
+            .suggestedFileName("Naveway Screenshot.png")
+    }
+}
 
 struct CaptureExportButton: View {
     let data: Data
@@ -8,6 +19,11 @@ struct CaptureExportButton: View {
 
     var body: some View {
         Menu {
+            ShareLink(item: ShareableScreenshot(png: data), preview: SharePreview("Naveway Screenshot")) {
+                Label("Share PNG…", systemImage: "square.and.arrow.up")
+            }
+            Button("Save and Open in Preview…") { save(.png, .original, openInPreview: true) }
+            Divider()
             ForEach(CaptureFormat.allCases) { format in
                 Menu(format.rawValue) {
                     ForEach(CaptureResolution.allCases) { mode in
@@ -19,7 +35,7 @@ struct CaptureExportButton: View {
         .disabled(exporting).fixedSize()
     }
 
-    private func save(_ format: CaptureFormat, _ mode: CaptureResolution) {
+    private func save(_ format: CaptureFormat, _ mode: CaptureResolution, openInPreview: Bool = false) {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [format.type]
         panel.nameFieldStringValue = format == .png ? "Naveway Capture.png" : "Naveway Capture.jpg"
@@ -33,6 +49,14 @@ struct CaptureExportButton: View {
                     let data = try CaptureExport.encode(source, format: format, resolution: mode)
                     try data.write(to: url, options: .atomic)
                 }.value
+                if openInPreview {
+                    guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Preview") else {
+                        onMessage("Saved to \(url.lastPathComponent). Preview is unavailable.")
+                        return
+                    }
+                    do { _ = try await NSWorkspace.shared.open([url], withApplicationAt: app, configuration: .init()) }
+                    catch { onMessage("Saved to \(url.lastPathComponent). \(error.localizedDescription)"); return }
+                }
                 onMessage("Saved to \(url.lastPathComponent).")
             } catch { onMessage(error.localizedDescription) }
         }
