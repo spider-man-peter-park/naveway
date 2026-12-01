@@ -4,30 +4,37 @@ import SwiftUI
 struct UsageView: View {
     let reminders: QuotaReminders
     let codexMetrics: CodexMetricsModel
-    @ViewState private var source = AssistantProvider.codex
+    let providerMetrics: ProviderMetricsModel
+
+    private var source: Binding<AssistantProvider> {
+        Binding(get: { providerMetrics.selected }, set: providerMetrics.select)
+    }
 
     var body: some View {
         Form {
-            Picker("Assistant", selection: $source) {
+            Picker("Assistant", selection: source) {
                 ForEach(AssistantProvider.allCases) { provider in
                     Text(provider.title).tag(provider)
                 }
             }
-            switch source {
+            switch providerMetrics.selected {
             case .codex:
                 CodexUsageSections(model: codexMetrics)
                 CodexMenuSettings(model: codexMetrics)
                 QuotaReminderSettings(reminders: reminders, fiveHourAvailable: codexMetrics.readings.fiveHourAvailable)
             case .cursor, .deepseekHarness:
-                ProviderUsageSections(provider: source)
-                    .id(source)
+                ProviderUsageSections(provider: providerMetrics.selected, model: providerMetrics)
             }
         }
         .formStyle(.grouped)
         .monospacedDigit()
-        .onChange(of: source, initial: true) { _, selected in
+        .onChange(of: providerMetrics.selected, initial: true) { _, selected in
             codexMetrics.setWorkspaceVisible(selected == .codex)
         }
-        .onDisappear { codexMetrics.setWorkspaceVisible(false) }
+        .onAppear { providerMetrics.setWorkspaceVisible(true) }
+        .onDisappear {
+            codexMetrics.setWorkspaceVisible(false)
+            providerMetrics.setWorkspaceVisible(false)
+        }
     }
 }

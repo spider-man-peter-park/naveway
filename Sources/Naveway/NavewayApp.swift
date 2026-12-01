@@ -50,6 +50,7 @@ struct NavewayApplication: App {
     @ViewState private var monitor = MonitorModel()
     @ViewState private var reminders = QuotaReminders()
     @ViewState private var codexMetrics = CodexMetricsModel.shared
+    @ViewState private var providerMetrics = ProviderMetricsModel.shared
     @ViewState private var shortcut = SelectionShortcut()
     @ViewState private var shortcutAvailable = false
     @ViewState private var editingShortcut = false
@@ -91,7 +92,7 @@ struct NavewayApplication: App {
                 case .plugins: BobPluginsWorkspace()
                 case .apps: AppsView()
                 case .storage: StorageView()
-                case .usage: UsageView(reminders: reminders, codexMetrics: codexMetrics)
+                case .usage: UsageView(reminders: reminders, codexMetrics: codexMetrics, providerMetrics: providerMetrics)
                 case .monitor: MonitorView(model: monitor)
                 case nil: ContentUnavailableView("Choose a tool", systemImage: "sidebar.left")
                 }
@@ -108,6 +109,7 @@ struct NavewayApplication: App {
             .onAppear {
                 monitor.reconcile()
                 codexMetrics.start()
+                providerMetrics.start()
                 reminders.start()
                 do {
                     try shortcut.apply(shortcutConfiguration, action: translateSelection)
@@ -171,6 +173,8 @@ struct NavewayApplication: App {
         codexMenuReadout(.weekly)
         codexMenuReadout(.tps)
         codexMenuReadout(.todayTokens)
+        providerMenuReadout(.cursor)
+        providerMenuReadout(.deepseekHarness)
     }
 
     private func menuReadout(_ readout: MonitorReadout) -> some Scene {
@@ -190,12 +194,34 @@ struct NavewayApplication: App {
             get: { codexMetrics.menuInserted(metric) },
             set: { codexMetrics.setMenuInserted(metric, $0) }
         )) {
-            Button("Open Usage") { selection = .usage; show("workspace") }
+            Button("Open Usage") {
+                providerMetrics.select(.codex)
+                selection = .usage
+                show("workspace")
+            }
             Button("Refresh " + CodexMetricLabel.title(metric)) {
                 Task { await codexMetrics.refresh(metric) }
             }
         } label: {
             CodexMetricLabel(model: codexMetrics, metric: metric)
+        }
+    }
+
+    private func providerMenuReadout(_ provider: AssistantProvider) -> some Scene {
+        MenuBarExtra(isInserted: Binding(
+            get: { providerMetrics.isInserted(provider) },
+            set: { providerMetrics.setInserted(provider, $0) }
+        )) {
+            Button("Open " + provider.title + " Usage") {
+                providerMetrics.select(provider)
+                selection = .usage
+                show("workspace")
+            }
+            Button("Refresh " + provider.title) {
+                Task { await providerMetrics.refresh(provider) }
+            }
+        } label: {
+            ProviderMetricLabel(model: providerMetrics, provider: provider)
         }
     }
 
