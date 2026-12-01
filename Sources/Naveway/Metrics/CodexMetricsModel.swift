@@ -1,0 +1,345 @@
+import CodexMeterCore
+import CryptoKit
+import Foundation
+
+struct CodexMetricReadings {
+    var logs: LogSnapshot?
+    var accountQuota: QuotaSnapshot?
+    var quotaWindows: QuotaSnapshot?
+    private(set) var fiveHourAvailable: Bool?
+
+    init(fiveHourAvailable: Bool? = nil) {
+        self.fiveHourAvailable = fiveHourAvailable
+    }
+
+    var lastValidResponse: TPSSample? {
+        guard let logs else { return nil }
+        let current = logs.latestSample.map { [$0] } ?? []
+        return (current + logs.recentSamples).filter {
+            $0.elapsedSeconds.isFinite && $0.elapsedSeconds > 0 && $0.outputTokens >= 0
+                && $0.tokensPerSecond.isFinite
+        }.max { $0.completedAt < $1.completedAt }
+    }
+
+    var displayQuota: QuotaSnapshot? {
+        guard let cached = logs?.cachedQuota,
+              cached.fiveHour != nil || cached.weekly != nil else { return quotaWindows }
+        guard let quotaWindows, quotaWindows.updatedAt >= cached.updatedAt else { return cached }
+        return quotaWindows
+    }
+
+    mutating func accept(_ snapshot: QuotaSnapshot) {
+        accountQuota = snapshot
+        let hasWindows = snapshot.fiveHour != nil || snapshot.weekly != nil
+        guard hasWindows else { return }
+        quotaWindows = snapshot
+        if snapshot.source == .appServer, !snapshot.isStale {
+            fiveHourAvailable = snapshot.fiveHour != nil
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class CodexMetricsModel {
+    static let shared = CodexMetricsModel()
+    static let menuMetrics: [MenuBarMetric] = [.fiveHour, .weekly, .tps, .todayTokens]
+
+    private(set) var readings: CodexMetricReadings
+    private(set) var accountInfo: AccountInfoSnapshot?
+    private(set) var quotaError: String?
+    private(set) var accountError: String?
+    private(set) var checkingQuota = false
+    private(set) var checkingAccount = false
+    private(set) var now = Date()
+    private(set) var display: DisplayOptions
+    private(set) var refresh: RefreshOptions
+    private(set) var automaticRefresh: Bool
+
+    private let home: URL
+    private let defaults: UserDefaults
+    private let keyPrefix: String
+    private let readQuota: @Sendable (URL) async throws -> QuotaSnapshot
+    private let readAccountInfo: @Sendable (URL) async throws -> AccountInfoSnapshot
+    private let injectedLogPoll: (@Sendable () async -> LogSnapshot)?
+    private let checkpoint: URL?
+    private var logMonitor: LogMonitor?
+    private var workspaceVisible = false
+
+    @ObservationIgnored private var quotaRequest: Task<QuotaSnapshot, Error>?
+    @ObservationIgnored private var accountRequest: Task<AccountInfoSnapshot, Error>?
+    @ObservationIgnored private var logsRequest: Task<Void, Never>?
+    @ObservationIgnored private var displayWorker: Task<Void, Never>?
+    @ObservationIgnored private var logsWorker: Task<Void, Never>?
+    @ObservationIgnored private var quotaWorker: Task<Void, Never>?
+    @ObservationIgnored private var accountWorker: Task<Void, Never>?
+
+    init(home: URL = CodexUsageSections.codexHome,
+         defaults: UserDefaults = .standard,
+         readQuota: @escaping @Sendable (URL) async throws -> QuotaSnapshot = {
+             try await AppServerClient().readQuota(codexHome: $0)
+         },
+         readAccountInfo: @escaping @Sendable (URL) async throws -> AccountInfoSnapshot = {
+             try await AppServerClient().readAccountInfo(codexHome: $0)
+         },
+         pollLogs: (@Sendable () async -> LogSnapshot)? = nil) {
+        let home = home.resolvingSymlinksInPath().standardizedFileURL
+        self.home = home
+        self.defaults = defaults
+        self.readQuota = readQuota
+        self.readAccountInfo = readAccountInfo
+        let hash = SHA256.hash(data: Data(home.path.utf8)).map { String(format: "%02x", $0) }.joined()
+        let keyPrefix = "metrics.codex." + hash + "."
+        self.keyPrefix = keyPrefix
+        injectedLogPoll = pollLogs
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        checkpoint = support?.appendingPathComponent("Naveway/CodexMetrics/checkpoint-" + hash + ".json")
+        let baseline = DisplayOptions(showFiveHour: false, showWeekly: false, showTPS: false, showTodayTokens: false,
+                                      showCPU: false, showGPU: false, showRAM: false,
+                                      showNetworkUpload: false, showNetworkDownload: false,
+                                      quotaLabelStyle: .window, itemStyle: .plain)
+        display = defaults.data(forKey: keyPrefix + "display").flatMap {
+            try? JSONDecoder().decode(DisplayOptions.self, from: $0)
+        } ?? baseline
+        refresh = defaults.data(forKey: keyPrefix + "refresh").flatMap {
+            try? JSONDecoder().decode(RefreshOptions.self, from: $0)
+        } ?? RefreshOptions()
+        automaticRefresh = defaults.bool(forKey: keyPrefix + "automatic")
+        readings = CodexMetricReadings(fiveHourAvailable: defaults.object(forKey: keyPrefix + "fiveHourAvailable") as? Bool)
+    }
+
+    func setWorkspaceVisible(_ visible: Bool) {
+        workspaceVisible = visible
+        start()
+    }
+
+    func setAutomaticRefresh(_ enabled: Bool) {
+        automaticRefresh = enabled
+        defaults.set(enabled, forKey: keyPrefix + "automatic")
+        start()
+    }
+
+    func updateRefresh<Value>(_ keyPath: WritableKeyPath<RefreshOptions, Value>, to value: Value) {
+        refresh[keyPath: keyPath] = value
+        save(refresh, "refresh")
+        stopWorkers()
+        start()
+    }
+
+    func updateDisplay<Value>(_ keyPath: WritableKeyPath<DisplayOptions, Value>, to value: Value) {
+        display[keyPath: keyPath] = value
+        save(display, "display")
+        start()
+    }
+
+    func applyPreset(_ preset: DisplayPreset) {
+        display.applyPreset(preset)
+        save(display, "display")
+        start()
+    }
+
+    func menuInserted(_ metric: MenuBarMetric) -> Bool {
+        guard let setting = visibilitySetting(metric) else { return false }
+        if metric == .fiveHour, readings.fiveHourAvailable == false { return false }
+        return display[keyPath: setting]
+    }
+
+    func setMenuInserted(_ metric: MenuBarMetric, _ inserted: Bool) {
+        guard let setting = visibilitySetting(metric) else { return }
+        // SwiftUI can clear the insertion binding during removal. Store the visibility already
+        // confirmed by the authoritative five-hour availability transition in that case.
+        if metric == .fiveHour, readings.fiveHourAvailable == false, inserted { return }
+        updateDisplay(setting, to: inserted)
+    }
+
+    private func visibilitySetting(_ metric: MenuBarMetric) -> WritableKeyPath<DisplayOptions, Bool>? {
+        switch metric {
+        case .fiveHour: \.showFiveHour
+        case .weekly: \.showWeekly
+        case .tps: \.showTPS
+        case .todayTokens: \.showTodayTokens
+        default: nil
+        }
+    }
+
+    func item(_ metric: MenuBarMetric) -> MenuBarItem? {
+        let quota = readings.displayQuota
+        let age = quota.map { now.timeIntervalSince($0.updatedAt) } ?? 0
+        return MenuBarFormatter.items(quota: quota, sample: readings.lastValidResponse, options: display,
+                                      todayUsage: readings.logs?.todayUsage, now: now,
+                                      stale: quotaError != nil || age > 300).first { $0.metric == metric }
+    }
+
+    /// Initial reads start on the first consumer. Account reads require the scoped automatic
+    /// opt-in, explicit refresh, or a permission-checked reminder calling the same feed.
+    func start() {
+        let quotaVisible = menuInserted(.fiveHour) || menuInserted(.weekly)
+        let localVisible = menuInserted(.tps) || menuInserted(.todayTokens)
+        if workspaceVisible || localVisible || quotaVisible {
+            if logsWorker == nil {
+                logsWorker = Task { [weak self] in
+                    while !Task.isCancelled, let interval = self?.refresh.logInterval {
+                        await self?.refreshLocal()
+                        let delay = self?.readings.logs?.todayUsage?.isBackfilling == true ? 1 : interval
+                        try? await Task.sleep(for: .seconds(delay))
+                    }
+                }
+            }
+        } else {
+            logsWorker?.cancel()
+            logsWorker = nil
+            logMonitor = nil
+        }
+        if quotaVisible || menuInserted(.todayTokens) {
+            if displayWorker == nil {
+                displayWorker = Task { [weak self] in
+                    while !Task.isCancelled, let interval = self?.refresh.displayInterval {
+                        self?.now = Date()
+                        try? await Task.sleep(for: .seconds(interval))
+                    }
+                }
+            }
+        } else {
+            displayWorker?.cancel()
+            displayWorker = nil
+        }
+        if automaticRefresh && (quotaVisible || workspaceVisible) {
+            if quotaWorker == nil {
+                quotaWorker = Task { [weak self] in
+                    while !Task.isCancelled, let interval = self?.refresh.quotaInterval {
+                        if let self {
+                            _ = try? await self.refreshQuota(codexHome: self.home)
+                        }
+                        try? await Task.sleep(for: .seconds(interval))
+                    }
+                }
+            }
+        } else {
+            quotaWorker?.cancel()
+            quotaWorker = nil
+        }
+        if automaticRefresh && workspaceVisible {
+            if accountWorker == nil {
+                accountWorker = Task { [weak self] in
+                    while !Task.isCancelled, let interval = self?.refresh.accountInterval {
+                        await self?.refreshAccount()
+                        try? await Task.sleep(for: .seconds(interval))
+                    }
+                }
+            }
+        } else {
+            accountWorker?.cancel()
+            accountWorker = nil
+        }
+    }
+
+    private func stopWorkers() {
+        displayWorker?.cancel()
+        displayWorker = nil
+        logsWorker?.cancel()
+        logsWorker = nil
+        quotaWorker?.cancel()
+        quotaWorker = nil
+        accountWorker?.cancel()
+        accountWorker = nil
+    }
+
+    func refresh(_ metric: MenuBarMetric) async {
+        switch metric {
+        case .fiveHour, .weekly:
+            _ = try? await refreshQuota(codexHome: home)
+        case .tps, .todayTokens:
+            await refreshLocal()
+        default: break
+        }
+    }
+
+    func refreshLocal() async {
+        guard !Task.isCancelled else { return }
+        if let logsRequest { await logsRequest.value; return }
+        let pollLogs: @Sendable () async -> LogSnapshot
+        if let injectedLogPoll {
+            pollLogs = injectedLogPoll
+        } else {
+            let reader = logMonitor ?? LogMonitor(home: home, cacheURL: checkpoint, persist: checkpoint != nil)
+            logMonitor = reader
+            pollLogs = { await reader.poll() }
+        }
+        let pending = Task { [weak self] in
+            let latest = await pollLogs()
+            self?.readings.logs = latest
+            self?.now = Date()
+            self?.logsRequest = nil
+            if self?.logsWorker == nil { self?.logMonitor = nil }
+        }
+        logsRequest = pending
+        await pending.value
+    }
+
+    func refreshQuota(codexHome requestedHome: URL) async throws -> QuotaSnapshot {
+        guard !Task.isCancelled else { throw CancellationError() }
+        guard requestedHome.resolvingSymlinksInPath().standardizedFileURL.path == home.path else {
+            throw CocoaError(.userCancelled)
+        }
+        if let quotaRequest { return try await quotaRequest.value }
+        checkingQuota = true
+        quotaError = nil
+        let pending = Task { [weak self, home, readQuota] in
+            defer {
+                self?.quotaRequest = nil
+                self?.checkingQuota = false
+            }
+            do {
+                let snapshot = try await readQuota(home)
+                self?.acceptQuota(snapshot)
+                return snapshot
+            } catch {
+                self?.quotaError = error.localizedDescription
+                throw error
+            }
+        }
+        quotaRequest = pending
+        return try await pending.value
+    }
+
+    func refreshAccount() async {
+        guard !Task.isCancelled else { return }
+        if let accountRequest { _ = try? await accountRequest.value; return }
+        checkingAccount = true
+        accountError = nil
+        let pending = Task { [weak self, home, readAccountInfo] in
+            defer {
+                self?.accountRequest = nil
+                self?.checkingAccount = false
+            }
+            do {
+                let snapshot = try await readAccountInfo(home)
+                self?.accountInfo = snapshot
+                return snapshot
+            } catch {
+                self?.accountInfo?.isStale = true
+                self?.accountError = error.localizedDescription
+                throw error
+            }
+        }
+        accountRequest = pending
+        _ = try? await pending.value
+    }
+
+    private func acceptQuota(_ snapshot: QuotaSnapshot) {
+        readings.accept(snapshot)
+        now = Date()
+        if let available = readings.fiveHourAvailable {
+            defaults.set(available, forKey: keyPrefix + "fiveHourAvailable")
+            if !available && display.showFiveHour {
+                display.showFiveHour = false
+                save(display, "display")
+                start()
+            }
+        }
+    }
+
+    private func save<Value: Encodable>(_ value: Value, _ key: String) {
+        if let encoded = try? JSONEncoder().encode(value) { defaults.set(encoded, forKey: keyPrefix + key) }
+    }
+}

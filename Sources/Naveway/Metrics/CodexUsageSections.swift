@@ -1,12 +1,9 @@
+import Charts
 import CodexMeterCore
 import SwiftUI
 
 struct CodexUsageSections: View {
-    @ViewState private var logs: LogSnapshot?
-    @ViewState private var accountQuota: QuotaSnapshot?
-    @ViewState private var quotaRequest = 0
-    @ViewState private var quotaLoading = false
-    @ViewState private var quotaError: String?
+    let model: CodexMetricsModel
 
     nonisolated static var codexHome: URL {
         if let path = ProcessInfo.processInfo.environment["CODEX_HOME"], !path.isEmpty {
@@ -14,6 +11,8 @@ struct CodexUsageSections: View {
         }
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
     }
+
+    private var logs: LogSnapshot? { model.readings.logs }
 
     var body: some View {
         Section {
@@ -38,70 +37,78 @@ struct CodexUsageSections: View {
                 Text("Estimated from Codex Desktop sessions in the current local day.")
             }
         }
-        .task {
-            let monitor = LogMonitor(home: Self.codexHome, persist: false)
-            while !Task.isCancelled {
-                let next = await monitor.poll()
-                guard !Task.isCancelled else { return }
-                logs = next
-                let delay = next.todayUsage?.isBackfilling == true ? 1 : 10
-                try? await Task.sleep(for: .seconds(delay))
-            }
-        }
 
-        Section("Latest response in local logs") {
-            if let logs, !logs.hasUnmeasurableResponse, let sample = logs.latestSample {
+        Section("Last valid response in local logs") {
+            if let sample = model.readings.lastValidResponse {
                 let speed = sample.tokensPerSecond.formatted(.number.precision(.fractionLength(1)))
                 LabeledContent("Effective output speed", value: "\(speed) tokens/s")
                 LabeledContent("Completed", value: sample.completedAt.formatted())
-                if logs.historyIsUnattributed {
+                if logs?.hasUnmeasurableResponse == true {
+                    Text("A newer response has no measurable timing.").foregroundStyle(.secondary)
+                }
+                if logs?.historyIsUnattributed == true {
                     Text("The session source is unknown and may be the Codex CLI.").foregroundStyle(.secondary)
                 }
             } else {
-                Text("No timing available for the latest response.").foregroundStyle(.secondary)
+                Text("No measurable response timing is available.").foregroundStyle(.secondary)
             }
         }
 
         Section {
-            if let quota = displayedQuota {
+            if let quota = model.readings.displayQuota {
                 if let window = quota.fiveHour { quotaRow("5-hour window", window: window) }
                 if let window = quota.weekly { quotaRow("Weekly window", window: window) }
-                if let credits = quota.resetCredits {
-                    LabeledContent("Available reset credits", value: credits.availableCount.formatted())
+                let live = quota.source == .appServer && !quota.isStale && model.quotaError == nil
+                LabeledContent(live ? "Account checked" : "Cached reading", value: quota.updatedAt.formatted())
+            }
+            if let credits = (model.readings.accountQuota ?? logs?.cachedQuota)?.resetCredits {
+                LabeledContent("Available reset credits", value: credits.availableCount.formatted())
+                if let available = credits.credits?.filter({ $0.status.lowercased() == "available" }) {
+                    ForEach(available) { credit in
+                        if let expiry = credit.expiresAt {
+                            LabeledContent(credit.title ?? credit.resetType, value: expiry.formatted())
+                        }
+                    }
                 }
-                LabeledContent(quota.source == .appServer ? "Account checked" : "Recorded in local logs",
-                               value: quota.updatedAt.formatted())
             }
-            if let quotaError { Text(quotaError).foregroundStyle(.secondary) }
-            Button(quotaLoading ? "Checking account…" : "Check Codex account quota", systemImage: "arrow.clockwise") {
-                quotaRequest += 1
+            if let error = model.quotaError { Text(error).foregroundStyle(.secondary) }
+            Button(model.checkingQuota ? "Checking account…" : "Check Codex account quota", systemImage: "arrow.clockwise") {
+                Task { await model.refresh(.weekly) }
             }
-            .disabled(quotaLoading)
+            .disabled(model.checkingQuota)
         } header: {
             Text("Plan limits")
         } footer: {
             Text("Check the account to request current limits using your Codex sign-in.")
         }
-        .task(id: quotaRequest) {
-            guard quotaRequest > 0 else { return }
-            quotaLoading = true
-            quotaError = nil
-            defer { if !Task.isCancelled { quotaLoading = false } }
-            do {
-                let result = try await AppServerClient().readQuota(codexHome: Self.codexHome)
-                guard !Task.isCancelled else { return }
-                accountQuota = result
-            } catch {
-                guard !Task.isCancelled else { return }
-                quotaError = error.localizedDescription
-            }
-        }
-    }
 
-    private var displayedQuota: QuotaSnapshot? {
-        guard let accountQuota else { return logs?.cachedQuota }
-        guard let cached = logs?.cachedQuota, cached.updatedAt > accountQuota.updatedAt else { return accountQuota }
-        return cached
+        Section("Account usage") {
+            if let account = model.accountInfo {
+                if let plan = account.planType { LabeledContent("Plan", value: plan) }
+                if let summary = account.summary {
+                    statsRow("Lifetime tokens", summary.lifetimeTokens)
+                    statsRow("Peak daily tokens", summary.peakDailyTokens)
+                    statsRow("Current streak (days)", summary.currentStreakDays)
+                    statsRow("Longest streak (days)", summary.longestStreakDays)
+                    statsRow("Longest turn (seconds)", summary.longestRunningTurnSec)
+                }
+                if let buckets = account.dailyUsageBuckets, let series = TokenUsageSeries(buckets: buckets) {
+                    chart(series)
+                    DisclosureGroup("Reported daily history") {
+                        ForEach(buckets.sorted { $0.startDate > $1.startDate }) { bucket in
+                            LabeledContent(bucket.startDate, value: bucket.tokens.formatted())
+                        }
+                    }
+                }
+                LabeledContent(account.isStale ? "Last successful account check" : "Account checked",
+                               value: account.updatedAt.formatted())
+            }
+            if let error = model.accountError { Text(error).foregroundStyle(.secondary) }
+            Button(model.checkingAccount ? "Checking account history…" : "Check account usage", systemImage: "arrow.clockwise") {
+                Task { await model.refreshAccount() }
+            }
+            .disabled(model.checkingAccount)
+        }
     }
 
     private func quotaRow(_ title: String, window: QuotaWindow) -> some View {
@@ -113,5 +120,21 @@ struct CodexUsageSections: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder private func statsRow(_ title: String, _ value: Int?) -> some View {
+        if let value { LabeledContent(title, value: value.formatted()) }
+    }
+
+    private func chart(_ series: TokenUsageSeries) -> some View {
+        Chart(series.days) { day in
+            if let tokens = day.tokens {
+                BarMark(x: .value("Account date", day.shortLabel), y: .value("Tokens", tokens))
+            }
+        }
+        .chartXScale(domain: series.days.map(\.shortLabel))
+        .frame(height: 150)
+        .chartYAxis { AxisMarks(position: .leading) }
+        .accessibilityLabel("Account token usage by reported day")
     }
 }

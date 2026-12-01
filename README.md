@@ -53,8 +53,8 @@ The menu-bar mark opens any tool directly. The app requests screen-recording acc
 | Service Plugins | Import external Bob translation, OCR and speech plugins, configure options and run enabled services. |
 | Apps | Search the applications in the top level of the standard Applications folders, check versions, and reveal bundles in Finder. Eligible applications can be moved to Trash after confirmation. |
 | Storage | Choose a folder, see its total logical file size, and inspect up to 100 of its largest visible files or group exact duplicates. Reveal a result in Finder or confirm a move to Trash. |
-| Usage | Inspect Codex local token estimates, response speed and recorded limits, DeepSeek Harness local session totals, or explicitly request Codex or Cursor account usage. |
-| Monitor | Sample CPU, GPU, memory and network throughput, view a CPU chart and configure menu-bar readouts and a CPU threshold. Available readings depend on the machine. |
+| Usage | Inspect Codex local token estimates, response speed and recorded limits, DeepSeek Harness local session totals, or explicitly request Codex or Cursor account usage. Codex can add four independently styled quota, last-valid TPS and local token menu-bar items. |
+| Monitor | Sample CPU, GPU, memory and network throughput, view utilization trends, configure menu-bar readouts and CPU alerts, or inspect available device activity and run a manual network quality test. Available readings depend on the machine. |
 
 ## Product scope
 

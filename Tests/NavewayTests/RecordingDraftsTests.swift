@@ -38,4 +38,23 @@ struct RecordingDraftsTests {
         #expect(drafts.first()?.path == existing.path)
         #expect(try Data(contentsOf: existing) == Data([4, 2]))
     }
+
+    @Test func recoveryKeepsCallerRootWhenTheDirectoryHasAnAlias() throws {
+        let files = FileManager.default
+        let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let actualRoot = folder.appendingPathComponent("actual")
+        let aliasRoot = folder.appendingPathComponent("alias")
+        defer { try? files.removeItem(at: folder) }
+        try files.createDirectory(at: actualRoot, withIntermediateDirectories: true)
+        try files.createSymbolicLink(at: aliasRoot, withDestinationURL: actualRoot)
+
+        let drafts = RecordingDrafts(root: aliasRoot)
+        let original = try drafts.create()
+        try Data([7, 12]).write(to: original)
+        let recovered = try #require(drafts.first())
+        #expect(recovered.path == original.path)
+        #expect(drafts.containsData(recovered))
+        try drafts.discard(recovered)
+        #expect(drafts.first() == nil)
+    }
 }

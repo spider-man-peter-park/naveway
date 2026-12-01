@@ -1,4 +1,5 @@
 import ApplicationServices
+import CodexMeterCore
 import Combine
 import SwiftUI
 
@@ -48,6 +49,7 @@ struct NavewayApplication: App {
     @ViewState private var selection: ToolPage? = .capture
     @ViewState private var monitor = MonitorModel()
     @ViewState private var reminders = QuotaReminders()
+    @ViewState private var codexMetrics = CodexMetricsModel.shared
     @ViewState private var shortcut = SelectionShortcut()
     @ViewState private var shortcutAvailable = false
     @ViewState private var copyingScreen = false
@@ -80,7 +82,7 @@ struct NavewayApplication: App {
                 case .plugins: BobPluginsWorkspace()
                 case .apps: AppsView()
                 case .storage: StorageView()
-                case .usage: UsageView(reminders: reminders)
+                case .usage: UsageView(reminders: reminders, codexMetrics: codexMetrics)
                 case .monitor: MonitorView(model: monitor)
                 case nil: ContentUnavailableView("Choose a tool", systemImage: "sidebar.left")
                 }
@@ -93,6 +95,7 @@ struct NavewayApplication: App {
             }
             .onAppear {
                 monitor.reconcile()
+                codexMetrics.start()
                 reminders.start()
                 shortcutAvailable = shortcut.install(action: translateSelection)
             }
@@ -139,6 +142,10 @@ struct NavewayApplication: App {
         menuReadout(.gpu)
         menuReadout(.memory)
         menuReadout(.network)
+        codexMenuReadout(.fiveHour)
+        codexMenuReadout(.weekly)
+        codexMenuReadout(.tps)
+        codexMenuReadout(.todayTokens)
     }
 
     private func menuReadout(_ readout: MonitorReadout) -> some Scene {
@@ -150,6 +157,20 @@ struct NavewayApplication: App {
             Button("Show Floating Monitor") { monitor.showHUD() }
         } label: {
             Text(monitor.menuTitle(readout)).monospacedDigit()
+        }
+    }
+
+    private func codexMenuReadout(_ metric: MenuBarMetric) -> some Scene {
+        MenuBarExtra(isInserted: Binding(
+            get: { codexMetrics.menuInserted(metric) },
+            set: { codexMetrics.setMenuInserted(metric, $0) }
+        )) {
+            Button("Open Usage") { selection = .usage; show("workspace") }
+            Button("Refresh " + CodexMetricLabel.title(metric)) {
+                Task { await codexMetrics.refresh(metric) }
+            }
+        } label: {
+            CodexMetricLabel(model: codexMetrics, metric: metric)
         }
     }
 

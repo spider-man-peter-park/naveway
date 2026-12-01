@@ -3,6 +3,7 @@ import SwiftUI
 
 struct UsageView: View {
     let reminders: QuotaReminders
+    let codexMetrics: CodexMetricsModel
     @ViewState private var source = AssistantProvider.codex
 
     var body: some View {
@@ -14,8 +15,9 @@ struct UsageView: View {
             }
             switch source {
             case .codex:
-                CodexUsageSections()
-                QuotaReminderSettings(reminders: reminders)
+                CodexUsageSections(model: codexMetrics)
+                CodexMenuSettings(model: codexMetrics)
+                QuotaReminderSettings(reminders: reminders, fiveHourAvailable: codexMetrics.readings.fiveHourAvailable)
             case .cursor, .deepseekHarness:
                 ProviderUsageSections(provider: source)
                     .id(source)
@@ -23,5 +25,9 @@ struct UsageView: View {
         }
         .formStyle(.grouped)
         .monospacedDigit()
+        .onChange(of: source, initial: true) { _, selected in
+            codexMetrics.setWorkspaceVisible(selected == .codex)
+        }
+        .onDisappear { codexMetrics.setWorkspaceVisible(false) }
     }
 }

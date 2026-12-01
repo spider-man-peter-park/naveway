@@ -52,7 +52,7 @@ final class QuotaReminders {
              try await NavewayNotifications.shared.authorize()
          },
          readQuota: @escaping @MainActor (URL) async throws -> QuotaSnapshot = {
-             try await AppServerClient().readQuota(codexHome: $0)
+             try await CodexMetricsModel.shared.refreshQuota(codexHome: $0)
          }) {
         let normalizedHome = home.resolvingSymlinksInPath().standardizedFileURL
         self.home = normalizedHome
@@ -191,6 +191,7 @@ final class QuotaReminders {
 
 struct QuotaReminderSettings: View {
     let reminders: QuotaReminders
+    let fiveHourAvailable: Bool?
 
     var body: some View {
         Section("Codex Account Notifications") {
@@ -201,7 +202,9 @@ struct QuotaReminderSettings: View {
                 Text("10%").tag(QuotaAlertThresholds.ten)
                 Text("5%").tag(QuotaAlertThresholds.five)
             }
-            Toggle("5-hour window", isOn: binding(\.fiveHourEnabled))
+            if fiveHourAvailable != false {
+                Toggle("5-hour window", isOn: binding(\.fiveHourEnabled))
+            }
             Toggle("7-day window", isOn: binding(\.weeklyEnabled))
             Toggle("Reset credit expiry", isOn: binding(\.creditExpiryEnabled))
             if reminders.options.creditExpiryEnabled {
