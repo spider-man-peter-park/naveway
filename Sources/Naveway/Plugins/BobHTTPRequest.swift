@@ -57,7 +57,7 @@ enum BobHTTPRequest {
         } else if let body = spec["body"], !(body is NSNull) {
             let type = request.value(forHTTPHeaderField: "Content-Type")?.lowercased()
             if let string = body as? String { request.httpBody = Data(string.utf8) }
-            else if let fields, type == nil || type!.hasPrefix("application/x-www-form-urlencoded") {
+            else if let fields, (type ?? "application/x-www-form-urlencoded").hasPrefix("application/x-www-form-urlencoded") {
                 if type == nil { request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type") }
                 request.httpBody = Data(form(fields).utf8)
             } else {

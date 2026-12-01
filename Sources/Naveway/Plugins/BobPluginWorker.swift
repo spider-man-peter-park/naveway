@@ -83,7 +83,7 @@ enum BobPluginWorker {
         if let json = try? JSONEncoder().encode(result) { FileHandle.standardOutput.write(json) }
     }
 
-    private static func evaluate(_ job: BobJob) throws -> BobReply {
+    static func evaluate(_ job: BobJob, protocols: [AnyClass]? = nil) throws -> BobReply {
         guard let context = JSContext() else { throw BobPluginFailure("JavaScriptCore is unavailable.") }
         var finished: BobReply?
         var exception: String?
@@ -98,7 +98,7 @@ enum BobPluginWorker {
             }
             finished = reply
         }
-        let http = BobPluginHTTP(hosts: job.inspect ? [] : job.service.hosts)
+        let http = BobPluginHTTP(hosts: job.inspect ? [] : job.service.hosts, protocols: protocols)
         let send: @convention(block) (String) -> String = { http.request($0) }
         let encode: @convention(block) (String) -> String = { Data($0.utf8).base64EncodedString() }
         let decode: @convention(block) (String) -> String? = {

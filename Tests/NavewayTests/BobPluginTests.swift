@@ -9,7 +9,7 @@ struct BobPluginTests {
         let file: URL
         let executable: URL
 
-        init(kind: BobPluginKind, script: String, version: String = "1.0", helper: String? = nil, id: String? = nil) throws {
+        init(kind: BobPluginKind, script: String, version: String = "1.0", helper: String? = nil, id: String? = nil, assets: [String: Data] = [:]) throws {
             root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             let contents = root.appendingPathComponent("contents")
             try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
@@ -22,6 +22,11 @@ struct BobPluginTests {
             try JSONSerialization.data(withJSONObject: manifest).write(to: contents.appendingPathComponent("info.json"))
             try script.write(to: contents.appendingPathComponent("main.js"), atomically: true, encoding: .utf8)
             if let helper { try helper.write(to: contents.appendingPathComponent("helper.js"), atomically: true, encoding: .utf8) }
+            for (path, bytes) in assets {
+                let target = contents.appendingPathComponent(path)
+                try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try bytes.write(to: target)
+            }
             let zip = Process()
             zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
             zip.currentDirectoryURL = contents
@@ -354,4 +359,133 @@ private final class FixtureVault: BobSecretVault, @unchecked Sendable {
     func load(account: String) throws -> [String: String] { lock.withLock { entries[account] ?? [:] } }
     func save(_ secrets: [String: String], account: String) throws { lock.withLock { entries[account] = secrets } }
     func remove(account: String) throws { lock.withLock { entries[account] = nil } }
+}
+
+extension BobPluginTests {
+    @Test func externalBundleReadsBundledModulesBinaryAssetsAndPrivateCache() async throws {
+        let plugin = try Fixture(kind: .translate, script: #"""
+            const C = require('crypto-js'), u = require('$util'), helper = require('/lib/helper');
+            exports.supportLanguages = () => ['en'];
+            exports.translate = (q, done) => {
+              const result = text => done({result:{toParagraphs:[text]}});
+              const cache = '$sandbox/session/value';
+              const check = (v, reason) => { if (!v) throw Error(reason); };
+              if (q.text === 'read') return result($file.read(cache)?.toUTF8() || 'empty');
+              if (q.text === 'rollback') {
+                $file.write({path:cache,data:$data.fromUTF8('changed')});
+                return done({error:{message:'fixture failure'}});
+              }
+              check(helper.location === '/lib/helper.js:/lib', 'module path');
+              check($file.isDirectory('/assets') && $file.list('/assets').includes('bytes.bin'), 'assets');
+              const input = $file.read('/assets/bytes.bin');
+              check(input.length === 3 && input.toHex(true) === '00FF41', 'binary package asset');
+              const clone = $data.fromData(input);
+              clone.writeUInt8(66,2);
+              const tail = clone.subData(2,3);
+              tail.appendData($data.fromUTF8('猫'));
+              check(tail.toUTF8() === 'B猫' && input.readUInt8(2) === 65, 'independent data');
+              check($data.fromHex('ff00').toBase64() === '/wA=' && $data.fromBase64('/wA=').toByteArray()[0] === 255,'binary encodings');
+              check(u.type(new Map()) === 'map' && u.get({a:{b:3}},['a','b']) === 3 && $util.isNil(null), 'utility module');
+              check($text.base64Decode($text.base64Encode('été')) === 'été', 'UTF-8');
+              check(C.SHA256('abc').toString()==='ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad','SHA-256');
+              check(C.lib.WordArray.random(8).sigBytes === 8, 'secure random');
+              check(!$file.exists('/etc') && !$file.exists('$sandbox/../data'), 'isolation');
+              check(!$file.write({path:'/assets/bytes.bin',data:tail}), 'read-only bundle');
+              check($file.mkdir('$sandbox/session') && $file.copy({src:'/assets/bytes.bin',dst:'$sandbox/session/temp'}), 'copy');
+              check($file.move({src:'$sandbox/session/temp',dst:'$sandbox/session/moved'}) && $file.delete('$sandbox/session/moved'), 'move/delete');
+              check($file.write({path:cache,data:$data.fromUTF8(q.text)}), 'persist');
+              result($file.list('$sandbox/session').join(','));
+            };
+            """#, assets: ["lib/helper.js": Data("exports.location = __filename + ':' + __dirname".utf8),
+                           "assets/bytes.bin": Data([0,255,65])])
+        defer { plugin.close() }
+        let package = try BobPluginArchive.read(plugin.file)
+        let location = plugin.root.appendingPathComponent("services/state.json")
+        let vault = FixtureVault()
+        let store = BobPluginStore(file: location, vault: vault)
+        try await store.install(package)
+        try await store.configure(id: package.id, version: "1.0", enabled: true, options: [:], hosts: [])
+        func query(_ input: String, _ serviceStore: BobPluginStore) async throws -> String? {
+            var job = try await serviceStore.runnable(id: package.id, kind: .translate)
+            job.text = input
+            return try await BobPluginRunner.invoke(job, executable: plugin.executable).text
+        }
+        var stale = try await store.runnable(id: package.id, kind: .translate)
+        stale.text = "stale"
+        #expect(try await query("saved", store) == "value")
+        let reopened = BobPluginStore(file: location, vault: vault)
+        #expect(try await query("read", reopened) == "saved")
+        await #expect(throws: BobPluginFailure.self) { try await BobPluginRunner.invoke(stale, executable: plugin.executable) }
+        await #expect(throws: BobPluginFailure.self) { try await query("rollback", store) }
+        #expect(try await query("read", reopened) == "saved")
+
+        let peer = try Fixture(kind: .translate, script: """
+            function supportLanguages(){return ['en']}
+            function translate(q,done){done({result:{toParagraphs:[$file.read('$sandbox/session/value')?.toUTF8() || 'empty']}})}
+            """, id: "example.naveway.peer")
+        defer { peer.close() }
+        let peerPackage = try BobPluginArchive.read(peer.file)
+        try await store.install(peerPackage)
+        try await store.configure(id: peerPackage.id, version: "1.0", enabled: true, options: [:], hosts: [])
+        let other = try await store.runnable(id: peerPackage.id, kind: .translate)
+        #expect(try await BobPluginRunner.invoke(other, executable: peer.executable).text == "empty")
+        try await store.remove(id: package.id)
+        try await store.install(package)
+        try await store.configure(id: package.id, version: "1.0", enabled: true, options: [:], hosts: [])
+        #expect(try await query("read", store) == "empty")
+    }
+
+    @Test func boundedVirtualFilesRejectPartialUpdatesAndDenyInspectionWrites() throws {
+        let bundle = try Fixture(kind: .translate, script: "function supportLanguages(){return ['en']} function translate(){}")
+        defer { bundle.close() }
+        let service = try bundle.service()
+        let writable = BobVirtualFiles(job: BobJob(service: service, inspect: false))
+        let inspect = BobVirtualFiles(job: BobJob(service: service, inspect: true))
+        func command(_ op: String, path: String, data: Data? = nil) throws -> String {
+            var spec = ["op": op, "path": path]
+            spec["data"] = data?.base64EncodedString()
+            return String(decoding: try JSONSerialization.data(withJSONObject: spec), as: UTF8.self)
+        }
+        let cap = BobPrivateFiles.capacity
+        let single = try command("write", path: "$sandbox/one", data: Data(repeating: 7,count: cap))
+        #expect(inspect.request(single) == "null")
+        #expect(writable.request(single) == "true")
+        #expect(writable.request(try command("write", path:"$sandbox/two", data:Data([1]))) == "false")
+        #expect(writable.state.files.count == 1)
+        #expect(writable.state.files["one"]?.count == cap)
+        for index in 1..<BobPrivateFiles.entryLimit { #expect(writable.request(try command("mkdir",path:"$sandbox/d\(index)")) == "true") }
+        #expect(writable.request(try command("mkdir",path:"$sandbox/over-limit")) == "false")
+        #expect(writable.request(try command("delete",path:"$sandbox")) == "false")
+    }
+}
+
+extension BobPluginTests {
+    @Test func installedPackageUsesBothHTTPCallbackStylesWithInMemoryTransport() throws {
+        let fixture = try Fixture(kind:.translate, script: #"""
+            function supportLanguages(){return ['en']}
+            async function translate(q, done){
+              try {
+                const at = 'https://fixture.invalid';
+                const callback = path => new Promise(resolve => $http.get({url:at+path,handler:resolve}));
+                const binary = await callback('/binary');
+                const plain = await $http.request({url:at+'/echo'});
+                const json = await $http.post({url:at+'/json',body:{hello:'world'},timeout:1});
+                const network = await callback('/timeout');
+                let rejected;
+                try {await $http.get({url:'https://other.invalid'})} catch(e){rejected=e}
+                const fields = [binary.rawData.toHex(),$data.isData(binary.data),binary.response.statusCode,
+                    binary.response.MIMEType,binary.response.expectedContentLength,plain.data,json.data.value,
+                    network.error.code,!!network.error.debugMessage,rejected.message.includes('HTTPS permission')];
+                done({result:{toParagraphs:[fields.join('|')]}});
+              } catch(e){done({error:{message:e.message}})}
+            }
+            """#)
+        defer { fixture.close() }
+        var service = try fixture.service()
+        service.hosts = ["fixture.invalid"]
+        let job = BobJob(service:service, inspect:false)
+        let reply = try BobPluginWorker.evaluate(job, protocols:[BobFixtureURLProtocol.self])
+        #expect(reply.error == nil)
+        #expect(reply.text == "00ff41|true|200|application/octet-stream|3|fixture text|ok|-1001|true|true")
+    }
 }

@@ -220,17 +220,18 @@ private struct BobServiceView: View {
         result = ""
         resultFormat = .plain
         let secretOptions = Set((service.package.info.options ?? []).filter(\.secret).map(\.id))
-        var job = BobJob(service: service, inspect: false)
-        job.store = .shared
-        job.sessionOptions = options.filter { secretOptions.contains($0.key) }
-        job.text = text
-        job.from = source
-        job.to = target
-        job.detectFrom = source == "auto" ? NLLanguageRecognizer.dominantLanguage(for: text)?.rawValue ?? "en" : source
+        let typedSecrets = options.filter { secretOptions.contains($0.key) }
+        let input = text, from = source, to = target
         let selectedImage = imageURL
         task = Task {
             defer { task = nil }
             do {
+                var job = try await BobPluginStore.shared.runnable(id: service.id, kind: service.package.info.category, version: service.package.info.version)
+                job.sessionOptions.merge(typedSecrets) { _, typed in typed }
+                job.text = input
+                job.from = from
+                job.to = to
+                job.detectFrom = from == "auto" ? NLLanguageRecognizer.dominantLanguage(for: input)?.rawValue ?? "en" : from
                 if job.service.package.info.category == .ocr, let selectedImage {
                     let (data, width, height) = try await Task.detached(priority: .userInitiated) {
                         guard let fileSize = try selectedImage.resourceValues(forKeys: [.fileSizeKey]).fileSize, fileSize <= 8 * 1024 * 1024 else {

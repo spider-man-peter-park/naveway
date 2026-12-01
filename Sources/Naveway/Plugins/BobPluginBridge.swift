@@ -38,7 +38,7 @@ enum BobPluginBridge {
           delete response.base64;
         }
         if (typeof params.handler === "function") { params.handler(response); return; }
-        return response.error ? Promise.reject(Error(response.error.message)) : Promise.resolve(response);
+        return response.error ? Promise.reject(Object.assign(Error(response.error.message),response.error)) : Promise.resolve(response);
       }
       globalThis.$http = Object.freeze({request, get: p => request({...p, method: "GET"}), post: p => request({...p, method: "POST"})});
       const cache = Object.create(null);
