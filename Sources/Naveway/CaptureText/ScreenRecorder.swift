@@ -426,7 +426,7 @@ final class NavewayRecordingDelegate: NSObject, NSApplicationDelegate {
                 mayQuit = await ScreenRecorder.shared.prepareToLeave("quit")
             }
             if mayQuit, MicrophoneRecorder.shared.needsReview {
-                mayQuit = MicrophoneRecorder.shared.prepareToLeave("quit")
+                mayQuit = await MicrophoneRecorder.shared.prepareToLeave("quit")
             }
             waitingForReview = false
             sender.reply(toApplicationShouldTerminate: mayQuit)

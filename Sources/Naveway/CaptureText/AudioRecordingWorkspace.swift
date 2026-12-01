@@ -7,12 +7,21 @@ import UniformTypeIdentifiers
 final class MicrophoneRecorder: NSObject, ObservableObject, AVAudioRecorderDelegate {
     static let shared = MicrophoneRecorder()
 
-    enum Phase { case idle, requesting, recording, ready }
+    enum Phase { case idle, requesting, recording, finishing, ready }
+    enum Source: String, CaseIterable, Identifiable {
+        case microphone = "Microphone"
+        case system = "System Audio"
+        var id: Self { self }
+    }
 
     @Published private(set) var phase = Phase.idle
     @Published private(set) var message = ""
     private let drafts = try? RecordingDrafts.microphoneStorage()
     private var recorder: AVAudioRecorder?
+    private var systemRecorder: SystemAudioRecording?
+    private var systemStartedAt: ContinuousClock.Instant?
+    private var cancelledSystemStart = false
+    private var systemFailure: String?
     private var draft: URL?
     private var requestID: UUID?
     private var reviewing = false
@@ -24,11 +33,15 @@ final class MicrophoneRecorder: NSObject, ObservableObject, AVAudioRecorderDeleg
 
     var needsReview: Bool { phase != .idle }
 
-    func start() async {
+    func start(source: Source) async {
         guard phase == .idle else { return }
         let request = UUID()
         requestID = request
         phase = .requesting
+        if source == .system {
+            await startSystem(request: request)
+            return
+        }
         let allowed = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         let granted = allowed ? true : await AVCaptureDevice.requestAccess(for: .audio)
         guard requestID == request else { return }
@@ -59,20 +72,78 @@ final class MicrophoneRecorder: NSObject, ObservableObject, AVAudioRecorderDeleg
         }
     }
 
-    func restart() async {
-        guard prepareToLeave("record again") else { return }
+    private func startSystem(request: UUID) async {
+        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
+            requestID = nil
+            restoreDraft()
+            message = "Allow screen recording and system audio in System Settings to record system audio."
+            return
+        }
+        cancelledSystemStart = false
+        systemFailure = nil
+        do {
+            guard let drafts else { throw CocoaError(.fileWriteNoPermission) }
+            let url = try drafts.create()
+            draft = url
+            let input = SystemAudioRecording(url: url) { [weak self] details in
+                guard let self else { return }
+                self.systemFailure = details
+                if self.phase == .recording { self.stop() }
+            }
+            systemRecorder = input
+            try await input.start()
+            guard requestID == request else { return }
+            requestID = nil
+            systemStartedAt = .now
+            phase = .recording
+            message = ""
+            if cancelledSystemStart || systemFailure != nil { stop() }
+        } catch {
+            requestID = nil
+            if let systemRecorder { _ = await systemRecorder.finish() }
+            systemRecorder = nil
+            recoverAfterFailure(error.localizedDescription)
+        }
+    }
+
+    func restart(source: Source) async {
+        guard await prepareToLeave("record again") else { return }
         draft = nil
         phase = .idle
-        await start()
+        await start(source: source)
     }
 
     func stop() {
         if phase == .requesting {
-            requestID = nil
-            restoreDraft()
+            if systemRecorder != nil { cancelledSystemStart = true }
+            else {
+                requestID = nil
+                restoreDraft()
+            }
             return
         }
-        guard phase == .recording, let recorder else { return }
+        guard phase == .recording else { return }
+        if let systemRecorder {
+            phase = .finishing
+            Task {
+                let result = await systemRecorder.finish()
+                self.systemRecorder = nil
+                systemStartedAt = nil
+                if result.hasSamples, let draft, drafts?.containsData(draft) == true {
+                    phase = .ready
+                    if let issue = systemFailure ?? result.message {
+                        message = issue + " The audio draft was kept."
+                    } else {
+                        message = "System audio recording ready to save."
+                    }
+                } else {
+                    recoverAfterFailure(systemFailure ?? result.message ?? "No system audio was recorded.")
+                }
+                systemFailure = nil
+            }
+            return
+        }
+        guard let recorder else { return }
         recorder.stop()
         self.recorder = nil
         if let draft, drafts?.containsData(draft) == true {
@@ -83,11 +154,19 @@ final class MicrophoneRecorder: NSObject, ObservableObject, AVAudioRecorderDeleg
         }
     }
 
-    func prepareToLeave(_ operation: String) -> Bool {
+    func prepareToLeave(_ operation: String) async -> Bool {
         guard !reviewing else { return false }
         reviewing = true
         defer { reviewing = false }
         stop()
+        let deadline = ContinuousClock.now + .seconds(15)
+        while phase == .requesting || phase == .finishing {
+            guard ContinuousClock.now < deadline else {
+                message = "Audio is still finalizing. Try again when it is ready."
+                return false
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
         guard phase == .ready else { return true }
         let alert = NSAlert()
         alert.messageText = "You have an unsaved audio recording"
@@ -143,7 +222,10 @@ final class MicrophoneRecorder: NSObject, ObservableObject, AVAudioRecorderDeleg
         }
     }
 
-    var elapsed: Duration { .seconds(recorder?.currentTime ?? 0) }
+    var elapsed: Duration {
+        if let systemStartedAt { return systemStartedAt.duration(to: .now) }
+        return .seconds(recorder?.currentTime ?? 0)
+    }
 
     nonisolated func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
         let identifier = ObjectIdentifier(recorder)
@@ -189,13 +271,21 @@ struct AudioRecordingWorkspace: View {
     @ObservedObject private var recorder = MicrophoneRecorder.shared
     @Environment(\.openWindow) private var openWindow
     @ViewState private var discardPrompt = false
+    @ViewState private var source = MicrophoneRecorder.Source.microphone
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            Picker("Source", selection: $source) {
+                ForEach(MicrophoneRecorder.Source.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .disabled(recorder.phase != .idle && recorder.phase != .ready)
             HStack {
                 switch recorder.phase {
                 case .idle:
-                    Button("Record Microphone", systemImage: "mic.circle") { Task { await recorder.start() } }
+                    Button("Record Audio", systemImage: source == .microphone ? "mic.circle" : "waveform.circle") {
+                        Task { await recorder.start(source: source) }
+                    }
                 case .requesting:
                     ProgressView().controlSize(.small)
                     Button("Cancel", action: recorder.stop)
@@ -204,9 +294,11 @@ struct AudioRecordingWorkspace: View {
                     TimelineView(.periodic(from: .now, by: 1)) { _ in
                         Text(recorder.elapsed.formatted(.time(pattern: .minuteSecond))).monospacedDigit()
                     }
+                case .finishing:
+                    ProgressView("Finalizing Audio").controlSize(.small)
                 case .ready:
                     Button("Save M4A…") { recorder.save() }
-                    Button("Record Again…") { Task { await recorder.restart() } }
+                    Button("Record Again…") { Task { await recorder.restart(source: source) } }
                     Button("Discard…") { discardPrompt = true }
                 }
             }
@@ -220,7 +312,7 @@ struct AudioRecordingWorkspace: View {
         .onDisappear {
             guard recorder.needsReview else { return }
             Task { @MainActor in
-                if !recorder.prepareToLeave("close the audio recording window") {
+                if await !recorder.prepareToLeave("close the audio recording window") {
                     openWindow(id: Self.sceneID)
                 }
             }
