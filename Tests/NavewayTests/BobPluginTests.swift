@@ -489,3 +489,78 @@ extension BobPluginTests {
         #expect(reply.text == "00ff41|true|200|application/octet-stream|3|fixture text|ok|-1001|true|true")
     }
 }
+
+private actor StreamObservations {
+    private var rows: [TranslationComparisonResult] = []
+    private var texts: [String] = []
+    func append(_ row: TranslationComparisonResult) { rows.append(row) }
+    func append(text: String) { texts.append(text) }
+    func results() -> [TranslationComparisonResult] { rows }
+    func snapshots() -> [String] { texts }
+}
+
+extension BobPluginTests {
+    @Test func parallelWorkersKeepCumulativeFramesOrderedAndFailuresWithinTheirOwnRows() async throws {
+        let script = #"""
+            function supportLanguages(){return ['en']}
+            function translate(q,done){
+              const wait = () => { const deadline = Date.now()+130; while (Date.now()<deadline) {} };
+              const id = $info.identifier.split('.').pop();
+              q.onStream({content:{text:''}});
+              q.onStream({from:'en',to:'en',toParagraphs:[q.text+' '+id]}); wait();
+              q.onStream({content:{text:q.text+' '+id+' two',format:'markdown'}}); wait();
+              if (id === 'error') return done({error:{message:'service error'}});
+              q.onCompletion({result:{from:'en',to:'en',content:{text:'final '+id}}});
+              q.onStream({content:{text:'late update'}});
+            }
+            """#
+        let success = try Fixture(kind:.translate,script:script,id:"test.stream.success")
+        let failure = try Fixture(kind:.translate,script:script,id:"test.stream.error")
+        defer { success.close(); failure.close() }
+        let store = BobPluginStore(file:success.root.appendingPathComponent("state.json"),vault:FixtureVault())
+        for fixture in [success,failure] {
+            let package = try BobPluginArchive.read(fixture.file)
+            try await store.install(package)
+            try await store.configure(id:package.id,version:"1.0",enabled:true,options:[:],hosts:[])
+        }
+        let services = try await BobWorkflowServices.translationAdapters(store:store,executable:success.executable)
+        let selection = try TranslationComparisonSelection(services)
+        let request = TranslationComparisonRequest(text:"hello",sourceLanguage:"en",targetLanguage:"en")
+        let log = StreamObservations()
+        let terminal = await TranslationComparison.run(request,using:selection) { await log.append($0) }
+        let events = await log.results()
+        #expect(terminal.count == 2 && terminal.allSatisfy { !$0.isStreaming })
+        for id in ["success","error"] {
+            let mine = events.filter { $0.id == "bob.test.stream." + id }
+            #expect(mine.allSatisfy { $0.request.id == request.id })
+            let previews = mine.compactMap { if case let .streaming(p) = $0.outcome { return p }; return nil }
+            #expect(previews.map(\.text) == ["hello " + id, "hello " + id + " two"])
+            #expect(previews.last?.format == .markdown)
+            let end = try #require(mine.last)
+            if id == "success" {
+                #expect(end.outcome == .translated(.init(text:"final success",detectedSourceLanguage:"en",reportedTargetLanguage:"en")))
+            } else { #expect(end.outcome == .failed("service error")) }
+        }
+    }
+
+    @Test func cancellingAfterVisiblePreviewReapsWorkerAndNeverDeliversAFinalValue() async throws {
+        let fixture = try Fixture(kind:.translate,script:"""
+            function supportLanguages(){return ['en']}
+            function translate(q){q.onStream({toParagraphs:['visible']});while(true){}}
+            """)
+        defer { fixture.close() }
+        let job = BobJob(service:try fixture.service(),inspect:false)
+        let log = StreamObservations()
+        let running = Task {
+            try await BobPluginRunner.invoke(job,timeout:5,executable:fixture.executable) { await log.append(text:$0.text) }
+        }
+        let clock = ContinuousClock()
+        let limit = clock.now + .seconds(3)
+        while await log.snapshots().isEmpty && clock.now < limit { try await Task.sleep(for:.milliseconds(10)) }
+        #expect(await log.snapshots() == ["visible"])
+        let cancelStart = clock.now
+        running.cancel()
+        await #expect(throws: CancellationError.self) { try await running.value }
+        #expect(cancelStart.duration(to:clock.now) < .seconds(2))
+    }
+}

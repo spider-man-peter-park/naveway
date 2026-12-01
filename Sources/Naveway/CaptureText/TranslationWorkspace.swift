@@ -109,8 +109,8 @@ struct TranslationWorkspace: View {
     @ViewState private var language: TranslationLanguage = .english
     @ViewState private var sourceLanguage: TranslationLanguage?
     @ViewState private var config: TranslationSession.Configuration?
-    @ViewState private var submitted: TranslationRequest?
-    @ViewState private var partial: TranslationComparisonPayload?
+    @ViewState private var activity = TranslationActivity()
+    private var submitted: TranslationRequest? { activity.request }
     @ViewState private var presentation: TranslationPresentation?
     @ViewState private var key = ""
     @ViewState private var message: String?
@@ -159,7 +159,7 @@ struct TranslationWorkspace: View {
                 .disabled(busy)
                 Text("DeepL receives the text when you press Translate.").foregroundStyle(.secondary)
             }
-            if let partial, let submitted, submitted.context == context {
+            if let partial = activity.preview, let submitted, submitted.context == context {
                 ScrollView { TranslationResultText(text: partial.text, format: partial.format) }
                     .frame(maxHeight: 135)
                     .accessibilityLabel("Translation in progress")
@@ -309,8 +309,7 @@ struct TranslationWorkspace: View {
         let request = TranslationRequest(context: context)
         message = nil
         presentation = nil
-        partial = nil
-        submitted = request
+        activity.start(request)
         if let externalID {
             guard let plugin = plugins.first(where: { $0.identity.id == externalID }) else {
                 fail(BobPluginFailure("The selected plugin is unavailable."), for: request)
@@ -321,8 +320,7 @@ struct TranslationWorkspace: View {
                     let reply = try await plugin.translate(.init(text: request.context.text,
                         sourceLanguage: request.context.sourceLanguage?.rawValue, targetLanguage: request.context.target.rawValue)) { update in
                         await MainActor.run {
-                            guard submitted?.id == request.id, context == request.context else { return }
-                            partial = update
+                            activity.receive(update, for: request, in: context)
                         }
                     }
                     try Task.checkCancellation()
@@ -353,27 +351,23 @@ struct TranslationWorkspace: View {
     }
 
     private func submittedTranslationEnded() {
-        partial = nil
-        submitted = nil
+        activity.cancel()
         networkTask = nil
     }
 
     private func fail(_ error: Error, for request: TranslationRequest) {
-        guard submitted?.id == request.id, context == request.context else { return }
+        guard activity.accepts(request, in: context) else { return }
         submittedTranslationEnded()
         message = error.localizedDescription
     }
 
     private func complete(_ output: String, for request: TranslationRequest, detectedSource: String? = nil,
                           reportedTarget: String? = nil, format: TranslationContentFormat = .plain) {
-        guard submitted?.id == request.id, context == request.context else { return }
-        let submittedContext = request.context
-        let entry = SavedTranslation(id: UUID(), source: submittedContext.text, result: output,
-                                     provider: submittedContext.externalService.map { $0.title + " [" + $0.id + "]" } ?? submittedContext.provider.rawValue,
-                                     language: reportedTarget ?? submittedContext.target.rawValue,
-                                     sourceLanguage: detectedSource ?? submittedContext.sourceLanguage?.rawValue, format: format, favorite: false)
-        presentation = .current(entry, submittedContext)
-        submittedTranslationEnded()
+        let payload = TranslationComparisonPayload(text: output, detectedSourceLanguage: detectedSource,
+                                                   reportedTargetLanguage: reportedTarget, format: format)
+        guard let entry = activity.finish(payload, for: request, in: context) else { return }
+        presentation = .current(entry, request.context)
+        networkTask = nil
         if saveHistory {
             var updated = history
             updated.record(source: entry.source, result: entry.result, provider: entry.provider,

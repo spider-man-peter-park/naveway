@@ -161,7 +161,8 @@ enum BobPluginBridge {
         let query;
         if (kind === "translate") query = {text:job.text, originalText:job.text, from:job.from, to:job.to,
           detectFrom:job.detectFrom, detectTo:job.to, onCompletion:collect, onStream(result) {
-            if (completed) return;
+            if (completed || !result || result.content?.text === "" ||
+                (!result.content && Array.isArray(result.toParagraphs) && result.toParagraphs.every(s => s === ""))) return;
             const content = translationContent(result);
             partial(JSON.stringify({...content,detectedSourceLanguage:result.from,reportedTargetLanguage:result.to}));
           }};
