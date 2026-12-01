@@ -1,0 +1,18 @@
+:root { color-scheme:light dark; font: 15px/1.55 -apple-system, BlinkMacSystemFont, sans-serif; }
+body { margin:0; padding:16px 22px; }
+main { max-width:78ch; margin:auto; overflow-wrap:anywhere; }
+h1,h2,h3 { line-height:1.2; }
+pre,code { font-family:ui-monospace,monospace; }
+pre { padding:12px; overflow:auto; background:rgba(120,130,135,.13); border-radius:6px; }
+table { border-collapse:collapse; }
+td,th { border:1px solid rgba(120,130,135,.42); padding:.35em .65em; }
+blockquote { border-left:3px solid #618e7c; margin:1em 0; padding-left:1em; }
+a { color:LinkText; } img,svg { max-width:100%; height:auto; }
+math[display=block] { overflow-x:auto; }
+.hljs-keyword,.hljs-selector-tag { color:#a54393; }
+.hljs-string,.hljs-literal { color:#367154; }
+.hljs-comment { opacity:.7; }
+@media(prefers-color-scheme:dark) {
+  .hljs-keyword,.hljs-selector-tag { color:#e5a5d7; }
+  .hljs-string,.hljs-literal { color:#99d5aa; }
+}

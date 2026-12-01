@@ -22,6 +22,7 @@ done
 ditto "$bin/CodexMeter_CodexMeterCore.bundle" "$contents/Resources/CodexMeter_CodexMeterCore.bundle"
 python3 scripts/package-service-plugins.py "$contents/Resources/ServicePlugins"
 ditto "$bin/Naveway_Naveway.bundle" "$contents/Resources/Naveway_Naveway.bundle"
+scripts/package-document-viewer.sh "$contents/Resources/RichMarkdown"
 codesign --force --sign - "$stage/Naveway.app"
 codesign --verify --strict "$stage/Naveway.app"
 "$contents/MacOS/Naveway" --verify-resources

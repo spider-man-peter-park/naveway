@@ -4,13 +4,16 @@ struct TranslationResultText: View {
     let text: String
     let format: TranslationContentFormat
     @ViewState private var showSource = false
+    @ViewState private var document = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if format == .markdown {
-                Toggle("Show Markdown Source", isOn: $showSource)
-                    .toggleStyle(.checkbox)
-                    .font(.caption)
+                HStack {
+                    Toggle("Show Markdown Source", isOn: $showSource)
+                        .toggleStyle(.checkbox)
+                    Button("Open Formatted Document…") { document = true }
+                }.font(.caption)
             }
             if format == .markdown, !showSource {
                 let lines = TranslationMarkdownPreview.lines(in: text)
@@ -21,6 +24,7 @@ struct TranslationResultText: View {
                 Text(text)
             }
         }
+        .sheet(isPresented: $document) { RichTranslationDocument(text: text) }
         .textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
