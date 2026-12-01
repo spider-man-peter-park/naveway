@@ -1,4 +1,18 @@
+import AVFoundation
 import Foundation
+import UniformTypeIdentifiers
+
+enum VideoRecordingFormat: String, CaseIterable {
+    case mp4, mov
+    var avType: AVFileType { self == .mp4 ? .mp4 : .mov }
+    var contentType: UTType { self == .mp4 ? .mpeg4Movie : .quickTimeMovie }
+    var draftName: String { "Naveway Recording." + rawValue }
+}
+
+enum RecordingFrameRate: Int32, CaseIterable {
+    case fps15 = 15, fps24 = 24, fps30 = 30, fps60 = 60
+    var interval: CMTime { CMTime(value: 1, timescale: rawValue) }
+}
 
 struct RecordingDrafts {
     let root: URL
@@ -24,11 +38,17 @@ struct RecordingDrafts {
         return Self(root: base.appendingPathComponent("Naveway/\(folder)", isDirectory: true), filename: filename)
     }
 
-    func create() throws -> URL {
+    private var allowedNames: [String] {
+        filename == VideoRecordingFormat.mp4.draftName ? VideoRecordingFormat.allCases.map(\.draftName) : [filename]
+    }
+
+    func create(format: VideoRecordingFormat? = nil) throws -> URL {
+        let name = format?.draftName ?? filename
+        guard allowedNames.contains(name) else { throw CocoaError(.fileWriteInvalidFileName) }
         let directory = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try files.createDirectory(at: directory, withIntermediateDirectories: true,
                                   attributes: [.posixPermissions: 0o700])
-        return directory.appendingPathComponent(filename)
+        return directory.appendingPathComponent(name)
     }
 
     func first() -> URL? {
@@ -41,7 +61,7 @@ struct RecordingDrafts {
                 let b = (try? $1.resourceValues(forKeys: dates).creationDate) ?? .distantPast
                 return a == b ? $0.path < $1.path : a < b
             }
-            .map { root.appendingPathComponent($0.lastPathComponent).appendingPathComponent(filename) }
+            .flatMap { folder in allowedNames.map { root.appendingPathComponent(folder.lastPathComponent).appendingPathComponent($0) } }
             .first(where: containsData)
     }
 
@@ -77,7 +97,7 @@ struct RecordingDrafts {
 
     private func isDraft(_ draft: URL) -> Bool {
         let directory = draft.deletingLastPathComponent()
-        return draft.lastPathComponent == filename
+        return allowedNames.contains(draft.lastPathComponent)
             && UUID(uuidString: directory.lastPathComponent) != nil
             && directory.deletingLastPathComponent().standardizedFileURL.path == root.standardizedFileURL.path
             && directory.resolvingSymlinksInPath().path

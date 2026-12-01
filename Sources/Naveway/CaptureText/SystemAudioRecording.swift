@@ -27,7 +27,10 @@ final class SystemAudioRecording: NSObject, SCStreamDelegate {
     }
 
     func start() async throws {
-        let source = try await RecordingSourcePicker.filter(for: .mainDisplay)
+        guard let display = CaptureDisplay.connected().first(where: { $0.id == CGMainDisplayID() }) else {
+            throw DisplayCaptureError.removed
+        }
+        let source = try await RecordingSourcePicker.filter(for: .display(display))
         let config = SCStreamConfiguration()
         config.capturesAudio = true
         config.excludesCurrentProcessAudio = true

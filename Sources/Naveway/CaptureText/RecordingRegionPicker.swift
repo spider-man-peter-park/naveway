@@ -3,7 +3,7 @@ import SwiftUI
 
 struct RecordingRegionPreview: Identifiable {
     let id = UUID()
-    let displayID: CGDirectDisplayID
+    let display: CaptureDisplay
     let image: CGImage
 }
 
@@ -15,7 +15,7 @@ struct RecordingRegionPicker: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Drag to select the main-display region to record.")
+            Text("Drag to select the region to record on \(preview.display.name).")
             GeometryReader { proxy in
                 let width = CGFloat(preview.image.width)
                 let height = CGFloat(preview.image.height)

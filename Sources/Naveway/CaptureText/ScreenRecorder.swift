@@ -1,12 +1,13 @@
 import AppKit
 import AVFoundation
+import AVKit
 import ScreenCaptureKit
 import SwiftUI
 import UniformTypeIdentifiers
 
 @available(macOS 15.0, *)
 @MainActor
-final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegate {
+final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegate, SCStreamDelegate {
     static let shared = ScreenRecorder()
 
     enum Phase { case idle, starting, recording, finishing, ready }
@@ -26,6 +27,7 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
     }
 
     var needsReview: Bool { phase != .idle }
+    var previewURL: URL? { phase == .ready ? movie : nil }
 
     private func restoreDraft() {
         movie = drafts?.first()
@@ -71,14 +73,16 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
         }
     }
 
-    func restart(source: RecordingSource, systemAudio: Bool, microphone: Bool, delay: Int) async {
+    func restart(source: RecordingSource, systemAudio: Bool, microphone: Bool, delay: Int,
+                 format: VideoRecordingFormat, frameRate: RecordingFrameRate) async {
         guard await prepareToLeave("record again") else { return }
         movie = nil
         phase = .idle
-        await start(source: source, systemAudio: systemAudio, microphone: microphone, delay: delay)
+        await start(source: source, systemAudio: systemAudio, microphone: microphone, delay: delay, format: format, frameRate: frameRate)
     }
 
-    func start(source: RecordingSource, systemAudio: Bool, microphone: Bool, delay: Int) async {
+    func start(source: RecordingSource, systemAudio: Bool, microphone: Bool, delay: Int,
+                 format: VideoRecordingFormat, frameRate: RecordingFrameRate) async {
         guard phase == .idle else { return }
         stopWhenStarted = false
         phase = .starting
@@ -110,7 +114,7 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
             config.width = selected.width
             config.height = selected.height
             if let sourceRect = selected.sourceRect { config.sourceRect = sourceRect }
-            config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+            config.minimumFrameInterval = frameRate.interval
             config.capturesAudio = systemAudio
             config.excludesCurrentProcessAudio = true
             config.captureMicrophone = microphone
@@ -121,12 +125,13 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
                 return
             }
             guard let drafts else { throw CocoaError(.fileWriteNoPermission) }
-            let movie = try drafts.create()
-            self.movie = movie
             let output = SCRecordingOutputConfiguration()
+            guard output.availableOutputFileTypes.contains(format.avType) else { throw RecordingSourceError.formatUnavailable }
+            let movie = try drafts.create(format: format)
+            self.movie = movie
             output.outputURL = movie
-            output.outputFileType = .mp4
-            let stream = SCStream(filter: selected.filter, configuration: config, delegate: nil)
+            output.outputFileType = format.avType
+            let stream = SCStream(filter: selected.filter, configuration: config, delegate: self)
             self.stream = stream
             self.movie = movie
             let recording = SCRecordingOutput(configuration: output, delegate: self)
@@ -180,7 +185,8 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
     func save() -> Bool {
         guard phase == .ready, let movie, let drafts else { return false }
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [.mpeg4Movie]
+        guard let format = VideoRecordingFormat(rawValue: movie.pathExtension) else { return false }
+        panel.allowedContentTypes = [format.contentType]
         panel.nameFieldStringValue = movie.lastPathComponent
         guard panel.runModal() == .OK, let destination = panel.url else { return false }
         do {
@@ -205,6 +211,13 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
         } catch {
             message = error.localizedDescription
             return false
+        }
+    }
+
+    nonisolated func stream(_ stream: SCStream, didStopWithError error: any Error) {
+        Task { @MainActor in
+            guard self.stream === stream else { return }
+            self.fail(error)
         }
     }
 
@@ -257,7 +270,8 @@ struct RecordingView: View {
     @ViewState private var microphone = false
     @ViewState private var discardPrompt = false
     private enum Mode: String, CaseIterable, Identifiable {
-        case display = "Main Display"
+        case display = "Display"
+        case application = "Application"
         case window = "Window"
         case region = "Region"
 
@@ -265,6 +279,18 @@ struct RecordingView: View {
     }
 
     @ViewState private var mode = Mode.display
+    @ViewState private var displays: [CaptureDisplay] = []
+    @ViewState private var displayKey: String?
+    @ViewState private var apps: [RecordingApplicationOption] = []
+    @ViewState private var selectedApp: RecordingApplicationOption.Identity?
+    @ViewState private var appError: String?
+    @ViewState private var listRevision = 0
+    @ViewState private var format = VideoRecordingFormat.mp4
+    @ViewState private var frameRate = RecordingFrameRate.fps30
+    @ViewState private var previewMovie: PreviewMovie?
+
+    private struct PreviewMovie: Identifiable { let id: URL }
+    private var display: CaptureDisplay? { displays.first { $0.permanentID == displayKey } }
     @ViewState private var regionPreview: RecordingRegionPreview?
     @ViewState private var selectedRegion: RecordingSource?
     @ViewState private var preparingRegion = false
@@ -277,9 +303,13 @@ struct RecordingView: View {
 
     private var source: RecordingSource? {
         switch mode {
-        case .display: .mainDisplay
-        case .window: windowID.map(RecordingSource.window)
-        case .region: selectedRegion
+        case .display: return display.map(RecordingSource.display)
+        case .application:
+            guard let display, let app = apps.first(where: { $0.id == selectedApp }) else { return nil }
+            return .application(app, on: display)
+        case .window:
+            return windows.first(where: { $0.id == windowID }).map { .window($0.id, owner: $0.ownerPID) }
+        case .region: return selectedRegion
         }
     }
 
@@ -292,6 +322,22 @@ struct RecordingView: View {
             }
             .pickerStyle(.segmented)
             .disabled(!canChoose)
+            if mode != .window {
+                Picker("Display", selection: $displayKey) {
+                    Text("Choose a display").tag(nil as String?)
+                    ForEach(displays) { Text($0.name).tag(Optional($0.permanentID)) }
+                }.disabled(!canChoose)
+            }
+            if mode == .application {
+                HStack {
+                    Picker("Application", selection: $selectedApp) {
+                        Text("Choose an application").tag(nil as RecordingApplicationOption.Identity?)
+                        ForEach(apps) { Text($0.name).tag(Optional($0.id)) }
+                    }
+                    Button("Refresh Applications", systemImage: "arrow.clockwise") { listRevision += 1 }.labelStyle(.iconOnly)
+                }.disabled(!canChoose)
+                if let appError { Text(appError).foregroundStyle(.secondary) }
+            }
             if mode == .window {
                 HStack {
                     Picker("Window", selection: $windowID) {
@@ -325,11 +371,41 @@ struct RecordingView: View {
                 Text("10 seconds").tag(10)
             }
             .disabled(!canChoose)
+            HStack {
+                Picker("File Format", selection: $format) {
+                    ForEach(VideoRecordingFormat.allCases, id: \.self) { Text($0.rawValue.uppercased()).tag($0) }
+                }
+                Picker("Frame Rate", selection: $frameRate) {
+                    ForEach(RecordingFrameRate.allCases, id: \.self) { Text("\($0.rawValue) fps").tag($0) }
+                }
+            }.disabled(!canChoose)
             recordingControls
+        }
+        .onAppear { refreshDisplays(initial: true) }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in refreshDisplays(initial: false) }
+        .onChange(of: displayKey) { _, _ in
+            selectedRegion = nil; regionPreview = nil; selectedApp = nil; apps = []; listRevision += 1
+        }
+        .task(id: "\(mode.rawValue)-\(listRevision)") {
+            guard mode == .application, let chosen = display else { return }
+            do {
+                let results = try await RecordingSourcePicker.applications(on: chosen)
+                guard !Task.isCancelled, self.display == chosen else { return }
+                apps = results
+                if !results.contains(where: { $0.id == selectedApp }) { selectedApp = nil }
+                appError = results.isEmpty ? "No eligible application windows on this display." : nil
+            } catch {
+                guard !Task.isCancelled, self.display == chosen else { return }
+                apps = []; selectedApp = nil; appError = error.localizedDescription
+            }
+        }
+        .sheet(item: $previewMovie) { item in
+            RecordingPlayback(url: item.id)
         }
         .sheet(item: $regionPreview) { preview in
             RecordingRegionPicker(preview: preview) { rect in
-                selectedRegion = .region(display: preview.displayID, rect: rect)
+                guard display == preview.display else { return }
+                selectedRegion = .region(display: preview.display, rect: rect)
             }
         }
     }
@@ -345,14 +421,15 @@ struct RecordingView: View {
             case .idle:
                 Button("Record", systemImage: "record.circle") {
                     guard let source else { return }
-                    Task { await recorder.start(source: source, systemAudio: systemAudio, microphone: microphone, delay: delay) }
+                    Task { await recorder.start(source: source, systemAudio: systemAudio, microphone: microphone, delay: delay, format: format, frameRate: frameRate) }
                 }
                 .disabled(source == nil || preparingRegion)
             case .ready:
-                Button("Save MP4…") { recorder.save() }
+                Button("Preview…") { previewMovie = recorder.previewURL.map { PreviewMovie(id: $0) } }
+                Button("Save Movie…") { recorder.save() }
                 Button("Record Again…") {
                     guard let source else { return }
-                    Task { await recorder.restart(source: source, systemAudio: systemAudio, microphone: microphone, delay: delay) }
+                    Task { await recorder.restart(source: source, systemAudio: systemAudio, microphone: microphone, delay: delay, format: format, frameRate: frameRate) }
                 }
                 .disabled(source == nil || preparingRegion)
                 Button("Discard…") { discardPrompt = true }
@@ -373,16 +450,26 @@ struct RecordingView: View {
     }
 
     private func loadRegionPreview() async {
-        guard canChoose, !preparingRegion else { return }
+        guard let display, canChoose, !preparingRegion else { return }
         preparingRegion = true
         regionError = nil
         defer { preparingRegion = false }
         do {
-            let preview = try await RecordingSourcePicker.previewMainDisplay()
-            guard mode == .region, canChoose else { return }
-            regionPreview = RecordingRegionPreview(displayID: preview.displayID, image: preview.image)
+            let image = try await RecordingSourcePicker.preview(on: display)
+            guard mode == .region, canChoose, self.display == display else { return }
+            regionPreview = RecordingRegionPreview(display: display, image: image)
         } catch {
             regionError = error.localizedDescription
+        }
+    }
+
+    private func refreshDisplays(initial: Bool) {
+        let previous = display
+        displays = CaptureDisplay.connected()
+        if let previous, (try? previous.requireConnected(in: displays)) == nil {
+            displayKey = nil; selectedRegion = nil; regionPreview = nil; selectedApp = nil; apps = []
+        } else if initial && displayKey == nil {
+            displayKey = displays.first(where: { $0.id == CGMainDisplayID() })?.permanentID
         }
     }
 
@@ -404,6 +491,21 @@ struct RecordingView: View {
 
 }
 
+
+private struct RecordingPlayback: View {
+    @Environment(\.dismiss) private var dismiss
+    @ViewState private var player: AVPlayer
+
+    init(url: URL) { _player = ViewState(initialValue: AVPlayer(url: url)) }
+    var body: some View {
+        VStack {
+            VideoPlayer(player: player).frame(minWidth: 480, minHeight: 270)
+            Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+        }
+        .padding()
+        .onDisappear { player.pause() }
+    }
+}
 
 @MainActor
 final class NavewayRecordingDelegate: NSObject, NSApplicationDelegate {

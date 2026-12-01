@@ -2,9 +2,10 @@ import AppKit
 import ScreenCaptureKit
 
 enum RecordingSource: Equatable, Sendable {
-    case mainDisplay
-    case window(CGWindowID)
-    case region(display: CGDirectDisplayID, rect: CGRect)
+    case display(CaptureDisplay)
+    case window(CGWindowID, owner: pid_t)
+    case region(display: CaptureDisplay, rect: CGRect)
+    case application(RecordingApplicationOption, on: CaptureDisplay)
 }
 
 struct RecordingRegionGeometry {
@@ -44,6 +45,7 @@ struct RecordingConfiguration {
 
 struct RecordingWindowOption: Identifiable, Equatable {
     let id: CGWindowID
+    let ownerPID: pid_t
     let appName: String
     let title: String
     let label: String
@@ -55,6 +57,7 @@ struct RecordingWindowOption: Identifiable, Equatable {
         let app = appName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let name = title?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.id = id
+        self.ownerPID = owningPID
         self.appName = app.flatMap { $0.isEmpty ? nil : $0 } ?? "Unknown App"
         self.title = name.flatMap { $0.isEmpty ? nil : $0 } ?? "Untitled Window"
         self.label = "\(self.appName) — \(self.title)"
@@ -68,82 +71,119 @@ struct RecordingWindowOption: Identifiable, Equatable {
     }
 }
 
+struct RecordingApplicationOption: Hashable, Identifiable, Sendable {
+    struct Identity: Hashable, Sendable {
+        let pid: pid_t
+        let bundleID: String
+        let launchDate: Date
+    }
+
+    let id: Identity
+    let name: String
+
+    init?(pid: pid_t, bundleID: String, launchDate: Date?, name: String, ownPID: pid_t,
+          visibleWindows: [CGRect], on displayBounds: CGRect) {
+        guard pid != ownPID, !bundleID.isEmpty, let launchDate,
+              visibleWindows.contains(where: { !$0.intersection(displayBounds).isEmpty }) else { return nil }
+        self.id = Identity(pid: pid, bundleID: bundleID, launchDate: launchDate)
+        self.name = name.isEmpty ? bundleID : name
+    }
+}
+
 enum RecordingSourceError: LocalizedError {
-    case permission
-    case mainDisplayUnavailable
-    case windowUnavailable
-    case regionUnavailable
+    case permission, windowUnavailable, regionUnavailable, appUnavailable, formatUnavailable
 
     var errorDescription: String? {
         switch self {
         case .permission: "Allow screen recording in System Settings, then reopen Naveway."
-        case .mainDisplayUnavailable: "The main display is unavailable."
-        case .regionUnavailable: "The recording region is unavailable. Select a new region on the main display."
+        case .regionUnavailable: "Select a new recording region on the chosen display."
         case .windowUnavailable: "The selected window is unavailable. Bring it onscreen and refresh the list."
+        case .appUnavailable: "The selected application has no eligible windows on this display or has restarted. Refresh the list."
+        case .formatUnavailable: "This macOS installation cannot record in the chosen file format."
         }
     }
 }
 
+@MainActor
 enum RecordingSourcePicker {
-    static func windows() async throws -> [RecordingWindowOption] {
+    private static func content() async throws -> SCShareableContent {
         guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
             throw RecordingSourceError.permission
         }
-        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        return try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+    }
+
+    static func windows() async throws -> [RecordingWindowOption] {
+        let content = try await content()
         let ownPID = ProcessInfo.processInfo.processIdentifier
         return content.windows.compactMap { RecordingWindowOption(window: $0, recordingPID: ownPID) }
             .sorted { $0.label == $1.label ? $0.id < $1.id : $0.label.localizedStandardCompare($1.label) == .orderedAscending }
     }
 
-    static func previewMainDisplay() async throws -> (displayID: CGDirectDisplayID, image: CGImage) {
-        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
-            throw RecordingSourceError.permission
+    private static func applications(in content: SCShareableContent, on display: CaptureDisplay)
+        -> [(SCRunningApplication, RecordingApplicationOption)] {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let windows = content.windows.filter { RecordingWindowOption(window: $0, recordingPID: ownPID) != nil }
+        let byPID = Dictionary(grouping: windows, by: { $0.owningApplication?.processID })
+        return content.applications.compactMap { app in
+            let running = NSRunningApplication(processIdentifier: app.processID)
+            guard let option = RecordingApplicationOption(pid: app.processID, bundleID: app.bundleIdentifier,
+                launchDate: running?.launchDate, name: app.applicationName, ownPID: ownPID,
+                visibleWindows: byPID[app.processID]?.map(\.frame) ?? [], on: CGDisplayBounds(display.id)) else { return nil }
+            return (app, option)
         }
-        let display = CGMainDisplayID()
-        let source = try await filter(for: .mainDisplay)
-        guard display == CGMainDisplayID() else { throw RecordingSourceError.mainDisplayUnavailable }
-        let config = SCStreamConfiguration()
-        let scale = min(1, 1_600 / CGFloat(source.width), 1_600 / CGFloat(source.height))
-        config.width = max(2, Int(CGFloat(source.width) * scale))
-        config.height = max(2, Int(CGFloat(source.height) * scale))
-        config.showsCursor = false
-        let image = try await SCScreenshotManager.captureImage(contentFilter: source.filter, configuration: config)
-        return (display, image)
+    }
+
+    static func applications(on display: CaptureDisplay) async throws -> [RecordingApplicationOption] {
+        let content = try await content()
+        _ = try display.requireConnected(in: CaptureDisplay.connected())
+        return applications(in: content, on: display).map(\.1).sorted {
+            $0.name == $1.name ? $0.id.pid < $1.id.pid : $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+    }
+
+    static func preview(on display: CaptureDisplay) async throws -> CGImage {
+        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else { throw RecordingSourceError.permission }
+        let capture = try await PinnedDisplayCapture(display: display)
+        return try await capture.image(in: display.fullRect, preview: true)
     }
 
     static func filter(for source: RecordingSource) async throws -> RecordingConfiguration {
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        let windowsOnly: Bool
-        if case .window = source { windowsOnly = true } else { windowsOnly = false }
-        let content = try await SCShareableContent.excludingDesktopWindows(windowsOnly, onScreenWindowsOnly: true)
+        let content = try await content()
+        let target: CaptureDisplay
         switch source {
-        case .mainDisplay, .region:
-            let main = CGMainDisplayID()
-            guard let display = content.displays.first(where: { $0.displayID == main }) else {
-                throw RecordingSourceError.mainDisplayUnavailable
-            }
-            let ownApps = content.applications.filter { $0.processID == ownPID }
-            let filter = SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
-            if case let .region(displayID, rect) = source {
-                guard main == displayID,
-                      let geometry = RecordingRegionGeometry(normalized: rect, displaySize: filter.contentRect.size,
-                                                             scale: CGFloat(filter.pointPixelScale)) else {
-                    throw RecordingSourceError.regionUnavailable
-                }
-                return RecordingConfiguration(filter: filter, width: geometry.width, height: geometry.height,
-                                              sourceRect: geometry.sourceRect)
-            }
-            return RecordingConfiguration(filter: filter, width: CGDisplayPixelsWide(main), height: CGDisplayPixelsHigh(main))
-        case .window(let id):
-            guard let window = content.windows.first(where: { $0.windowID == id }),
-                  RecordingWindowOption(window: window, recordingPID: ownPID) != nil else {
-                throw RecordingSourceError.windowUnavailable
-            }
+        case .window(let id, let owner):
+            guard let window = content.windows.first(where: { $0.windowID == id && $0.owningApplication?.processID == owner }),
+                  RecordingWindowOption(window: window, recordingPID: ownPID) != nil else { throw RecordingSourceError.windowUnavailable }
             let filter = SCContentFilter(desktopIndependentWindow: window)
             let scale = CGFloat(filter.pointPixelScale)
             let size = filter.contentRect.size
             return RecordingConfiguration(filter: filter, width: max(2, Int(size.width * scale) / 2 * 2),
                                           height: max(2, Int(size.height * scale) / 2 * 2))
+        case .display(let display), .region(let display, _), .application(_, let display): target = display
         }
+        _ = try target.requireConnected(in: CaptureDisplay.connected())
+        guard let display = content.displays.first(where: { $0.displayID == target.id }) else { throw DisplayCaptureError.removed }
+        let filter: SCContentFilter
+        if case let .application(selected, _) = source {
+            guard let (app, _) = applications(in: content, on: target).first(where: { $0.1.id == selected.id }) else {
+                throw RecordingSourceError.appUnavailable
+            }
+            filter = SCContentFilter(display: display, including: [app], exceptingWindows: [])
+        } else {
+            filter = SCContentFilter(display: display, excludingApplications: content.applications.filter { $0.processID == ownPID }, exceptingWindows: [])
+        }
+        let rect = filter.contentRect.size, scale = CGFloat(filter.pointPixelScale)
+        guard (rect.width * scale).rounded() == target.pixels.width,
+              (rect.height * scale).rounded() == target.pixels.height else { throw DisplayCaptureError.changed }
+        if case let .region(_, normalized) = source {
+            guard let geometry = RecordingRegionGeometry(normalized: normalized, displaySize: rect, scale: scale) else {
+                throw RecordingSourceError.regionUnavailable
+            }
+            return RecordingConfiguration(filter: filter, width: geometry.width, height: geometry.height, sourceRect: geometry.sourceRect)
+        }
+        return RecordingConfiguration(filter: filter, width: Int(target.pixels.width) / 2 * 2,
+                                      height: Int(target.pixels.height) / 2 * 2)
     }
 }
