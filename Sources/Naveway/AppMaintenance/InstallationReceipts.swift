@@ -31,8 +31,11 @@ struct AppRootScan: Sendable {
                                                options: [.skipsHiddenFiles], errorHandler: { _, _ in errors = true; return true }) else {
                 report.incomplete.insert(root.path); continue
             }
+            var examined = 0
             for case let path as URL in walker {
                 try Task.checkCancellation()
+                examined += 1
+                if examined > 150_000 { errors = true; break }
                 if path.pathExtension.lowercased() == "app" {
                     walker.skipDescendants()
                     let url = path.resolvingSymlinksInPath().standardizedFileURL
@@ -58,6 +61,7 @@ struct AppRootScan: Sendable {
         guard let size = InventoryItem(url: plist)?.bytes, size > 0, size <= 4 * 1024 * 1024,
               let data = try? Data(contentsOf: plist),
               let info = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              info["CFBundlePackageType"] as? String == "APPL",
               let id = info["CFBundleIdentifier"] as? String, CleanupCandidate.validBundleID(id) else { return nil }
         return id
     }
@@ -69,7 +73,12 @@ struct InstallHistory: Codable, Sendable {
     var lastRecorded: Date?
 
     mutating func record(_ scan: AppRootScan) {
-        for (id, apps) in scan.apps where !id.hasPrefix("com.apple.") && !id.hasPrefix("group.") {
+        for (id, discovered) in scan.apps where !id.hasPrefix("com.apple.") && !id.hasPrefix("group.") {
+            // An alias pointing to an untracked external volume cannot prove later removal.
+            let apps = discovered.filter {
+                URL(fileURLWithPath: $0.bundlePath).pathComponents.starts(with: URL(fileURLWithPath: $0.rootPath).pathComponents)
+            }
+            guard !apps.isEmpty else { continue }
             var unique = (known[id] ?? []).filter { prior in !apps.contains { $0.rootPath == prior.rootPath && $0.bundlePath == prior.bundlePath } }
             unique.append(contentsOf: apps)
             known[id] = unique.sorted { ($0.rootPath, $0.bundlePath) < ($1.rootPath, $1.bundlePath) }
@@ -83,6 +92,7 @@ struct InstallHistory: Codable, Sendable {
         if (scan.apps[id]?.isEmpty == false) || running.contains(where: { $0.lowercased() == id || $0.lowercased().hasPrefix(id + ".helper") }) ||
             registered.contains(where: { AppRootScan.bundleID(at: $0)?.lowercased() == id }) { return .installed }
         guard let receipts = known[id], !receipts.isEmpty else { return .untracked }
+        if receipts.contains(where: { AppRootScan.bundleID(at: URL(fileURLWithPath: $0.bundlePath))?.lowercased() == id }) { return .installed }
         guard scan.incomplete.isEmpty, receipts.allSatisfy({ r in
             guard let now = scan.roots[r.rootPath] else { return false }
             return r.rootDevice == now.device && r.rootInode == now.inode

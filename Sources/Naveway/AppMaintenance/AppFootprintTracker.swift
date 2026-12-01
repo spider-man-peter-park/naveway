@@ -65,12 +65,16 @@ final class AppFootprintTracker: ObservableObject {
                 let previous = lastSeen ?? installed
                 history.record(scan)
                 save()
-                let missing = previous.subtracting(installed).filter { id in
-                    guard let spelling = history.known[id]?.last?.bundleID else { return false }
-                    return history.status(for: id, scan: scan, registered: registeredCopies(id: spelling), running: runningIDs) == .removed
+                var missing = Set<String>(), waiting = Set<String>()
+                for id in previous.subtracting(installed) {
+                    guard let spelling = history.known[id]?.last?.bundleID else { continue }
+                    switch history.status(for: id, scan: scan, registered: registeredCopies(id: spelling), running: runningIDs) {
+                    case .removed: missing.insert(id)
+                    case .incomplete, .installed: waiting.insert(id)
+                    case .untracked: break
+                    }
                 }
-                // Incomplete scans must not consume disappearance events (e.g. unmounted volumes).
-                if scan.incomplete.isEmpty { lastSeen = installed }
+                lastSeen = installed.union(waiting)
                 if watching && !missing.isEmpty {
                     let display = missing.sorted().joined(separator: ", ")
                     notice = "Removed apps ready for leftover review: \(display)"
@@ -82,7 +86,6 @@ final class AppFootprintTracker: ObservableObject {
                     notice = "Recorded \(scan.apps.count) installed bundle identifiers."
                 }
                 busy = false
-                revision += 1
             } catch {
                 if !Task.isCancelled { busy = false; notice = error.localizedDescription }
             }

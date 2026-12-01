@@ -60,6 +60,22 @@ struct TrackedLeftoverTests {
         #expect(history.status(for: id, scan: replacement, registered: [], running: ["org.example.Fixture.helper.renderer"]) == .installed)
     }
 
+    @Test func aliasIntoAnUntrackedVolumeNeverBecomesRemovalEvidence() throws {
+        let base = try folder(), apps = base.appendingPathComponent("Apps")
+        let external = base.appendingPathComponent("External")
+        defer { try? FileManager.default.removeItem(at: base) }
+        try FileManager.default.createDirectory(at: apps, withIntermediateDirectories: true)
+        let real = try app("Moved.app", in: external)
+        let alias = apps.appendingPathComponent("Alias.app")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: real)
+        var history = InstallHistory()
+        let initial = try AppRootScan.read(roots: [apps])
+        history.record(initial)
+        #expect(history.status(for: "org.example.fixture", scan: initial, registered: [], running: []) == .installed)
+        try FileManager.default.removeItem(at: alias)
+        #expect(history.status(for: "org.example.fixture", scan: try AppRootScan.read(roots: [apps]), registered: [], running: []) == .untracked)
+    }
+
     @Test func reevaluatesRemovalAtActionTimeAndAllowsPutBackOfTheExactItem() throws {
         let base = try folder(), root = base.appendingPathComponent("Apps")
         defer { try? FileManager.default.removeItem(at: base) }
