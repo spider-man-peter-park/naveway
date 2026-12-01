@@ -20,7 +20,8 @@ struct RecordingDrafts {
 
     func first() -> URL? {
         let dates: Set<URLResourceKey> = [.creationDateKey]
-        let folders = (try? files.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(dates))) ?? []
+        let listedRoot = root.resolvingSymlinksInPath()
+        let folders = (try? files.contentsOfDirectory(at: listedRoot, includingPropertiesForKeys: Array(dates))) ?? []
         return folders.filter { UUID(uuidString: $0.lastPathComponent) != nil }
             .sorted {
                 let a = (try? $0.resourceValues(forKeys: dates).creationDate) ?? .distantPast

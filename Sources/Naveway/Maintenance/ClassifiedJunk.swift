@@ -30,8 +30,9 @@ struct ClassifiedJunk: Sendable {
         func contents(at root: URL) -> [URL] {
             guard root.resolvingSymlinksInPath().path == root.path else { return [] }
             do {
-                return try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil,
-                                                                   options: .skipsHiddenFiles)
+                let children = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil,
+                                                                          options: .skipsHiddenFiles)
+                return children.map { root.appendingPathComponent($0.lastPathComponent) }
             } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
                 return []
             } catch {
