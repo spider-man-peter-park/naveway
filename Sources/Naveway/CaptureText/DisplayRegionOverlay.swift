@@ -2,7 +2,7 @@ import AppKit
 
 @MainActor
 enum DisplayRegionOverlay {
-    enum Mode { case drag, fixed(Int, Int), ruler }
+    enum Mode { case drag, fixed(Int, Int), ratio(CaptureRatio), ruler, element(MeasurementPixels, Int) }
 
     static func select(on display: CaptureDisplay, mode: Mode) async throws -> CGRect? {
         let target = try display.requireConnected(in: CaptureDisplay.connected())
@@ -84,6 +84,8 @@ private final class RegionOverlayView: NSView {
     let display: CaptureDisplay
     let mode: DisplayRegionOverlay.Mode
     let finish: (CGRect?) -> Void
+    private var samplePoint: CGPoint?
+    private var frozen = false
     private var start: CGPoint?
     private var selection: CGRect?
     private var tracking: NSTrackingArea?
@@ -114,26 +116,48 @@ private final class RegionOverlayView: NSView {
 
     private func update(_ event: NSEvent) {
         let point = location(event)
+        samplePoint = display.localPixels(point)
         switch mode {
+        case let .ratio(ratio): if let start { selection = ratio.region(from: start, to: point, display: display) }
+        case let .element(snapshot, tolerance):
+            if let start {
+                let region = display.drag(from: start, to: point)
+                if region.width > 3 && region.height > 3 {
+                    let center = CGPoint(x: region.midX, y: region.midY)
+                    selection = snapshot.span(at: center, tolerance: tolerance, inside: region)
+                } else { selection = snapshot.span(at: display.localPixels(point), tolerance: tolerance) }
+            } else if !frozen { selection = snapshot.span(at: display.localPixels(point), tolerance: tolerance) }
         case let .fixed(width, height): selection = try? display.fixed(at: point, width: width, height: height)
         case .drag, .ruler: if let start { selection = display.drag(from: start, to: point) }
         }
         needsDisplay = true
     }
 
-    override func mouseMoved(with event: NSEvent) { if case .fixed = mode { update(event) } }
+    override func mouseMoved(with event: NSEvent) {
+        switch mode { case .fixed, .element: if !frozen { update(event) }; default: break }
+    }
     override func mouseDown(with event: NSEvent) { start = location(event); update(event) }
     override func mouseDragged(with event: NSEvent) { update(event) }
     override func mouseUp(with event: NSEvent) {
         update(event)
         start = nil
         if case .ruler = mode { return }
+        if case .element = mode { frozen = true; return }
         if let selection, selection.width > 0, selection.height > 0 { finish(selection) }
     }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { finish(nil) }
-        else if event.keyCode == 36, case .ruler = mode { finish(nil) }
+        else if event.keyCode == 36 { finish(selection) }
+        else if event.charactersIgnoringModifiers?.lowercased() == "c",
+                case let .element(snapshot, _) = mode, let samplePoint, let hex = snapshot.hex(at: samplePoint) {
+            copyToClipboard(hex)
+        } else if event.keyCode == 49, case .element = mode { frozen = false; updateFromCursor() }
         else { super.keyDown(with: event) }
+    }
+    private func updateFromCursor() {
+        guard let window, let event = NSEvent.mouseEvent(with: .mouseMoved, location: window.mouseLocationOutsideOfEventStream,
+            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0) else { return }
+        update(event)
     }
     override func cancelOperation(_ sender: Any?) { finish(nil) }
 
@@ -144,7 +168,11 @@ private final class RegionOverlayView: NSView {
         switch mode {
         case .drag: prompt = "Drag a capture region · Esc to cancel"
         case let .fixed(w, h): prompt = "Position \(w) × \(h) px and click · Esc to cancel"
-        case .ruler: prompt = "Drag to measure · Drag again to reset · Esc or Return to close"
+        case .ruler: prompt = "Drag to measure · Return to finish · Esc to close"
+        case let .ratio(ratio): prompt = "Drag a " + ratio.rawValue + " region · Esc to cancel"
+        case let .element(snapshot, _):
+            let sample = samplePoint.flatMap { snapshot.hex(at: $0) } ?? ""
+            prompt = "Hover to measure · Drag around an element · Click to lock · Space to unlock · C copies " + sample + " · Return copies region"
         }
         label(prompt, near: CGPoint(x: 14, y: 14))
         guard let selection else { return }

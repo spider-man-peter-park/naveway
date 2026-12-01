@@ -33,6 +33,11 @@ struct CaptureView: View {
     @AppStorage("capture.fixedWidth") private var fixedWidth = 640
     @AppStorage("capture.fixedHeight") private var fixedHeight = 480
     @AppStorage("capture.savedRegions.v1") private var savedRegions = Data()
+    @AppStorage("capture.aspectRatio") private var aspectRatio = CaptureRatio.free
+    @AppStorage("capture.cornerRadius") private var cornerRadius = 0
+    @AppStorage("capture.shadow") private var addShadow = false
+    @AppStorage("capture.rulerTolerance") private var tolerance = 12
+    @ViewState private var rawCombined: CGImage?
     @ViewState private var previousFrame: CGImage?
     @ViewState private var scrollDirection: ScrollDirection = .down
     @ViewState private var stitched = false
@@ -67,7 +72,22 @@ struct CaptureView: View {
                         Text("\(display.name) · \(Int(display.pixels.width)) × \(Int(display.pixels.height)) px").tag(display.id)
                     }
                 }.fixedSize()
-                Button("Screen Ruler…", systemImage: "ruler") { measureScreen() }
+                Menu("Screen Ruler", systemImage: "ruler") {
+                    Button("Measure manually…") { measureScreen() }
+                    Button("Measure element and copy…") { measureScreen(elements: true) }
+                    Picker("Edge tolerance", selection: $tolerance) {
+                        Text("Exact color").tag(0)
+                        Text("Low").tag(12)
+                        Text("Medium").tag(30)
+                        Text("High").tag(60)
+                    }
+                }
+                Menu("Capture Appearance") {
+                    Picker("Corner radius", selection: $cornerRadius) {
+                        ForEach([0, 4, 8, 16, 32], id: \.self) { Text("\($0) px").tag($0) }
+                    }
+                    Toggle("Include shadow", isOn: $addShadow)
+                }
                 if busy { ProgressView().controlSize(.small) }
             }.disabled(busy)
             if mode == .window {
@@ -79,6 +99,11 @@ struct CaptureView: View {
                     Picker("Region", selection: $regionStyle) {
                         ForEach(RegionStyle.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }.fixedSize()
+                    if regionStyle == .drag {
+                        Picker("Ratio", selection: $aspectRatio) {
+                            ForEach(CaptureRatio.allCases) { Text($0.rawValue).tag($0) }
+                        }.fixedSize()
+                    }
                     if regionStyle == .previous, let selected = displays.first(where: { $0.id == displayID }) {
                         let previous = history.regions(on: selected)
                         if !previous.isEmpty {
@@ -268,7 +293,7 @@ struct CaptureView: View {
         }
     }
 
-    private func measureScreen() {
+    private func measureScreen(elements: Bool = false) {
         guard let target = displays.first(where: { $0.id == displayID }) else {
             message = DisplayCaptureError.removed.localizedDescription
             return
@@ -278,7 +303,22 @@ struct CaptureView: View {
         workspace?.orderOut(nil)
         Task { @MainActor in
             defer { workspace?.makeKeyAndOrderFront(nil); NSApp.activate(); busy = false }
-            do { _ = try await DisplayRegionOverlay.select(on: target, mode: .ruler) }
+            do {
+                if elements {
+                    guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
+                        message = "Allow Screen Recording in System Settings to measure pixels."; return
+                    }
+                    try await Task.sleep(for: .milliseconds(180))
+                    let source = try await PinnedDisplayCapture(display: target)
+                    let image = try await source.image(in: target.fullRect)
+                    let pixels = try await Task.detached { try MeasurementPixels(image) }.value
+                    if let rect = try await DisplayRegionOverlay.select(on: target, mode: .element(pixels, tolerance)),
+                       let cropped = image.cropping(to: rect), let data = NSBitmapImageRep(cgImage: cropped).representation(using: .png, properties: [:]) {
+                        copyImage(data)
+                        message = "Copied the measured \(Int(rect.width)) × \(Int(rect.height)) pixel region."
+                    }
+                } else { _ = try await DisplayRegionOverlay.select(on: target, mode: .ruler) }
+            }
             catch { message = error.localizedDescription }
         }
     }
@@ -322,7 +362,7 @@ struct CaptureView: View {
                         let rect: CGRect
                         switch regionStyle {
                         case .drag, .fixed:
-                            let style: DisplayRegionOverlay.Mode = regionStyle == .fixed ? .fixed(fixedWidth, fixedHeight) : .drag
+                            let style: DisplayRegionOverlay.Mode = regionStyle == .fixed ? .fixed(fixedWidth, fixedHeight) : .ratio(aspectRatio)
                             guard let region = try await DisplayRegionOverlay.select(on: target, mode: style) else { message = "Capture cancelled."; return }
                             rect = region
                         case .previous:
@@ -339,9 +379,6 @@ struct CaptureView: View {
                 case .window(let id): picture = try await source.windowImage(id)
                 case .windows(let ids): picture = try await source.groupedImage(ids)
                 }
-                guard let data = NSBitmapImageRep(cgImage: picture).representation(using: .png, properties: [:]) else {
-                    throw DisplayCaptureError.noImage
-                }
                 if !append {
                     repeatTarget = RepeatTarget(display: target, area: area)
                     if mode == .region, case let .region(rect) = area {
@@ -355,32 +392,21 @@ struct CaptureView: View {
                         if let encoded = try? JSONEncoder().encode(previous) { savedRegions = encoded }
                     }
                 }
-                guard let image = NSImage(data: data) else {
-                    message = "The screenshot could not be decoded."
-                    return
-                }
-                let frame = NSBitmapImageRep(data: data)?.cgImage
-                if append, let previousFrame, let frame, let screenshot,
-                   let combined = NSBitmapImageRep(data: screenshot)?.cgImage {
+                let composite: CGImage
+                if append {
+                    guard let previousFrame, let combined = rawCombined else { throw ScrollStitch.StitchError.render }
                     let direction = scrollDirection
-                    let result = try await Task.detached(priority: .userInitiated) {
-                        try ScrollStitch.append(combined: combined, previous: previousFrame, next: frame, direction: direction)
+                    composite = try await Task.detached(priority: .userInitiated) {
+                        try ScrollStitch.append(combined: combined, previous: previousFrame, next: picture, direction: direction)
                     }.value
-                    guard let png = NSBitmapImageRep(cgImage: result).representation(using: .png, properties: [:]) else {
-                        throw ScrollStitch.StitchError.render
-                    }
-                    self.screenshot = png
-                    preview = NSImage(cgImage: result, size: .zero)
-                    stitched = true
-                } else if append {
-                    throw ScrollStitch.StitchError.render
-                } else {
-                    screenshot = data
-                    preview = image
-                    stitched = false
-                }
-                if let frame, (try? ScrollStitch.validateFrame(width: frame.width, height: frame.height)) != nil {
-                    previousFrame = frame
+                } else { composite = picture }
+                let data = try encodedCapture(composite)
+                rawCombined = composite
+                screenshot = data
+                preview = NSImage(data: data)
+                stitched = append
+                if (try? ScrollStitch.validateFrame(width: picture.width, height: picture.height)) != nil {
+                    previousFrame = picture
                 } else {
                     previousFrame = nil
                     repeatTarget = nil
@@ -399,6 +425,12 @@ struct CaptureView: View {
         }
     }
 
+    private func encodedCapture(_ image: CGImage) throws -> Data {
+        let styled = try CaptureAppearance.apply(to: image, radius: cornerRadius, shadow: addShadow)
+        guard let data = NSBitmapImageRep(cgImage: styled).representation(using: .png, properties: [:]) else { throw DisplayCaptureError.noImage }
+        return data
+    }
+
     private func startLiveScroll(_ source: PinnedDisplayCapture, region: CGRect, direction: LiveScrollMode, automatic: Bool) {
         busy = true
         message = ""
@@ -406,8 +438,11 @@ struct CaptureView: View {
             defer { busy = false }
             do {
                 try await Task.sleep(for: .milliseconds(260))
-                guard let (data, frames, warning) = try await LiveScrollCapture.record(source: source, region: region, mode: direction, automatic: automatic) else { message = "Live scroll cancelled."; return }
+                guard let (originalData, frames, warning) = try await LiveScrollCapture.record(source: source, region: region, mode: direction, automatic: automatic) else { message = "Live scroll cancelled."; return }
+                guard let raw = NSBitmapImageRep(data: originalData)?.cgImage else { throw DisplayCaptureError.noImage }
+                let data = try encodedCapture(raw)
                 guard let image = NSImage(data: data) else { throw DisplayCaptureError.noImage }
+                rawCombined = nil
                 screenshot = data
                 preview = image
                 previousFrame = nil
