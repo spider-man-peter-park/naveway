@@ -16,11 +16,30 @@ struct CaptureView: View {
     @ViewState private var delay = 0
     @ViewState private var pin = ScreenshotPin()
     @ViewState private var annotation: AnnotationSource?
-    @ViewState private var liveRegion: AnnotationSource?
+    @ViewState private var liveRegion: LiveRegion?
+    @ViewState private var displays: [CaptureDisplay] = []
+    @ViewState private var displayID = CGMainDisplayID()
+    @ViewState private var repeatTarget: RepeatTarget?
+    @ViewState private var regionStyle = RegionStyle.drag
+    @AppStorage("capture.fixedWidth") private var fixedWidth = 640
+    @AppStorage("capture.fixedHeight") private var fixedHeight = 480
+    @AppStorage("capture.savedRegions.v1") private var savedRegions = Data()
     @ViewState private var previousFrame: CGImage?
     @ViewState private var scrollDirection: ScrollDirection = .down
     @ViewState private var stitched = false
     @ViewState private var colorSampler = NSColorSampler()
+
+    private enum RegionStyle: String, CaseIterable {
+        case drag = "Drag", fixed = "Fixed size", previous = "Last region"
+    }
+
+    private enum ShotArea { case region(CGRect), window(CGWindowID) }
+    private struct RepeatTarget { let display: CaptureDisplay; let area: ShotArea }
+    private struct LiveRegion: Identifiable {
+        let id = UUID()
+        let source: PinnedDisplayCapture
+        let image: CGImage
+    }
 
     private enum QuickAction: String, CaseIterable, Identifiable {
         case preview = "Preview"
@@ -39,6 +58,33 @@ struct CaptureView: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Capture").font(.largeTitle.bold())
             HStack {
+                Picker("Display", selection: $displayID) {
+                    if !displays.contains(where: { $0.id == displayID }) {
+                        Text("Disconnected display").tag(displayID)
+                    }
+                    ForEach(displays) { display in
+                        Text("\(display.name) · \(Int(display.pixels.width)) × \(Int(display.pixels.height)) px").tag(display.id)
+                    }
+                }.fixedSize()
+                Button("Screen Ruler…", systemImage: "ruler") { measureScreen() }
+                if busy { ProgressView().controlSize(.small) }
+            }.disabled(busy)
+            if mode == .region {
+                HStack {
+                    Picker("Region", selection: $regionStyle) {
+                        ForEach(RegionStyle.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }.fixedSize()
+                    if regionStyle == .fixed {
+                        TextField("Width", value: $fixedWidth, format: .number.grouping(.never)).frame(width: 66)
+                            .accessibilityLabel("Fixed width in pixels")
+                        Text("×")
+                        TextField("Height", value: $fixedHeight, format: .number.grouping(.never)).frame(width: 66)
+                            .accessibilityLabel("Fixed height in pixels")
+                        Text("px").foregroundStyle(.secondary)
+                    }
+                }.disabled(busy)
+            }
+            HStack {
                 Picker("Mode", selection: $mode) {
                     ForEach(ScreenCapture.Mode.allCases) { Text($0.rawValue).tag($0) }
                 }.fixedSize()
@@ -54,7 +100,6 @@ struct CaptureView: View {
                     Button("Recognize Text", systemImage: "text.viewfinder") { recognize(screenshot) }
                 }
                 Button("Library…", systemImage: "photo.on.rectangle") { libraryVisible = true }
-                if busy { ProgressView().controlSize(.small).accessibilityLabel("Processing") }
             }
             .disabled(busy)
 
@@ -86,7 +131,7 @@ struct CaptureView: View {
                 }
             }
 
-            if previousFrame != nil {
+            if previousFrame != nil, let repeatTarget {
                 HStack {
                     Picker("Scroll", selection: $scrollDirection) {
                         ForEach(ScrollDirection.allCases) { Text($0.rawValue).tag($0) }
@@ -94,7 +139,7 @@ struct CaptureView: View {
                     .fixedSize()
                     .disabled(stitched)
                     Button("Capture Next Scroll Frame", systemImage: "rectangle.stack") { capture(append: true) }
-                    Text("Scroll first, then select the same region.").foregroundStyle(.secondary)
+                    Text("Scroll first. Repeat capture uses the same area on \(repeatTarget.display.name).").foregroundStyle(.secondary)
                 }
                 .disabled(busy)
             }
@@ -153,8 +198,12 @@ struct CaptureView: View {
         .sheet(item: $liveRegion) { source in
             ScrollRegionPicker(image: source.image) { region, direction in
                 liveRegion = nil
-                startLiveScroll(region, direction: direction)
+                startLiveScroll(source.source, region: region, direction: direction)
             }
+        }
+        .onAppear { displays = CaptureDisplay.connected() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            displays = CaptureDisplay.connected()
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -182,32 +231,81 @@ struct CaptureView: View {
         }
     }
 
+    private func measureScreen() {
+        guard let target = displays.first(where: { $0.id == displayID }) else {
+            message = DisplayCaptureError.removed.localizedDescription
+            return
+        }
+        busy = true
+        let workspace = NSApp.keyWindow
+        workspace?.orderOut(nil)
+        Task { @MainActor in
+            defer { workspace?.makeKeyAndOrderFront(nil); NSApp.activate(); busy = false }
+            do { _ = try await DisplayRegionOverlay.select(on: target, mode: .ruler) }
+            catch { message = error.localizedDescription }
+        }
+    }
+
     private func capture(append: Bool = false, prepareLive: Bool = false) {
+        let target = append ? repeatTarget?.display : displays.first(where: { $0.id == displayID })
+        guard let target else { message = DisplayCaptureError.removed.localizedDescription; return }
         guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
             message = "Allow screen recording for Naveway in System Settings → Privacy & Security, then reopen the app."
             return
         }
         busy = true
         message = ""
-        NSApp.hide(nil)
-        Task {
-            defer {
-                NSApp.unhide(nil)
-                NSApp.activate()
-                busy = false
-            }
+        let workspace = NSApp.keyWindow
+        workspace?.orderOut(nil)
+        Task { @MainActor in
+            defer { workspace?.makeKeyAndOrderFront(nil); NSApp.activate(); busy = false }
             do {
                 try await Task.sleep(for: .milliseconds(200))
                 if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
-                let captureMode: ScreenCapture.Mode = prepareLive ? .screen : (append ? .region : mode)
-                guard let data = try await ScreenCapture.capture(captureMode) else { return }
+                let source = try await PinnedDisplayCapture(display: target)
                 if prepareLive {
-                    guard let frame = NSBitmapImageRep(data: data)?.cgImage else {
-                        throw ScrollStitch.StitchError.render
-                    }
-                    try ScrollStitch.validateFrame(width: frame.width, height: frame.height)
-                    liveRegion = AnnotationSource(image: frame)
+                    let frame = try await source.image(in: target.fullRect, preview: true)
+                    liveRegion = LiveRegion(source: source, image: frame)
                     return
+                }
+                let area: ShotArea
+                if append, let repeatTarget { area = repeatTarget.area }
+                else {
+                    switch mode {
+                    case .screen: area = .region(target.fullRect)
+                    case .window:
+                        guard let id = try await source.chooseWindow() else { return }
+                        area = .window(id)
+                    case .region:
+                        let rect: CGRect
+                        switch regionStyle {
+                        case .drag, .fixed:
+                            let style: DisplayRegionOverlay.Mode = regionStyle == .fixed ? .fixed(fixedWidth, fixedHeight) : .drag
+                            guard let region = try await DisplayRegionOverlay.select(on: target, mode: style) else { return }
+                            rect = region
+                        case .previous:
+                            let previous = try? JSONDecoder().decode([String: SavedCaptureRegion].self, from: savedRegions)
+                            guard let saved = previous?[target.permanentID] else { throw DisplayCaptureError.noPrevious }
+                            rect = try saved.restore(on: target)
+                        }
+                        area = .region(rect)
+                    }
+                }
+                let picture: CGImage
+                switch area {
+                case .region(let rect): picture = try await source.image(in: rect)
+                case .window(let id): picture = try await source.windowImage(id)
+                }
+                guard let data = NSBitmapImageRep(cgImage: picture).representation(using: .png, properties: [:]) else {
+                    throw DisplayCaptureError.noImage
+                }
+                if !append {
+                    repeatTarget = RepeatTarget(display: target, area: area)
+                    if mode == .region, case let .region(rect) = area {
+                        var previous = (try? JSONDecoder().decode([String: SavedCaptureRegion].self, from: savedRegions)) ?? [:]
+                        previous[target.permanentID] = SavedCaptureRegion(display: target, bounds: rect)
+                        if let encoded = try? JSONEncoder().encode(previous) { savedRegions = encoded }
+                    }
                 }
                 guard let image = NSImage(data: data) else {
                     message = "The screenshot could not be decoded."
@@ -237,7 +335,8 @@ struct CaptureView: View {
                     previousFrame = frame
                 } else {
                     previousFrame = nil
-                    message = ScrollStitch.StitchError.limit.localizedDescription
+                    repeatTarget = nil
+                    message = "Screenshot captured. Use a smaller region to append scroll frames."
                 }
                 recognized = ""
                 if keepHistory, let finished = screenshot { keep(finished, quietly: true) }
@@ -257,14 +356,14 @@ struct CaptureView: View {
         }
     }
 
-    private func startLiveScroll(_ region: CGRect, direction: LiveScrollMode) {
+    private func startLiveScroll(_ source: PinnedDisplayCapture, region: CGRect, direction: LiveScrollMode) {
         busy = true
         message = ""
         Task {
             defer { busy = false }
             do {
                 try await Task.sleep(for: .milliseconds(260))
-                guard let (data, frames, warning) = try await LiveScrollCapture.record(region: region, mode: direction),
+                guard let (data, frames, warning) = try await LiveScrollCapture.record(source: source, region: region, mode: direction),
                       let image = NSImage(data: data) else { return }
                 screenshot = data
                 preview = image

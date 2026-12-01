@@ -100,8 +100,8 @@ private final class LiveScrollControls: NSObject, NSWindowDelegate {
         panel.contentView = stack
     }
 
-    func show() {
-        if let bounds = NSScreen.main?.visibleFrame {
+    func show(on displayID: CGDirectDisplayID) {
+        if let bounds = NSScreen.screens.first(where: { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID })?.visibleFrame {
             panel.setFrameTopLeftPoint(NSPoint(x: bounds.maxX - panel.frame.width - 12, y: bounds.maxY - 12))
         }
         panel.orderFrontRegardless()
@@ -123,31 +123,14 @@ private final class LiveScrollControls: NSObject, NSWindowDelegate {
 
 enum LiveScrollCapture {
     @MainActor
-    static func record(region: CGRect, mode: LiveScrollMode) async throws -> (Data, Int, String?)? {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else {
-            throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "The main display is unavailable."])
-        }
-        let ownApps = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
-        let filter = SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
-        let screen = filter.contentRect.size
-        let scale = CGFloat(filter.pointPixelScale)
-        let width = Int((region.width * screen.width * scale).rounded())
-        let height = Int((region.height * screen.height * scale).rounded())
-        guard width >= 16, height >= 16, scale > 0 else { throw ScrollStitch.StitchError.size }
-        try ScrollStitch.validateFrame(width: width, height: height)
-        let config = SCStreamConfiguration()
-        config.sourceRect = CGRect(x: (region.minX * screen.width * scale).rounded() / scale,
-                                   y: (region.minY * screen.height * scale).rounded() / scale,
-                                   width: CGFloat(width) / scale, height: CGFloat(height) / scale)
-        config.width = width
-        config.height = height
-        config.showsCursor = false
-
+    static func record(source: PinnedDisplayCapture, region: CGRect, mode: LiveScrollMode) async throws -> (Data, Int, String?)? {
+        let crop = try source.display.normalizedRegion(region)
+        guard crop.width >= 16, crop.height >= 16 else { throw ScrollStitch.StitchError.size }
+        try ScrollStitch.validateFrame(width: Int(crop.width), height: Int(crop.height))
         let workspace = NSApp.keyWindow
         workspace?.orderOut(nil)
         let controls = LiveScrollControls(mode: mode)
-        controls.show()
+        controls.show(on: source.display.id)
         defer {
             controls.close()
             workspace?.makeKeyAndOrderFront(nil)
@@ -158,7 +141,7 @@ enum LiveScrollCapture {
         let deadline = clock.now + .seconds(180)
         try await Task.sleep(for: .milliseconds(350))
         guard controls.result == nil else { return nil }
-        let first = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        let first = try await source.image(in: crop)
         var assembler = try ScrollAssembler(first, mode: mode)
         var warning: String?
         var frames = 1
@@ -167,7 +150,13 @@ enum LiveScrollCapture {
         while controls.result == nil, clock.now < deadline, frames < 40 {
             try await Task.sleep(for: .milliseconds(450))
             guard controls.result == nil else { break }
-            let next = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            let next: CGImage
+            do { next = try await source.image(in: crop) }
+            catch is CancellationError { throw CancellationError() }
+            catch {
+                warning = "Capture stopped. Earlier frames were kept. " + error.localizedDescription
+                break
+            }
             let existing = assembler
             do {
                 let work = Task.detached(priority: .userInitiated) {

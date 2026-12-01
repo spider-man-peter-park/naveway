@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 
@@ -5,7 +6,7 @@ enum ScreenCapture {
     enum Mode: String, CaseIterable, Identifiable {
         case region = "Region"
         case window = "Window"
-        case screen = "Main Display"
+        case screen = "Display"
 
         var id: Self { self }
 
@@ -13,13 +14,16 @@ enum ScreenCapture {
             switch self {
             case .region: ["-i", "-s"]
             case .window: ["-i", "-w"]
-            case .screen: ["-m"]
+            case .screen: []
             }
         }
     }
 
     /// A nil result means the user finished the selection without taking a screenshot.
-    static func capture(_ mode: Mode) async throws -> Data? {
+    static func capture(_ mode: Mode, displayID: CGDirectDisplayID? = nil) async throws -> Data? {
+        if mode == .screen {
+            return try await captureDisplay(displayID ?? CGMainDisplayID())
+        }
         let files = FileManager.default
         let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try files.createDirectory(at: directory, withIntermediateDirectories: false,
@@ -46,6 +50,17 @@ enum ScreenCapture {
         return try captureResult(at: destination, status: status, mode: mode, hasAccess: CGPreflightScreenCaptureAccess)
     }
 
+    @MainActor
+    private static func captureDisplay(_ id: CGDirectDisplayID) async throws -> Data {
+        guard let target = CaptureDisplay.connected().first(where: { $0.id == id }) else { throw DisplayCaptureError.removed }
+        let source = try await PinnedDisplayCapture(display: target)
+        let image = try await source.image(in: target.fullRect)
+        guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
+            throw DisplayCaptureError.noImage
+        }
+        return png
+    }
+
     static func captureResult(at destination: URL, status: Int32, mode: Mode, hasAccess: () -> Bool) throws -> Data? {
         if FileManager.default.fileExists(atPath: destination.path) {
             let image = try Data(contentsOf: destination)
@@ -67,7 +82,7 @@ enum ScreenCapture {
             case .permission:
                 "Allow screen recording for Naveway in System Settings → Privacy & Security, then reopen the app."
             case .noImage(let status):
-                "The main display capture produced no image (exit status \(status))."
+                "The display capture produced no image (exit status \(status))."
             }
         }
     }
