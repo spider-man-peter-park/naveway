@@ -18,7 +18,7 @@ struct BrowserPrivacyManagerTests {
         let untouched = ["History", "Bookmarks", "Login Data", "Web Data", "Cookies"]
         for name in untouched { try Data([33,43,53]).write(to: profile.appendingPathComponent(name)) }
         let catalog = BrowserPrivacyProfile.discover(home: root, installed: { ["com.google.Chrome","com.microsoft.edgemac.Beta"].contains($0) })
-        #expect(catalog.count == 3)
+        #expect(catalog.filter { $0.directory != nil }.count == 3)
         let chosen = try #require(catalog.first { $0.directory?.url.lastPathComponent == "Profile 7" })
         try chosen.validate()
         let downloads = chosen.target(.downloads, passwordsInstalled: false)
@@ -26,7 +26,7 @@ struct BrowserPrivacyManagerTests {
         #expect(downloads.arguments == ["--profile-directory=Profile 7","chrome://downloads/"])
         #expect(chosen.target(.passwords, passwordsInstalled: false).arguments.last == "chrome://password-manager/passwords")
         #expect(chosen.target(.autofill, passwordsInstalled: false).arguments.last == "chrome://settings/autofill")
-        let beta = try #require(catalog.first { $0.engine == .edge })
+        let beta = try #require(catalog.first { $0.engine == .edge && $0.directory != nil })
         #expect(beta.target(.downloads, passwordsInstalled: false).bundleID == "com.microsoft.edgemac.Beta")
         #expect(beta.target(.passwords, passwordsInstalled: false).arguments == ["--profile-directory=Profile 1","edge://settings/profiles"])
         for name in untouched { #expect(try Data(contentsOf: profile.appendingPathComponent(name)) == Data([33,43,53])) }

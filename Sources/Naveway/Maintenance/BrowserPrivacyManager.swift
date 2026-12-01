@@ -31,9 +31,7 @@ struct BrowserPrivacyProfile: Identifiable {
             default: engine = .chrome
             }
             let folders = BrowserProfileCleanup.directoryNames(in: root, include: BrowserProfileCleanup.chromiumProfileName)
-            if folders.isEmpty || family.hasRootProfile {
-                profiles.append(.init(name: family.name, bundleID: family.bundleID, engine: engine, directory: nil, root: nil))
-            }
+            profiles.append(.init(name: family.name, bundleID: family.bundleID, engine: engine, directory: nil, root: nil))
             profiles += folders.sorted().compactMap { name in
                 guard let directory = InventoryItem(url: root.appendingPathComponent(name), directory: true) else { return nil }
                 return Self(name: family.name, bundleID: family.bundleID, engine: engine, directory: directory, root: root)
@@ -179,6 +177,9 @@ struct BrowserPrivacyManager: View {
                 let target = profile.target(action, passwordsInstalled: passwordsInstalled)
                 if let url = profile.directory?.url { Text(url.path).font(.caption).textSelection(.enabled) }
                 Text(target.instruction)
+                if action == .downloads {
+                    Text("The browser controls recovery. If it offers Undo after removing records, use it before closing the page.").font(.caption).foregroundStyle(.secondary)
+                }
                 if let address = target.address, target.arguments.isEmpty {
                     Text("Open this address in the intended profile: " + address).textSelection(.enabled)
                     Button("Copy browser address") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(address, forType: .string) }
