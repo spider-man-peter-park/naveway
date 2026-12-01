@@ -14,6 +14,10 @@ for name in AppIcon.icns Mark.png MenuBarTemplate.png MenuBarTemplate@2x.png; do
     install -m 644 "Brand/Exports/$name" "$contents/Resources/$name"
 done
 install -m 644 Packaging/Naveway.sdef LICENSE Brand/palette.json Packaging/go-smc-LICENSE.txt Packaging/CodexMeter-LICENSE.txt "$contents/Resources/"
+for locale in en zh-Hans; do
+    mkdir -p "$contents/Resources/$locale.lproj"
+    install -m 644 "Packaging/Localization/$locale.lproj/Localizable.strings" "$contents/Resources/$locale.lproj/"
+done
 # CodexMeterCore checks the packaged resource directory before its SwiftPM fallback.
 ditto "$bin/CodexMeter_CodexMeterCore.bundle" "$contents/Resources/CodexMeter_CodexMeterCore.bundle"
 python3 scripts/package-service-plugins.py "$contents/Resources/ServicePlugins"

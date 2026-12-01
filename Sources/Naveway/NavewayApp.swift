@@ -48,6 +48,7 @@ struct NavewayApplication: App {
         AppFootprintTracker.shared.restore()
     }
 
+    @ObservedObject private var preferences = NavewayPreferences.shared
     @NSApplicationDelegateAdaptor(NavewayRecordingDelegate.self) private var recordingDelegate
     @ViewState private var selection: ToolPage? = .capture
     @ViewState private var monitor = MonitorModel()
@@ -64,17 +65,17 @@ struct NavewayApplication: App {
     @Environment(\.openWindow) private var openWindow
 
     private var selectionCommandTitle: String {
-        guard shortcuts.active.contains(.selection), let label = shortcuts.bindings[.selection]?.label else { return "Translate Selected Text" }
-        return "Translate Selected Text (\(label))"
+        guard shortcuts.active.contains(.selection), let label = shortcuts.bindings[.selection]?.label else { return preferences.text("Translate Selected Text") }
+        return preferences.text("Translate Selected Text") + " (\(label))"
     }
 
     var body: some Scene {
         Window(Brand.name, id: "workspace") {
             NavigationSplitView {
                 List(selection: $selection) {
-                    Section("Tools") { rows([.capture, .text, .plugins]) }
-                    Section("This Mac") { rows([.apps, .storage]) }
-                    Section("Activity") { rows([.usage, .monitor]) }
+                    Section(preferences.text("Tools")) { rows([.capture, .text, .plugins]) }
+                    Section(preferences.text("This Mac")) { rows([.apps, .storage]) }
+                    Section(preferences.text("Activity")) { rows([.usage, .monitor]) }
                 }
                 .listStyle(.sidebar)
                 .navigationSplitViewColumnWidth(min: 160, ideal: 185, max: 240)
@@ -98,7 +99,8 @@ struct NavewayApplication: App {
                 case nil: ContentUnavailableView("Choose a tool", systemImage: "sidebar.left")
                 }
             }
-            .navigationTitle(selection?.rawValue ?? Brand.name)
+            .navigationTitle(selection.map { preferences.text($0.rawValue) } ?? Brand.name)
+            .environment(\.locale, preferences.locale)
             .frame(minWidth: 680, minHeight: 430)
             .onOpenURL(perform: openTranslationLink)
             .sheet(isPresented: $editingShortcut) {
@@ -108,6 +110,7 @@ struct NavewayApplication: App {
                 reminders.start()
             }
             .onAppear {
+                preferences.applyAppearance()
                 monitor.reconcile()
                 monitor.projection.restore()
                 codexMetrics.start()
@@ -118,50 +121,53 @@ struct NavewayApplication: App {
         }
         .defaultSize(width: 860, height: 540)
         .commands {
-            CommandGroup(replacing: .appInfo) { Button("About Naveway") { show("about") } }
-            CommandGroup(after: .appSettings) { Button("Global Shortcuts…") { showShortcutSettings() } }
+            CommandGroup(replacing: .appInfo) { Button(preferences.text("About Naveway")) { show("about") } }
+            CommandGroup(replacing: .appSettings) {
+                Button(preferences.text("Settings…")) { NavewaySettingsWindow.shared.present() }
+                    .keyboardShortcut(",", modifiers: .command)
+            }
+            CommandGroup(after: .appSettings) { Button(preferences.text("Global Shortcuts…")) { showShortcutSettings() } }
         }
 
         if #available(macOS 15.0, *) {
             Window("Naveway Screen Recording", id: "recorder") {
-                RecordingWindow()
+                RecordingWindow().environment(\.locale, preferences.locale)
             }
             .windowResizability(.contentSize)
         }
 
-        Window("Window Set Capture", id: WindowSetCaptureWorkspace.sceneID) { WindowSetCaptureWorkspace() }
+        Window("Window Set Capture", id: WindowSetCaptureWorkspace.sceneID) { WindowSetCaptureWorkspace().environment(\.locale, preferences.locale) }
             .windowResizability(.contentSize)
 
-        Window("Naveway Audio Recording", id: AudioRecordingWorkspace.sceneID) { AudioRecordingWorkspace() }
+        Window("Naveway Audio Recording", id: AudioRecordingWorkspace.sceneID) { AudioRecordingWorkspace().environment(\.locale, preferences.locale) }
             .windowResizability(.contentSize)
 
-        Window("About Naveway", id: "about") { AboutView() }
+        Window("About Naveway", id: "about") { AboutView().environment(\.locale, preferences.locale) }
             .windowResizability(.contentSize)
 
         MenuBarExtra {
             Button(selectionCommandTitle,
                    systemImage: "character.cursor.ibeam", action: translateSelection)
-            Button("Global Shortcuts…", systemImage: "keyboard.badge.ellipsis", action: showShortcutSettings)
-            Button("Open Translation Input", systemImage: "keyboard") { showTextTools() }
-            Button("Translate Clipboard", systemImage: "clipboard", action: translateClipboard)
-            Button("Copy Screen Text…", systemImage: "text.viewfinder", action: copyScreenText)
+            Button(preferences.text("Global Shortcuts…"), systemImage: "keyboard.badge.ellipsis", action: showShortcutSettings)
+            Button(preferences.text("Open Translation Input"), systemImage: "keyboard") { showTextTools() }
+            Button(preferences.text("Translate Clipboard"), systemImage: "clipboard", action: translateClipboard)
+            Button(preferences.text("Copy Screen Text…"), systemImage: "text.viewfinder", action: copyScreenText)
                 .disabled(copyingScreen)
             Divider()
             ForEach(ToolPage.allCases) { page in
-                Button { selection = page; show("workspace") } label: { Label(page.rawValue, systemImage: page.icon) }
+                Button { selection = page; show("workspace") } label: { Label(preferences.text(page.rawValue), systemImage: page.icon) }
             }
             Divider()
             if #available(macOS 15.0, *) {
-                Button("Screen Recording…") { show("recorder") }
+                Button(preferences.text("Screen Recording…")) { show("recorder") }
             }
-            Button("Window Set Capture…") { show(WindowSetCaptureWorkspace.sceneID) }
-            Button("Audio Recording…") { show(AudioRecordingWorkspace.sceneID) }
-            Button("Show Floating Monitor") { monitor.showHUD() }
-            Button(monitor.projection.enabled ? "Hide Projection HUD" : "Show Projection HUD") {
-                monitor.projection.enabled.toggle()
-            }
-            Button("About Naveway") { show("about") }
-            Button("Quit Naveway") { NSApplication.shared.terminate(nil) }.keyboardShortcut("q")
+            Button(preferences.text("Window Set Capture…")) { show(WindowSetCaptureWorkspace.sceneID) }
+            Button(preferences.text("Audio Recording…")) { show(AudioRecordingWorkspace.sceneID) }
+            Button(preferences.text("Show Floating Monitor")) { monitor.showHUD() }
+            Button(preferences.text(monitor.projection.enabled ? "Hide Projection HUD" : "Show Projection HUD")) { monitor.projection.enabled.toggle() }
+            Button(preferences.text("Settings…")) { NavewaySettingsWindow.shared.present() }
+            Button(preferences.text("About Naveway")) { show("about") }
+            Button(preferences.text("Quit Naveway")) { NSApplication.shared.terminate(nil) }.keyboardShortcut("q")
         } label: {
             Image(nsImage: Brand.template("MenuBarTemplate", points: 18))
                 .accessibilityLabel(Brand.name)
@@ -343,7 +349,7 @@ struct NavewayApplication: App {
     }
 
     private func rows(_ pages: [ToolPage]) -> some View {
-        ForEach(pages) { page in Label(page.rawValue, systemImage: page.icon).tag(page) }
+        ForEach(pages) { page in Label(preferences.text(page.rawValue), systemImage: page.icon).tag(page) }
     }
 
     private func show(_ id: String) {
