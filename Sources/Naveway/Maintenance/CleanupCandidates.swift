@@ -147,6 +147,7 @@ struct CleanupPreview: View {
     }
 
     let scope: Scope
+    @ViewState private var showingNativeBrowserManager = false
     @Environment(\.dismiss) private var dismiss
     @ViewState private var protectedInstallations: [URL] = []
     @ViewState private var candidates: [CleanupCandidate] = []
@@ -172,6 +173,8 @@ struct CleanupPreview: View {
                 Text("Review browser caches by profile. Quit each browser whose files you select.")
             case .browserPrivacy:
                 Text("Review history, cookies, saved tabs and site storage by profile. Removing site storage can erase offline work. Quit each selected browser before moving its data.")
+                Button("Manage Download Records, Passwords & Autofill…") { showingNativeBrowserManager = true }
+                Text("For downloads alone, use the browser’s Downloads manager. Moving a combined History database affects browsing and download records.").font(.caption).foregroundStyle(.secondary)
             case .launchAgents:
                 Text("Preview per-user LaunchAgent files. Use System Settings to manage login items.")
                 Button("Open Login Items Settings") {
@@ -220,6 +223,7 @@ struct CleanupPreview: View {
         }
         .padding(24)
         .frame(minWidth: 610, minHeight: 350)
+        .sheet(isPresented: $showingNativeBrowserManager) { BrowserPrivacyManager() }
         .onAppear(perform: load)
         .confirmationDialog("Move \(selectedItems.count) selected items to Trash?", isPresented: $confirming) {
             Button("Move Selected to Trash", role: .destructive, action: trashSelection)

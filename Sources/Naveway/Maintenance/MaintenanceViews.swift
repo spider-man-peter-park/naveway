@@ -241,6 +241,7 @@ struct StorageView: View {
 
 struct AppsView: View {
     @ViewState private var specialReview = false
+    @ViewState private var showingBrowserManager = false
     @ViewState private var showingClassifiedJunk = false
     @ViewState private var showingOrphanedData = false
     @ViewState private var showingAppLanguages = false
@@ -285,6 +286,7 @@ struct AppsView: View {
                         identifierPrompt = true
                     }
                     Button("Browser Caches") { cleanup = .browser }
+                    Button("Download Records, Passwords & Autofill…") { showingBrowserManager = true }
                     Button("Browser Privacy Data") { cleanup = .browserPrivacy }
                     Button("Application Languages…") { showingAppLanguages = true }
                     Button("Startup Items…") { cleanup = .launchAgents }
@@ -329,6 +331,7 @@ struct AppsView: View {
             Text("Use a bundle with a valid identifier other than Naveway’s.")
         }
         .sheet(isPresented: $specialReview) { SpecialStorageReview() }
+        .sheet(isPresented: $showingBrowserManager) { BrowserPrivacyManager() }
         .sheet(isPresented: $showingClassifiedJunk) { ClassifiedJunkView() }
         .sheet(isPresented: $showingAppLanguages) { AppLanguagesView() }
         .sheet(isPresented: $showingOrphanedData) { OrphanedAppDataView() }

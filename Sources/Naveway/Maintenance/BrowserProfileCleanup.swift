@@ -1,7 +1,7 @@
 import Foundation
 
 enum BrowserProfileCleanup {
-    private struct ChromiumFamily {
+    struct ChromiumFamily {
         let name: String
         let profilePath: String
         let bundleID: String
@@ -72,14 +72,14 @@ enum BrowserProfileCleanup {
         return chromium + firefox
     }
 
-    private static func chromiumProfileName(_ name: String) -> Bool {
+    static func chromiumProfileName(_ name: String) -> Bool {
         if name == "Default" { return true }
         guard name.hasPrefix("Profile ") else { return false }
         let suffix = name.dropFirst("Profile ".count)
         return !suffix.isEmpty && suffix.utf8.allSatisfy { (48...57).contains($0) }
     }
 
-    private static func directoryNames(in root: URL, include: (String) -> Bool = { _ in true }) -> [String] {
+    static func directoryNames(in root: URL, include: (String) -> Bool = { _ in true }) -> [String] {
         let root = root.standardizedFileURL
         guard root.resolvingSymlinksInPath().path == root.path,
               let urls = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil,
