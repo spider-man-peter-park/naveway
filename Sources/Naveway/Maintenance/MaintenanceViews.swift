@@ -86,6 +86,7 @@ struct ItemActions: View {
 }
 
 struct StorageView: View {
+    @ViewState private var showingDiskMap = false
     @ViewState private var showingMediaMigration = false
     @ViewState private var similarPhotos = false
     @ViewState private var duplicateMode = false
@@ -107,6 +108,7 @@ struct StorageView: View {
                         scanID += 1
                     }
                 }
+                Button("Disk Map…", systemImage: "rectangle.3.group") { showingDiskMap = true }
                 Button("Media Migration…", systemImage: "externaldrive") { showingMediaMigration = true }
                 if root != nil {
                     Button("Rescan", systemImage: "arrow.clockwise") { scanID += 1 }
@@ -176,6 +178,12 @@ struct StorageView: View {
             }
         }
         .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .sheet(isPresented: $showingDiskMap) {
+            VStack(alignment: .trailing) {
+                DiskMapWorkspace()
+                Button("Done") { showingDiskMap = false }.keyboardShortcut(.cancelAction)
+            }.padding().frame(minWidth: 640, minHeight: 460)
+        }
         .sheet(isPresented: $showingMediaMigration) {
             MediaMigrationWorkspace()
         }
