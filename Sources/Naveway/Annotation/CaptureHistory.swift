@@ -34,7 +34,7 @@ actor CaptureHistory {
                 let values = try url.resourceValues(forKeys: Set(keys))
                 guard values.isRegularFile == true, values.isSymbolicLink != true,
                       let date = values.creationDate, let size = values.fileSize else { return nil }
-                return CaptureHistoryEntry(url: url, created: date, bytes: size)
+                return CaptureHistoryEntry(url: directory.appendingPathComponent(url.lastPathComponent), created: date, bytes: size)
             }
             .sorted { ($0.created, $0.url.lastPathComponent) > ($1.created, $1.url.lastPathComponent) }
     }
