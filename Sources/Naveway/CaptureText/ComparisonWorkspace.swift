@@ -39,12 +39,14 @@ enum BuiltInComparisonServices {
 @available(macOS 15.0, *)
 struct ComparisonWorkspace: View {
     let text: String
-    var loadExternalServices: () async throws -> [TranslationComparisonService] = { [] }
+    var loadExternalServices: () async throws -> [TranslationComparisonService] = { try await BobWorkflowServices.translationAdapters() }
     @Environment(\.dismiss) private var dismiss
     @ViewState private var external: [TranslationComparisonService] = []
     @ViewState private var source: TranslationLanguage?
     @ViewState private var target = TranslationLanguage.english
-    @ViewState private var selected: Set<String> = [BuiltInComparisonServices.identity(for: .apple).id]
+    @AppStorage("translation.compare.serviceOrder") private var savedOrder = Data()
+    @ViewState private var serviceRevision = 0
+    @ViewState private var appleResult = ComparisonAppleResult()
     @ViewState private var configuration: TranslationSession.Configuration?
     @ViewState private var active: Comparison?
     @ViewState private var displayed: Comparison?
@@ -57,13 +59,22 @@ struct ComparisonWorkspace: View {
         let builtIn: [TranslationProvider]
         let external: [TranslationComparisonService]
 
-        var identities: [TranslationComparisonService.Identity] {
-            builtIn.map(BuiltInComparisonServices.identity(for:)) + external.map(\.identity)
-        }
+        let identities: [TranslationComparisonService.Identity]
     }
 
     private var serviceList: [TranslationComparisonService.Identity] {
         TranslationProvider.allCases.map(BuiltInComparisonServices.identity(for:)) + external.map(\.identity)
+    }
+
+    private var preferences: ComparisonPreferences {
+        ComparisonPreferences(data: savedOrder, fallback: BuiltInComparisonServices.identity(for: .apple).id)
+    }
+
+    private var selected: [String] { preferences.selected(available: serviceList.map(\.id)) }
+
+    private var orderedList: [TranslationComparisonService.Identity] {
+        let byID = Dictionary(uniqueKeysWithValues: serviceList.map { ($0.id, $0) })
+        return selected.compactMap { byID[$0] } + serviceList.filter { !selected.contains($0.id) }
     }
 
     var body: some View {
@@ -84,11 +95,22 @@ struct ComparisonWorkspace: View {
             HSplitView {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Services · \(selected.count) / \(TranslationComparisonSelection.limit)").font(.headline)
-                    List(serviceList, id: \.id) { service in
-                        Toggle(service.title, isOn: selection(for: service.id))
-                            .toggleStyle(.checkbox)
-                            .disabled(active != nil || selected.count >= TranslationComparisonSelection.limit
-                                      && !selected.contains(service.id))
+                    List(orderedList, id: \.id) { service in
+                        HStack {
+                            Toggle(service.title, isOn: selection(for: service.id))
+                                .toggleStyle(.checkbox)
+                                .disabled(selected.count >= TranslationComparisonSelection.limit && !selected.contains(service.id))
+                            if selected.contains(service.id) {
+                                Spacer()
+                                Button("Move Up", systemImage: "chevron.up") { move(service.id, by: -1) }
+                                    .labelStyle(.iconOnly).disabled(selected.first == service.id)
+                                Button("Move Down", systemImage: "chevron.down") { move(service.id, by: 1) }
+                                    .labelStyle(.iconOnly).disabled(selected.last == service.id)
+                            }
+                        }
+                        .labelStyle(.automatic)
+                        .buttonStyle(.borderless)
+                        .disabled(active != nil)
                     }
                 }
                 .frame(minWidth: 180, idealWidth: 210)
@@ -110,7 +132,7 @@ struct ComparisonWorkspace: View {
         }
         .padding(24)
         .frame(minWidth: 700, minHeight: 470)
-        .task {
+        .task(id: serviceRevision) {
             do {
                 let loaded = try await loadExternalServices()
                 guard !Task.isCancelled else { return }
@@ -121,26 +143,45 @@ struct ComparisonWorkspace: View {
                 message = error.localizedDescription
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: BobPluginStore.didChange).receive(on: RunLoop.main)) { _ in
+            invalidate()
+            serviceRevision += 1
+        }
         .translationTask(configuration) { [active] session in
             guard let comparison = active, comparison.builtIn.contains(.apple) else { return }
-            await perform(comparison) { request in
+            let request = comparison.request
+            do {
                 let response = try await session.translate(request.text)
-                return TranslationComparisonPayload(text: response.targetText,
-                                                    detectedSourceLanguage: response.sourceLanguage.minimalIdentifier)
-            }
+                let payload = TranslationComparisonPayload(text: response.targetText, detectedSourceLanguage: response.sourceLanguage.minimalIdentifier)
+                appleResult.complete(request.id, with: .success(payload))
+            } catch { appleResult.complete(request.id, with: .failure(error)) }
         }
+        .onChange(of: text) { invalidate() }
+        .onChange(of: source) { invalidate() }
+        .onChange(of: target) { invalidate() }
+        .onChange(of: selected) { invalidate() }
         .onDisappear { cancel() }
     }
 
     private func selection(for id: String) -> Binding<Bool> {
         Binding(get: { selected.contains(id) }, set: { enabled in
-            if enabled {
-                guard selected.count < TranslationComparisonSelection.limit else { return }
-                selected.insert(id)
-            } else {
-                selected.remove(id)
-            }
+            var updated = preferences
+            updated.set(id, enabled: enabled, available: serviceList.map(\.id))
+            savedOrder = updated.data
         })
+    }
+
+    private func move(_ id: String, by distance: Int) {
+        var updated = preferences
+        updated.move(id, by: distance, available: serviceList.map(\.id))
+        savedOrder = updated.data
+    }
+
+    private func invalidate() {
+        cancel()
+        displayed = nil
+        results = [:]
+        message = nil
     }
 
     private func resultsView(_ comparison: Comparison) -> some View {
@@ -200,13 +241,15 @@ struct ComparisonWorkspace: View {
         let comparison = Comparison(
             request: request,
             builtIn: TranslationProvider.allCases.filter { selected.contains(BuiltInComparisonServices.identity(for: $0).id) },
-            external: external.filter { selected.contains($0.identity.id) }
+            external: external.filter { selected.contains($0.identity.id) },
+            identities: orderedList.filter { selected.contains($0.id) }
         )
         results = [:]
         message = nil
         displayed = comparison
         active = comparison
         if comparison.builtIn.contains(.apple) {
+            appleResult.prepare(request.id)
             let sourceLanguage = source.map { Locale.Language(identifier: $0.rawValue) }
             let targetLanguage = Locale.Language(identifier: target.rawValue)
             if configuration?.source == sourceLanguage, configuration?.target == targetLanguage {
@@ -214,8 +257,10 @@ struct ComparisonWorkspace: View {
             } else {
                 configuration = TranslationSession.Configuration(source: sourceLanguage, target: targetLanguage)
             }
-        } else {
-            operation = Task { await perform(comparison, apple: nil) }
+        }
+        let gate = appleResult
+        operation = Task {
+            await perform(comparison) { request in try await gate.value(for: request.id) }
         }
     }
 
@@ -224,10 +269,12 @@ struct ComparisonWorkspace: View {
         do {
             let adapters = comparison.builtIn.compactMap { BuiltInComparisonServices.adapter(for: $0, apple: apple) }
                 + comparison.external
-            let selection = try TranslationComparisonSelection(adapters)
+            let byID = Dictionary(uniqueKeysWithValues: adapters.map { ($0.identity.id, $0) })
+            let selection = try TranslationComparisonSelection(comparison.identities.compactMap { byID[$0.id] })
             _ = await TranslationComparison.run(comparison.request, using: selection) { result in
                 await MainActor.run {
-                    guard active?.request.id == result.request.id else { return }
+                    guard active?.request.id == result.request.id, text == result.request.text,
+                          source?.rawValue == result.request.sourceLanguage, target.rawValue == result.request.targetLanguage else { return }
                     results[result.id] = result
                 }
             }
@@ -252,6 +299,7 @@ struct ComparisonWorkspace: View {
             results[service.id] = .init(service: service, request: active.request, outcome: .cancelled)
         }
         self.active = nil
+        appleResult.cancel(active.request.id)
         operation?.cancel()
         operation = nil
         configuration = nil
