@@ -62,6 +62,45 @@ enum ScrollStitch {
         return result
     }
 
+    static func panoramaOffset(previous: CGImage, next: CGImage) throws -> PanoramaOffset? {
+        guard previous.width == next.width, previous.height == next.height else { throw StitchError.size }
+        let old = try Raster(previous)
+        let new = try Raster(next)
+        let zero = PanoramaOffset(x: 0, y: 0)
+        if try old.matches(new, offset: zero) { return nil }
+        guard old.width >= 24, old.height >= 24 else { throw StitchError.size }
+
+        let radius = 3
+        let anchors = new.anchors(radius: radius)
+        guard !anchors.isEmpty else { throw StitchError.overlap }
+        var candidates: [PanoramaOffset: Int] = [:]
+        let minOverlapX = max(12, old.width / 4)
+        let minOverlapY = max(12, old.height / 4)
+        for y in radius..<(old.height - radius) {
+            if y.isMultiple(of: 16) { try Task.checkCancellation() }
+            for x in radius..<(old.width - radius) {
+                guard let group = anchors[old.pixel(x, y)] else { continue }
+                let signature = old.signature(x: x, y: y, radius: radius)
+                for anchor in group where signature == anchor.signature {
+                    let offset = PanoramaOffset(x: x - anchor.x, y: y - anchor.y)
+                    guard offset != zero, old.width - abs(offset.x) >= minOverlapX,
+                          old.height - abs(offset.y) >= minOverlapY else { continue }
+                    candidates[offset, default: 0] += 1
+                }
+                guard candidates.count <= 2_048 else { throw StitchError.overlap }
+            }
+        }
+
+        var match: PanoramaOffset?
+        for (offset, votes) in candidates where votes >= 2 {
+            guard try old.matches(new, offset: offset) else { continue }
+            guard match == nil else { throw StitchError.overlap }
+            match = offset
+        }
+        guard let match else { throw StitchError.overlap }
+        return match
+    }
+
     static func validateFrame(width: Int, height: Int) throws {
         guard width > 0, height > 0, width <= 30_000, height <= 30_000, width <= 50_000_000 / height else {
             throw StitchError.limit
@@ -106,23 +145,62 @@ enum ScrollStitch {
         }
 
         func matchesOverlap(_ next: Raster, length: Int, direction: ScrollDirection) throws -> Bool {
-            let columns = direction == .down ? width : length
-            let rows = direction == .down ? length : height
-            let startX = direction == .right ? width - length : 0
-            let startY = direction == .down ? height - length : 0
+            let offset = PanoramaOffset(x: direction == .right ? width - length : 0,
+                                        y: direction == .down ? height - length : 0)
+            return try matches(next, offset: offset)
+        }
+
+        func matches(_ next: Raster, offset: PanoramaOffset) throws -> Bool {
+            let columns = width - abs(offset.x)
+            let rows = height - abs(offset.y)
+            let oldX = max(0, offset.x)
+            let oldY = max(0, offset.y)
+            let newX = max(0, -offset.x)
+            let newY = max(0, -offset.y)
             for block in Swift.stride(from: 0, to: rows, by: 64) {
                 try Task.checkCancellation()
                 for row in block..<min(block + 64, rows) {
-                    let oldRow = data + (startY + row) * context.bytesPerRow + startX * 4
-                    let newRow = next.data + row * next.context.bytesPerRow
+                    let oldRow = data + (oldY + row) * context.bytesPerRow + oldX * 4
+                    let newRow = next.data + (newY + row) * next.context.bytesPerRow + newX * 4
                     guard memcmp(oldRow, newRow, columns * 4) == 0 else { return false }
                 }
             }
             return true
         }
+
+        struct Anchor {
+            let x: Int
+            let y: Int
+            let signature: [UInt32]
+        }
+
+        func pixel(_ x: Int, _ y: Int) -> UInt32 {
+            data.load(fromByteOffset: y * context.bytesPerRow + x * 4, as: UInt32.self)
+        }
+
+        func signature(x: Int, y: Int, radius: Int) -> [UInt32] {
+            [pixel(x - radius, y - radius), pixel(x + radius, y - radius),
+             pixel(x - radius, y + radius), pixel(x + radius, y + radius),
+             pixel(x + radius, y), pixel(x, y + radius)]
+        }
+
+        func anchors(radius: Int) -> [UInt32: [Anchor]] {
+            let stepX = max(1, width / 12)
+            let stepY = max(1, height / 12)
+            var result: [UInt32: [Anchor]] = [:]
+            for y in Swift.stride(from: radius, to: height - radius, by: stepY) {
+                for x in Swift.stride(from: radius, to: width - radius, by: stepX) {
+                    let key = pixel(x, y)
+                    let samples = signature(x: x, y: y, radius: radius)
+                    guard samples.contains(where: { $0 != key }) else { continue }
+                    result[key, default: []].append(Anchor(x: x, y: y, signature: samples))
+                }
+            }
+            return result
+        }
     }
 
-    private static func bitmap(width: Int, height: Int) -> CGContext? {
+    static func bitmap(width: Int, height: Int) -> CGContext? {
         CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                   space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)

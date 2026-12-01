@@ -8,6 +8,7 @@ struct CleanupCandidate: Identifiable {
     let isDirectory: Bool
     let category: String
     var sidecars: [URL] = []
+    var affectedBrowsers: Set<String> = []
     var id: URL { item.id }
 
     static func appData(bundleID: String, home: URL) -> [Self] {
@@ -29,28 +30,32 @@ struct CleanupCandidate: Identifiable {
     }
 
     static func browserCaches(home: URL) -> [Self] {
-        candidates(in: home, specs: [
+        let safari = candidates(in: home, specs: [
             ("Library/Caches", "com.apple.Safari", "Safari Cache", true),
-            ("Library/Caches/Google/Chrome/Default", "Cache", "Chrome Default Cache", true),
-            ("Library/Caches/Google/Chrome/Default", "Code Cache", "Chrome Default Code Cache", true)
-        ])
+            ("Library/Containers/com.apple.Safari/Data/Library/Caches", "com.apple.Safari", "Safari Container Cache", true)
+        ]).map { candidate in
+            var result = candidate
+            result.affectedBrowsers = ["com.apple.Safari"]
+            return result
+        }
+        return safari + BrowserProfileCleanup.candidates(home: home, caches: true)
     }
 
     static func browserPrivacyData(home: URL) -> [Self] {
-        let items = candidates(in: home, specs: [
+        let safari = candidates(in: home, specs: [
             ("Library/Safari", "History.db", "Safari Local History", false),
-            ("Library/Containers/com.apple.Safari/Data/Library/Cookies", "Cookies.binarycookies", "Safari Cookies", false),
-            ("Library/Application Support/Google/Chrome/Default", "History", "Chrome Default Local History", false),
-            ("Library/Application Support/Google/Chrome/Default", "Cookies", "Chrome Default Cookies", false),
-            ("Library/Application Support/Google/Chrome/Default/Network", "Cookies", "Chrome Default Network Cookies", false)
-        ])
-        return items.map { item in
-            var copy = item
-            copy.sidecars = ["-wal", "-shm", "-journal"].map {
-                URL(fileURLWithPath: item.item.url.path + $0)
-            }
-            return copy
+            ("Library/Containers/com.apple.Safari/Data/Library/Cookies", "Cookies.binarycookies", "Safari Cookies", false)
+        ]).map { candidate in
+            var result = candidate
+            result.sidecars = databaseSidecars(candidate.item.url)
+            result.affectedBrowsers = ["com.apple.Safari"]
+            return result
         }
+        return safari + BrowserProfileCleanup.candidates(home: home, caches: false)
+    }
+
+    static func databaseSidecars(_ url: URL) -> [URL] {
+        ["-wal", "-shm", "-journal"].map { URL(fileURLWithPath: url.path + $0) }
     }
 
     func verifyReady() throws {
@@ -163,9 +168,9 @@ struct CleanupPreview: View {
                     }
                 }
             case .browser:
-                Text("Caches for Safari and Chrome’s default profile. Quit both browsers before cleanup.")
+                Text("Review browser caches by profile. Quit each browser whose files you select.")
             case .browserPrivacy:
-                Text("These files can contain browsing history or sign-in cookies. Quit Safari and Chrome, then review each exact path. Websites may ask you to sign in again.")
+                Text("Review local history and cookies by browser profile. Quit each browser whose files you select. Websites may ask you to sign in again.")
             case .launchAgents:
                 Text("Preview per-user LaunchAgent files. Use System Settings to manage login items.")
                 Button("Open Login Items Settings") {
@@ -198,7 +203,7 @@ struct CleanupPreview: View {
                         ItemActions(item: candidate.item, root: candidate.root, isApp: false,
                                     canTrash: canTrash, isDirectory: candidate.isDirectory,
                                     beforeTrash: {
-                                        try requireTrashAllowed()
+                                        try requireTrashAllowed(for: candidate)
                                         try candidate.verifyReady()
                                     }, onChange: load)
                     }
@@ -239,7 +244,7 @@ struct CleanupPreview: View {
         )
     }
 
-    private func requireTrashAllowed() throws {
+    private func requireTrashAllowed(for candidate: CleanupCandidate) throws {
         guard relatedInstallations().isEmpty else {
             throw CocoaError(.fileWriteNoPermission, userInfo: [
                 NSLocalizedDescriptionKey: "The application’s data is shared with another installation."
@@ -248,12 +253,16 @@ struct CleanupPreview: View {
         let bundleIDs: Set<String>
         switch scope {
         case let .app(_, data): bundleIDs = [data.bundleID]
-        case .browser, .browserPrivacy: bundleIDs = ["com.apple.Safari", "com.google.Chrome"]
+        case .browser, .browserPrivacy: bundleIDs = candidate.affectedBrowsers
         case .launchAgents: bundleIDs = []
         }
         guard !NSWorkspace.shared.runningApplications.contains(where: {
             guard let runningID = $0.bundleIdentifier else { return false }
-            return bundleIDs.contains { $0.caseInsensitiveCompare(runningID) == .orderedSame }
+            let normalized = runningID.lowercased()
+            return bundleIDs.contains { id in
+                let base = id.lowercased()
+                return normalized == base || normalized == base + ".helper" || normalized.hasPrefix(base + ".helper.")
+            }
         }) else {
             throw CocoaError(.fileWriteNoPermission, userInfo: [
                 NSLocalizedDescriptionKey: "Quit the associated applications before moving their data to Trash."
@@ -264,8 +273,8 @@ struct CleanupPreview: View {
     private func trashSelection() {
         let items = selectedItems
         do {
-            try requireTrashAllowed()
             for candidate in items {
+                try requireTrashAllowed(for: candidate)
                 try candidate.verifyReady()
             }
         } catch {
@@ -278,7 +287,7 @@ struct CleanupPreview: View {
         var failures: [String] = []
         for candidate in items {
             do {
-                try requireTrashAllowed()
+                try requireTrashAllowed(for: candidate)
                 try candidate.verifyReady()
                 try FileManager.default.trashItem(at: candidate.item.url, resultingItemURL: nil)
                 moved += 1

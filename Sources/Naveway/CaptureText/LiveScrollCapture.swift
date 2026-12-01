@@ -2,12 +2,28 @@ import AppKit
 import ScreenCaptureKit
 import SwiftUI
 
+enum LiveScrollMode: String, CaseIterable, Identifiable, Sendable {
+    case down = "Down"
+    case right = "Right"
+    case panorama = "Panorama"
+
+    var id: Self { self }
+
+    var scrollPrompt: String {
+        switch self {
+        case .down: "Scroll down in short steps."
+        case .right: "Scroll right in short steps."
+        case .panorama: "Scroll in any direction in short steps."
+        }
+    }
+}
+
 struct ScrollRegionPicker: View {
     let image: CGImage
-    let onSelect: (CGRect, ScrollDirection) -> Void
+    let onSelect: (CGRect, LiveScrollMode) -> Void
     @Environment(\.dismiss) private var dismiss
     @ViewState private var region: CGRect?
-    @ViewState private var direction: ScrollDirection = .down
+    @ViewState private var mode: LiveScrollMode = .down
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -36,13 +52,13 @@ struct ScrollRegionPicker: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             HStack {
-                Picker("Scroll", selection: $direction) {
-                    ForEach(ScrollDirection.allCases) { Text($0.rawValue).tag($0) }
+                Picker("Scroll", selection: $mode) {
+                    ForEach(LiveScrollMode.allCases) { Text($0.rawValue).tag($0) }
                 }.fixedSize()
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Start Capture") {
-                    if let region { onSelect(region, direction) }
+                    if let region { onSelect(region, mode) }
                 }
                 .disabled((region?.width ?? 0) < 0.025 || (region?.height ?? 0) < 0.025)
                 .keyboardShortcut(.defaultAction)
@@ -61,7 +77,7 @@ private final class LiveScrollControls: NSObject, NSWindowDelegate {
     private let panel: NSPanel
     private let status = NSTextField(labelWithString: "Capturing the first frame…")
 
-    init(direction: ScrollDirection) {
+    init(mode: LiveScrollMode) {
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 105),
                         styleMask: [.titled, .closable, .utilityWindow, .nonactivatingPanel],
                         backing: .buffered, defer: false)
@@ -76,7 +92,7 @@ private final class LiveScrollControls: NSObject, NSWindowDelegate {
             NSButton(title: "Finish", target: self, action: #selector(finish))
         ])
         buttons.spacing = 8
-        let stack = NSStackView(views: [NSTextField(labelWithString: "Scroll \(direction.rawValue.lowercased()) in short steps."), status, buttons])
+        let stack = NSStackView(views: [NSTextField(labelWithString: mode.scrollPrompt), status, buttons])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
@@ -107,7 +123,7 @@ private final class LiveScrollControls: NSObject, NSWindowDelegate {
 
 enum LiveScrollCapture {
     @MainActor
-    static func record(region: CGRect, direction: ScrollDirection) async throws -> (Data, Int, String?)? {
+    static func record(region: CGRect, mode: LiveScrollMode) async throws -> (Data, Int, String?)? {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else {
             throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "The main display is unavailable."])
@@ -130,7 +146,7 @@ enum LiveScrollCapture {
 
         let workspace = NSApp.keyWindow
         workspace?.orderOut(nil)
-        let controls = LiveScrollControls(direction: direction)
+        let controls = LiveScrollControls(mode: mode)
         controls.show()
         defer {
             controls.close()
@@ -142,9 +158,8 @@ enum LiveScrollCapture {
         let deadline = clock.now + .seconds(180)
         try await Task.sleep(for: .milliseconds(350))
         guard controls.result == nil else { return nil }
-        var previous = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-        try ScrollStitch.validateFrame(width: previous.width, height: previous.height)
-        var combined = previous
+        let first = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        var assembler = try ScrollAssembler(first, mode: mode)
         var warning: String?
         var frames = 1
         controls.update(frames)
@@ -153,17 +168,24 @@ enum LiveScrollCapture {
             try await Task.sleep(for: .milliseconds(450))
             guard controls.result == nil else { break }
             let next = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-            let last = previous
-            let existing = combined
+            let existing = assembler
             do {
-                let stitched = try await Task.detached(priority: .userInitiated) {
-                    try ScrollStitch.append(combined: existing, previous: last, next: next, direction: direction)
-                }.value
-                combined = stitched
-                previous = next
-                frames += 1
-                warning = nil
-                controls.update(frames)
+                let work = Task.detached(priority: .userInitiated) {
+                    var updated = existing
+                    let added = try updated.append(next)
+                    return (updated, added)
+                }
+                let (updated, added) = try await withTaskCancellationHandler {
+                    try await work.value
+                } onCancel: {
+                    work.cancel()
+                }
+                if added {
+                    assembler = updated
+                    frames += 1
+                    warning = nil
+                    controls.update(frames)
+                }
             } catch ScrollStitch.StitchError.overlap {
                 warning = "Scroll in smaller steps and retry. Earlier frames are kept."
                 controls.update(frames, warning: warning)
@@ -174,9 +196,44 @@ enum LiveScrollCapture {
         }
 
         guard controls.result != .cancel else { return nil }
-        guard let data = NSBitmapImageRep(cgImage: combined).representation(using: .png, properties: [:]) else {
+        guard let data = NSBitmapImageRep(cgImage: assembler.image).representation(using: .png, properties: [:]) else {
             throw ScrollStitch.StitchError.render
         }
         return (data, frames, warning)
+    }
+}
+
+
+private enum ScrollAssembler: Sendable {
+    case linear(previous: CGImage, combined: CGImage, direction: ScrollDirection)
+    case panorama(PanoramaStitch)
+
+    init(_ first: CGImage, mode: LiveScrollMode) throws {
+        try ScrollStitch.validateFrame(width: first.width, height: first.height)
+        switch mode {
+        case .down: self = .linear(previous: first, combined: first, direction: .down)
+        case .right: self = .linear(previous: first, combined: first, direction: .right)
+        case .panorama: self = .panorama(try PanoramaStitch(first))
+        }
+    }
+
+    var image: CGImage {
+        switch self {
+        case .linear(_, let image, _): image
+        case .panorama(let panorama): panorama.image
+        }
+    }
+
+    mutating func append(_ next: CGImage) throws -> Bool {
+        switch self {
+        case let .linear(previous, combined, direction):
+            let stitched = try ScrollStitch.append(combined: combined, previous: previous, next: next, direction: direction)
+            self = .linear(previous: next, combined: stitched, direction: direction)
+            return true
+        case .panorama(var panorama):
+            let added = try panorama.append(next)
+            self = .panorama(panorama)
+            return added
+        }
     }
 }

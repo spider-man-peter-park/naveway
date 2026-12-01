@@ -86,6 +86,7 @@ struct ItemActions: View {
 }
 
 struct StorageView: View {
+    @ViewState private var showingMediaMigration = false
     @ViewState private var similarPhotos = false
     @ViewState private var duplicateMode = false
     @ViewState private var duplicates: DuplicateReport?
@@ -106,6 +107,7 @@ struct StorageView: View {
                         scanID += 1
                     }
                 }
+                Button("Media Migration…", systemImage: "externaldrive") { showingMediaMigration = true }
                 if root != nil {
                     Button("Rescan", systemImage: "arrow.clockwise") { scanID += 1 }
                     Button("Similar Photos…", systemImage: "photo.on.rectangle") { similarPhotos = true }
@@ -174,6 +176,9 @@ struct StorageView: View {
             }
         }
         .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .sheet(isPresented: $showingMediaMigration) {
+            MediaMigrationWorkspace()
+        }
         .sheet(isPresented: $similarPhotos) {
             if let root { SimilarPhotosView(root: root) }
         }

@@ -257,14 +257,14 @@ struct CaptureView: View {
         }
     }
 
-    private func startLiveScroll(_ region: CGRect, direction: ScrollDirection) {
+    private func startLiveScroll(_ region: CGRect, direction: LiveScrollMode) {
         busy = true
         message = ""
         Task {
             defer { busy = false }
             do {
                 try await Task.sleep(for: .milliseconds(260))
-                guard let (data, frames, warning) = try await LiveScrollCapture.record(region: region, direction: direction),
+                guard let (data, frames, warning) = try await LiveScrollCapture.record(region: region, mode: direction),
                       let image = NSImage(data: data) else { return }
                 screenshot = data
                 preview = image
