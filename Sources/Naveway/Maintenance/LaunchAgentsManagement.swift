@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import SwiftUI
+import ServiceManagement
 
 struct UserLaunchAgent: Identifiable, Sendable {
     let file: InventoryItem
@@ -37,7 +38,7 @@ struct UserLaunchAgent: Identifiable, Sendable {
 }
 
 struct LaunchAgentReport: Sendable {
-    let agents: [UserLaunchAgent]
+    let entries: [StartupDefinition]
     let skipped: Int
     let protectedLabels: Set<String>
     let overrides: [String: Bool]?
@@ -52,15 +53,13 @@ struct LaunchAgentReport: Sendable {
     }
 
     static func scan(home: URL) -> Self {
-        let candidates = CleanupCandidate.launchAgents(home: home)
-        let agents = candidates.compactMap { try? UserLaunchAgent(candidate: $0) }
-        let knownAgents = agents + LaunchAgentControl.systemAgents()
-        let protectedLabels = Self.sharedLabels(in: knownAgents)
+        let inventory = StartupLocations(home: home).inventory()
+        let protectedLabels = Self.sharedLabels(in: inventory.items.map(\.agent))
         do {
-            return Self(agents: agents, skipped: candidates.count - agents.count, protectedLabels: protectedLabels,
+            return Self(entries: inventory.items, skipped: inventory.skipped, protectedLabels: protectedLabels,
                         overrides: try LaunchAgentControl.readOverrides(), statusError: nil)
         } catch {
-            return Self(agents: agents, skipped: candidates.count - agents.count, protectedLabels: protectedLabels,
+            return Self(entries: inventory.items, skipped: inventory.skipped, protectedLabels: protectedLabels,
                         overrides: nil, statusError: error.localizedDescription)
         }
     }
@@ -78,23 +77,9 @@ enum LaunchAgentControl {
     }
 
     static func setEnabled(_ enabled: Bool, for agent: UserLaunchAgent, home: URL) throws {
-        try agent.file.verify(in: agent.root, directory: false, unchanged: true)
-        let userAgents = CleanupCandidate.launchAgents(home: home)
-            .compactMap { try? UserLaunchAgent(candidate: $0) }
-        let matches = (userAgents + systemAgents()).filter { $0.label == agent.label }
-        guard matches.count == 1, let current = matches.first, current.file == agent.file else {
-            throw CocoaError(.fileWriteNoPermission, userInfo: [
-                NSLocalizedDescriptionKey: "The launch agent changed or shares its label. Refresh the list and review it again."
-            ])
-        }
+        let registration = try BackgroundRegistrationCatalog.read()
+        _ = try StartupLocations(home: home).prepareChange(agent, uid: getuid(), registrations: registration)
         _ = try run([enabled ? "enable" : "disable", "\(domain)/\(agent.label)"])
-    }
-
-    static func systemAgents() -> [UserLaunchAgent] {
-        ["/", "/System"].flatMap { path in
-            CleanupCandidate.launchAgents(home: URL(fileURLWithPath: path, isDirectory: true))
-                .compactMap { try? UserLaunchAgent(candidate: $0) }
-        }
     }
 
     static func parseOverrides(_ output: String) throws -> [String: Bool] {
@@ -154,6 +139,10 @@ enum LaunchAgentControl {
 struct LaunchAgentsManagement: View {
     @Environment(\.dismiss) private var dismiss
     @ViewState private var report: LaunchAgentReport?
+    @ViewState private var location: StartupLocation = .user
+    @ViewState private var registrations: BackgroundRegistrationCatalog?
+    @ViewState private var registrationError: String?
+    @ViewState private var registrationRevision = 0
     @ViewState private var request: Change?
     @ViewState private var working = false
     @ViewState private var message: String?
@@ -173,39 +162,67 @@ struct LaunchAgentsManagement: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("User LaunchAgents").font(.title2.bold())
-            Text("Changes set permission to start at login. Running processes keep their current state.")
-            if let report {
-                List(report.agents) { agent in
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(agent.label)
-                            Text(agent.file.url.path).font(.caption).textSelection(.enabled)
-                        }
-                        Spacer()
-                        if report.sharedLabel(agent) {
-                            Text("Shared label").foregroundStyle(.secondary)
-                        } else if let enabled = report.enabled(agent) {
-                            Button(enabled ? "Disallow at Login…" : "Allow at Login…") {
-                                request = Change(agent: agent, enabled: !enabled)
+            Text("Startup Items").font(.title2.bold())
+            Picker("Location", selection: $location) {
+                ForEach(StartupLocation.allCases) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.segmented)
+            if location == .registered {
+                if let registrations {
+                    if registrations.items.isEmpty { Text("No background registrations were reported for your account.") }
+                    else {
+                        List(registrations.items) { item in
+                            VStack(alignment: .leading) {
+                                Text(item.name)
+                                Text(item.identifier + " · " + item.type).font(.caption).textSelection(.enabled)
+                                Text(item.disposition).font(.caption).foregroundStyle(.secondary)
                             }
-                            .disabled(working)
+                        }
+                    }
+                } else if let registrationError {
+                    Text(registrationError).foregroundStyle(.secondary)
+                } else { ProgressView("Reading your macOS background registrations…") }
+            } else if let report {
+                Text(location == .user ? "Changes affect future starts in your login session." :
+                     "These definitions are shared or system-owned. Review login and managed background permissions in System Settings.")
+                    .font(.callout).foregroundStyle(.secondary)
+                let visible = report.entries.filter { $0.location == location }
+                if visible.isEmpty { ContentUnavailableView("No readable definitions in this location", systemImage: "list.bullet") }
+                else {
+                    List(visible) { entry in
+                        let agent = entry.agent
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(agent.label)
+                                Text(agent.file.url.path).font(.caption).textSelection(.enabled)
+                            }
+                            Spacer()
+                            if location == .user, !report.sharedLabel(agent),
+                               let registrations, StartupLocations.mayChange(entry, uid: getuid(), registrations: registrations),
+                               let enabled = report.enabled(agent) {
+                                Button(enabled ? "Disallow at Login…" : "Allow at Login…") {
+                                    request = Change(agent: agent, enabled: !enabled)
+                                }.disabled(working)
+                            } else if location == .user, registrations == nil, registrationError == nil {
+                                Text("Checking registration…").font(.caption).foregroundStyle(.secondary)
+                            } else if report.sharedLabel(agent) {
+                                Text("Shared label").foregroundStyle(.secondary)
+                            } else {
+                                Text(entry.systemOwned ? "Apple system" : "View only").foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
-                if report.agents.isEmpty { Text("No readable user LaunchAgents found.") }
-                if report.skipped > 0 { Text("\(report.skipped) configurations could not be previewed.") }
+                if report.skipped > 0 { Text("\(report.skipped) configurations could not be previewed.").foregroundStyle(.secondary) }
                 if let error = report.statusError { Text(error).foregroundStyle(.secondary) }
+                if location == .user, let registrationError { Text(registrationError).font(.caption).foregroundStyle(.secondary) }
             } else {
-                ProgressView("Reading user LaunchAgents…")
+                ProgressView("Reading startup definitions…")
             }
             if let message { Text(message).foregroundStyle(.secondary) }
             HStack {
-                Button("Refresh") { Task { await refresh() } }.disabled(working)
+                Button("Refresh") { registrationRevision += 1; Task { await refresh() } }.disabled(working)
                 Button("Open Login Items Settings") {
-                    if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
-                        NSWorkspace.shared.open(url)
-                    }
+                    SMAppService.openSystemSettingsLoginItems()
                 }
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction).disabled(working)
@@ -214,6 +231,14 @@ struct LaunchAgentsManagement: View {
         .padding(24)
         .frame(minWidth: 650, minHeight: 380)
         .task { await refresh() }
+        .task(id: registrationRevision) {
+            registrations = nil; registrationError = nil
+            let read = Task.detached(priority: .utility) { try BackgroundRegistrationCatalog.read() }
+            do {
+                let result = try await withTaskCancellationHandler { try await read.value } onCancel: { read.cancel() }
+                if !Task.isCancelled { registrations = result }
+            } catch { if !Task.isCancelled { registrationError = error.localizedDescription } }
+        }
         .confirmationDialog("Change permission to start at login?", isPresented: confirming, presenting: request) { change in
             Button(change.enabled ? "Allow at Login" : "Disallow at Login") {
                 Task { await apply(change) }

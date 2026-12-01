@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ServiceManagement
 import SwiftUI
 
 struct CleanupCandidate: Identifiable {
@@ -140,7 +141,7 @@ struct CleanupPreview: View {
             case let .app(name, _): "\(name) App Data"
             case .browser: "Browser Cache Preview"
             case .browserPrivacy: "Browser Privacy Data Preview"
-            case .launchAgents: "User LaunchAgents"
+            case .launchAgents: "Startup Items"
             }
         }
     }
@@ -174,9 +175,7 @@ struct CleanupPreview: View {
             case .launchAgents:
                 Text("Preview per-user LaunchAgent files. Use System Settings to manage login items.")
                 Button("Open Login Items Settings") {
-                    if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
-                        NSWorkspace.shared.open(url)
-                    }
+                    SMAppService.openSystemSettingsLoginItems()
                 }
             }
             if candidates.isEmpty {
