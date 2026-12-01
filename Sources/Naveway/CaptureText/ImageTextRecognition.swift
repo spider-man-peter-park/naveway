@@ -64,6 +64,11 @@ enum ImageTextRecognition {
         let orientation = (properties?[kCGImagePropertyOrientation] as? UInt32)
             .flatMap(CGImagePropertyOrientation.init(rawValue:)) ?? .up
 
+        return try recognizePixels(image, orientation: orientation, mode: mode)
+    }
+
+    static func recognizePixels(_ image: CGImage, orientation: CGImagePropertyOrientation = .up, mode: Mode) throws -> String {
+        try Task.checkCancellation()
         let text = VNRecognizeTextRequest()
         text.recognitionLevel = .accurate
         text.automaticallyDetectsLanguage = true

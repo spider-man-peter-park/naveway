@@ -32,6 +32,28 @@ final class NavewayMacServices: NSObject {
         }
     }
 
+    @objc func pinSelectedFiles(_ board: NSPasteboard, userData: String?,
+                                error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        do { try Self.pinFiles(from: board, open: PinLibrary.shared.openFile) }
+        catch let failure { error.pointee = failure.localizedDescription as NSString }
+    }
+
+    static func pinFiles(from board: NSPasteboard, open: (URL) throws -> Void) throws {
+        let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        guard !urls.isEmpty, urls.count <= 16, urls.allSatisfy(\.isFileURL) else {
+            throw NSError(domain: "Naveway.Pins", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                "Select between 1 and 16 images, movies or plain text files in Finder."])
+        }
+        var failures: [String] = []
+        for url in urls {
+            do { try open(url) }
+            catch { failures.append(url.lastPathComponent + " — " + error.localizedDescription) }
+        }
+        if !failures.isEmpty {
+            throw NSError(domain: "Naveway.Pins", code: 2, userInfo: [NSLocalizedDescriptionKey: failures.joined(separator: "\n")])
+        }
+    }
+
     func perform(_ request: NavewayScriptRequest) async throws -> String {
         let action = request.body.action
         if request.path == .ocr {

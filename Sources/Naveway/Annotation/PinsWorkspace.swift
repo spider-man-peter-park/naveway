@@ -53,9 +53,8 @@ private struct PinRow: View {
             Spacer()
             Menu {
                 if case .image = pin.media {
-                    Button("Rotate Right") { pin.rotate() }
-                    Button("Flip Horizontally") { pin.flipped.toggle() }
-                }
+                    PinImageActions(pin: pin)
+                } else { Toggle("Window Shadow", isOn: Binding(get: { pin.shadow }, set: pin.setShadow)) }
                 Menu("Opacity") {
                     ForEach([1.0, 0.75, 0.5, 0.25], id: \.self) { value in
                         Button("\(Int(value * 100))%") { pin.setOpacity(value) }
