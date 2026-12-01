@@ -20,7 +20,7 @@ struct AnnotationStyleControls: View {
                 Text("Brightness")
                 Slider(value: $style.brightness, in: 0.3...1.7, step: 0.1)
                     .accessibilityLabel("Highlight brightness").frame(maxWidth: 140)
-                Text(style.brightness.formatted(.percent.precision(.fractionLength(0))))
+                Text(Double(style.brightness).formatted(.percent.precision(.fractionLength(0))))
                     .monospacedDigit()
             }
         case .mosaic:
