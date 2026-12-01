@@ -217,6 +217,10 @@ struct LaunchAgentsManagement: View {
                                 Text(item.name)
                                 Text(item.identifier + " · " + item.type).font(.caption).textSelection(.enabled)
                                 Text(item.disposition).font(.caption).foregroundStyle(.secondary)
+                                if item.missingLocalTarget {
+                                    Label("The registered local target is missing. Review this item in Login Items settings.", systemImage: "exclamationmark.triangle")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
                             }
                         }
                     }

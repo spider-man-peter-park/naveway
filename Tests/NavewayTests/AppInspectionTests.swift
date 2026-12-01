@@ -32,6 +32,26 @@ struct AppInspectionTests {
         #expect(report.items.first { $0.agent.label == "relative" }?.agent.executableIssue == nil)
     }
 
+    @Test func checksOnlyLocalTargetsOfTheCurrentAccount() throws {
+        let root = try fixtureRoot(), fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let existing = root.appendingPathComponent("exists.app")
+        try fm.createDirectory(at: existing, withIntermediateDirectories: false)
+        var parser = BackgroundRegistrationCatalog.Parser(uid: 501, allowedTargetRoots: [root])
+        for (id, target) in [("exists", existing.absoluteString), ("missing", root.appendingPathComponent("gone.app").absoluteString),
+                             ("remote", "file://foreignserver/path/file.app"), ("outside", "/Users/other-account/unknown")] {
+            for line in ["Records for UID 501 : USER", "UUID: " + id, "Identifier: " + id, "URL: " + target] {
+                parser.accept(line)
+            }
+        }
+        for line in ["Records for UID 502 : OTHER", "UUID: OTHER", "Identifier: private", "URL: " + existing.path] {
+            parser.accept(line)
+        }
+        let catalog = try parser.finish()
+        #expect(catalog.items.count == 4)
+        #expect(catalog.items.filter(\.missingLocalTarget).map(\.identifier) == ["missing"])
+    }
+
     @Test func browsingSignedAppResourcesPreservesSignatureAndSkipsAliases() throws {
         let root = try fixtureRoot(), fm = FileManager.default
         defer { try? fm.removeItem(at: root) }

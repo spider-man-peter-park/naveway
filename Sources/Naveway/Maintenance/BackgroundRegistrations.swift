@@ -7,6 +7,7 @@ struct RegisteredBackgroundItem: Identifiable, Equatable, Sendable {
     let identifier: String
     let type: String
     let disposition: String
+    let missingLocalTarget: Bool
 }
 
 struct BackgroundRegistrationCatalog: Sendable {
@@ -35,6 +36,7 @@ struct BackgroundRegistrationCatalog: Sendable {
     // discard other users' names, paths and identifiers without retaining a dump.
     struct Parser {
         let uid: uid_t
+        let allowedTargetRoots: [URL]
         private var section: Int?
         private var recognized = false
         private var policyPresent = false
@@ -45,7 +47,10 @@ struct BackgroundRegistrationCatalog: Sendable {
         private var overflowed = false
         private var inEmbeddedList = false
 
-        init(uid: uid_t) { self.uid = uid }
+        init(uid: uid_t, allowedTargetRoots: [URL] = []) {
+            self.uid = uid
+            self.allowedTargetRoots = allowedTargetRoots.map { $0.standardizedFileURL }
+        }
         mutating func accept(_ line: String) {
             let s = line.trimmingCharacters(in: .whitespacesAndNewlines)
             let lower = s.lowercased()
@@ -84,7 +89,7 @@ struct BackgroundRegistrationCatalog: Sendable {
             if key == "uuid" { finishItem() }
             // Global records supply only identifier collisions. No global names or paths reach the UI.
             guard section == Int(uid) || key == "identifier" || key == "uuid" else { return }
-            if ["uuid","name","identifier","type","disposition"].contains(key), !value.isEmpty, value.utf8.count <= 512 {
+            if ["uuid","name","identifier","type","disposition","url","executable path"].contains(key), !value.isEmpty, value.utf8.count <= 512 {
                 fields[key] = value
             }
         }
@@ -104,7 +109,27 @@ struct BackgroundRegistrationCatalog: Sendable {
             guard ids.insert(id).inserted else { return }
             let name = fields["name"].flatMap { $0 == "(null)" ? nil : $0 } ?? identifier
             items.append(.init(id: id, name: name, identifier: identifier,
-                               type: fields["type"] ?? "—", disposition: fields["disposition"] ?? "—"))
+                               type: fields["type"] ?? "—", disposition: fields["disposition"] ?? "—",
+                               missingLocalTarget: hasMissingLocalTarget()))
+        }
+
+        private func hasMissingLocalTarget() -> Bool {
+            ["url", "executable path"].contains { key in
+                guard let value = fields[key] else { return false }
+                let url: URL
+                if value.hasPrefix("/") { url = URL(fileURLWithPath: value) }
+                else if let file = URL(string: value), file.isFileURL,
+                        file.host == nil || file.host == "" || file.host == "localhost",
+                        file.query == nil, file.fragment == nil { url = file }
+                else { return false }
+                let path = url.standardizedFileURL
+                guard path.path == url.path, allowedTargetRoots.contains(where: {
+                    path.pathComponents.starts(with: $0.pathComponents) && path.pathComponents.count > $0.pathComponents.count
+                }), path.resolvingSymlinksInPath().path == path.path else { return false }
+                var info = Darwin.stat()
+                guard lstat(path.path, &info) != 0 else { return false }
+                return errno == ENOENT || errno == ENOTDIR
+            }
         }
 
         mutating func finish() throws -> BackgroundRegistrationCatalog {
@@ -132,7 +157,10 @@ struct BackgroundRegistrationCatalog: Sendable {
         }
         let deadline = ProcessInfo.processInfo.systemUptime + 7
         let descriptor = pipe.fileHandleForReading.fileDescriptor
-        var parser = Parser(uid: getuid())
+        let localRoots = [FileManager.default.homeDirectoryForCurrentUser, URL(fileURLWithPath: "/Applications"),
+                          URL(fileURLWithPath: "/Library"), URL(fileURLWithPath: "/System/Applications"),
+                          URL(fileURLWithPath: "/System/Library")]
+        var parser = Parser(uid: getuid(), allowedTargetRoots: localRoots)
         var pending = Data(), buffer = [UInt8](repeating: 0, count: 8192), total = 0
         var eof = false
         while !eof || process.isRunning {
