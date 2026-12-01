@@ -112,6 +112,11 @@ final class BobPluginHTTP {
             completionHandler(nil)
         }
 
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            completionHandler(.allow)
+        }
+
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive bytes: Data) {
             guard !bytes.isEmpty else { return }
             condition.lock()
