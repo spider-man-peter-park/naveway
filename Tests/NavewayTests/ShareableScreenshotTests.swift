@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 struct ShareableScreenshotTests {
     @Test func systemShareProviderDeliversTheOriginalPNG() async throws {
         let pixels = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2,
-            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, colorSpaceName: .deviceRGB,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
             bytesPerRow: 0, bitsPerPixel: 0))
         let png = try #require(pixels.representation(using: .png, properties: [:]))
         let provider = NSItemProvider()
