@@ -43,6 +43,7 @@ struct BackgroundRegistrationCatalog: Sendable {
         private var ids: Set<String> = []
         private var labels: Set<String> = []
         private var overflowed = false
+        private var inEmbeddedList = false
 
         init(uid: uid_t) { self.uid = uid }
         mutating func accept(_ line: String) {
@@ -50,13 +51,14 @@ struct BackgroundRegistrationCatalog: Sendable {
             let lower = s.lowercased()
             if let prefix = ["records for uid", "items for uid"].first(where: { lower.hasPrefix($0) }) {
                 finishItem()
+                inEmbeddedList = false
                 let remainder = s.dropFirst(prefix.count).trimmingCharacters(in: CharacterSet(charactersIn: ": \t"))
                 section = Int(remainder.prefix { $0 == "-" || $0.isNumber })
                 if section == Int(uid) { recognized = true }
                 return
             }
             if section == nil || section == Int(uid) || section == -2,
-               lower.contains("servicemanagement"), lower.contains("payload"), lower.contains("uuid") {
+               lower.filter({ !$0.isWhitespace }).contains("servicemanagement"), lower.contains("payload"), lower.contains("uuid") {
                 let suffix = lower.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).last
                 let value = suffix?.filter { !$0.isWhitespace }
                 if !["0", "(none)", "[]", "()", "none"].contains(value ?? "") { policyPresent = true }
@@ -65,6 +67,20 @@ struct BackgroundRegistrationCatalog: Sendable {
             guard let colon = s.firstIndex(of: ":") else { return }
             let key = s[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             let value = s[s.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if key == "embedded item identifiers" {
+                inEmbeddedList = true
+                return
+            }
+            if key.first == "#", key.count > 1, key.dropFirst().allSatisfy({ $0.isNumber }) {
+                if value.isEmpty {
+                    finishItem()
+                    inEmbeddedList = false
+                } else if inEmbeddedList, value.utf8.count <= 512 {
+                    protect(value)
+                }
+                return
+            }
+            inEmbeddedList = false
             if key == "uuid" { finishItem() }
             // Global records supply only identifier collisions. No global names or paths reach the UI.
             guard section == Int(uid) || key == "identifier" || key == "uuid" else { return }
@@ -73,16 +89,21 @@ struct BackgroundRegistrationCatalog: Sendable {
             }
         }
 
+        private mutating func protect(_ identifier: String) {
+            if labels.count >= 8_000 { overflowed = true; return }
+            labels.insert(identifier.lowercased())
+        }
+
         private mutating func finishItem() {
             defer { fields.removeAll(keepingCapacity: true) }
             guard let identifier = fields["identifier"] else { return }
-            if labels.count >= 8_000 { overflowed = true; return }
-            labels.insert(identifier.lowercased())
+            protect(identifier)
             guard section == Int(uid) else { return }
             let id = fields["uuid"] ?? identifier
             guard items.count < 2_000 else { overflowed = true; return }
             guard ids.insert(id).inserted else { return }
-            items.append(.init(id: id, name: fields["name"] ?? identifier, identifier: identifier,
+            let name = fields["name"].flatMap { $0 == "(null)" ? nil : $0 } ?? identifier
+            items.append(.init(id: id, name: name, identifier: identifier,
                                type: fields["type"] ?? "—", disposition: fields["disposition"] ?? "—"))
         }
 

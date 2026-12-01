@@ -21,6 +21,8 @@ struct StartupLocationsTests {
             UUID: AA
             Name: Never display global identity
             Identifier: 3.org.example.systemhelper
+            Embedded Item Identifiers:
+              #1: 16.org.example.embedded
             Records for UID 501 : CURRENT
             UUID: BB
             Name: Fixture Helper
@@ -35,8 +37,9 @@ struct StartupLocationsTests {
         #expect(catalog.items.map(\.name) == ["Fixture Helper"])
         #expect(catalog.items.first?.type == "agent (0x10)")
         #expect(catalog.items.first?.disposition == "[enabled, allowed]")
-        #expect(catalog.protectedLabels == ["3.org.example.systemhelper", "7.org.example.mine"])
+        #expect(catalog.protectedLabels == ["3.org.example.systemhelper", "16.org.example.embedded", "7.org.example.mine"])
         #expect(catalog.routesToSettings("org.example.systemhelper"))
+        #expect(catalog.routesToSettings("org.example.embedded"))
         #expect(catalog.routesToSettings("org.example.mine"))
         #expect(catalog.routesToSettings("com.apple.system"))
         #expect(!catalog.routesToSettings("org.example.other"))
