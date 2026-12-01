@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" fill="#1C1F24">
+  <title>Courtyard</title>
+  <desc>Four rounded corners shelter a square courtyard with an entrance on every side.</desc>
+  <path id="northwest" d="M12 43V30Q12 12 30 12H43V26H33Q26 26 26 33V43Z"/>
+  <path id="northeast" transform="rotate(90 50 50)" d="M12 43V30Q12 12 30 12H43V26H33Q26 26 26 33V43Z"/>
+  <path id="southeast" transform="rotate(180 50 50)" d="M12 43V30Q12 12 30 12H43V26H33Q26 26 26 33V43Z"/>
+  <path id="southwest" transform="rotate(270 50 50)" d="M12 43V30Q12 12 30 12H43V26H33Q26 26 26 33V43Z"/>
+</svg>

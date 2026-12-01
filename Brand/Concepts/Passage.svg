@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100" fill="#1C1F24">
+  <title>Passage</title>
+  <desc>Two opposed upright profiles enclose a diagonal crossing.</desc>
+  <path id="west" d="M14 78V34Q14 30 17 27L32 13Q34 11 36 14L55 46H40L31 31V63Z"/>
+  <path id="east" transform="rotate(180 50 50)" d="M14 78V34Q14 30 17 27L32 13Q34 11 36 14L55 46H40L31 31V63Z"/>
+</svg>

@@ -1,0 +1,95 @@
+import Darwin
+import Foundation
+
+struct InventoryItem: Identifiable, Equatable, Sendable {
+    let url: URL
+    let device: dev_t
+    let inode: ino_t
+    let bytes: Int64
+    var id: URL { url }
+
+    init?(url: URL, directory: Bool = false) {
+        var info = stat()
+        guard lstat(url.path, &info) == 0,
+              (info.st_mode & S_IFMT) == (directory ? S_IFDIR : S_IFREG) else { return nil }
+        self.url = url
+        device = info.st_dev
+        inode = info.st_ino
+        bytes = info.st_size
+    }
+
+    func verify(in root: URL, directory: Bool) throws {
+        let canonical = url.resolvingSymlinksInPath().standardizedFileURL
+        let parent = root.standardizedFileURL
+        guard canonical.path == url.standardizedFileURL.path,
+              canonical.pathComponents.starts(with: parent.pathComponents),
+              canonical.pathComponents.count > parent.pathComponents.count,
+              let current = InventoryItem(url: canonical, directory: directory),
+              current.device == device, current.inode == inode else {
+            throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey:
+                "The item or its location changed. Refresh the list before moving it to Trash."])
+        }
+    }
+}
+
+struct StorageReport: Sendable {
+    var count = 0
+    var bytes: Int64 = 0
+    var unreadable = 0
+    var largest: [InventoryItem] = []
+
+    static func scan(_ root: URL, limit: Int = 100) throws -> Self {
+        var result = Self()
+        let keys: [URLResourceKey] = [.isSymbolicLinkKey, .isRegularFileKey, .isPackageKey]
+        guard let walk = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, _ in
+                result.unreadable += 1
+                return true
+            }) else { throw CocoaError(.fileReadNoPermission) }
+        for case let url as URL in walk {
+            try Task.checkCancellation()
+            guard let values = try? url.resourceValues(forKeys: Set(keys)) else {
+                result.unreadable += 1
+                continue
+            }
+            guard values.isSymbolicLink != true, values.isRegularFile == true,
+                  let item = InventoryItem(url: url) else { continue }
+            result.count += 1
+            result.bytes += item.bytes
+            if limit > 0, result.largest.count < limit || item.bytes >= (result.largest.last?.bytes ?? 0) {
+                let index = result.largest.firstIndex {
+                    $0.bytes < item.bytes || ($0.bytes == item.bytes && $0.url.path > item.url.path)
+                } ?? result.largest.endIndex
+                result.largest.insert(item, at: index)
+                if result.largest.count > limit { result.largest.removeLast() }
+            }
+        }
+        return result
+    }
+}
+
+struct InstalledApp: Identifiable, Sendable {
+    let file: InventoryItem
+    let root: URL
+    let name: String
+    let version: String
+    var id: URL { file.url }
+    var systemApp: Bool { root.path.hasPrefix("/System/") }
+
+    static func discover() -> [Self] {
+        let files = FileManager.default
+        let roots = [URL(fileURLWithPath: "/Applications"), URL(fileURLWithPath: "/System/Applications"),
+                     files.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
+        return roots.flatMap { root -> [Self] in
+            let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL
+            let children = (try? files.contentsOfDirectory(at: canonicalRoot, includingPropertiesForKeys: nil,
+                                                           options: .skipsHiddenFiles)) ?? []
+            return children.compactMap { url in
+                guard url.pathExtension.lowercased() == "app", let file = InventoryItem(url: url, directory: true) else { return nil }
+                let version = Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+                return Self(file: file, root: canonicalRoot, name: url.deletingPathExtension().lastPathComponent,
+                            version: version ?? "—")
+            }
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+}

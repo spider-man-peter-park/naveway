@@ -1,0 +1,148 @@
+import AppKit
+import SwiftUI
+
+private func sizeLabel(_ bytes: Int64) -> String {
+    ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+}
+
+private struct ItemActions: View {
+    let item: InventoryItem
+    let root: URL
+    let isApp: Bool
+    var canTrash = true
+    let onChange: () -> Void
+    @ViewState private var confirming = false
+    @ViewState private var failure: String?
+
+    var body: some View {
+        Menu("Actions") {
+            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
+            if canTrash {
+                Button("Move to Trash…", role: .destructive) { confirming = true }
+            }
+        }
+            .fixedSize()
+            .confirmationDialog("Move \(item.url.lastPathComponent) to Trash?", isPresented: $confirming) {
+                Button("Move to Trash", role: .destructive) {
+                    do {
+                        try item.verify(in: root, directory: isApp)
+                        if isApp {
+                            let open = NSWorkspace.shared.runningApplications.contains {
+                                $0.bundleURL?.resolvingSymlinksInPath().path == item.url.path
+                            }
+                            guard !open else {
+                                failure = "Quit this application before moving it to Trash."
+                                return
+                            }
+                        }
+                        try FileManager.default.trashItem(at: item.url, resultingItemURL: nil)
+                        onChange()
+                    } catch { failure = error.localizedDescription }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("\(item.url.path)\nYou can restore this item from Trash in Finder.")
+            }
+            .alert("Couldn’t move the item", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+                Button("OK") { failure = nil }
+            } message: { Text(failure ?? "") }
+    }
+}
+
+struct StorageView: View {
+    @ViewState private var root: URL?
+    @ViewState private var scanID = 0
+    @ViewState private var report: StorageReport?
+    @ViewState private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Button("Choose Folder…", systemImage: "folder") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseFiles = false
+                    panel.canChooseDirectories = true
+                    if panel.runModal() == .OK, let url = panel.url {
+                        root = url.resolvingSymlinksInPath().standardizedFileURL
+                        scanID += 1
+                    }
+                }
+                if root != nil {
+                    Button("Rescan", systemImage: "arrow.clockwise") { scanID += 1 }
+                }
+            }
+            if let root {
+                Text(root.path).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                if let error { Text(error) }
+                else if let report {
+                    Text("\(sizeLabel(report.bytes)) across \(report.count.formatted()) files").font(.headline)
+                    Text("Largest files by logical size · up to 100 results. Hidden items and package contents are skipped.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    if report.unreadable > 0 { Text("\(report.unreadable) unreadable items skipped.") }
+                    List(report.largest) { item in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(item.url.lastPathComponent).lineLimit(1)
+                                Text(item.url.deletingLastPathComponent().path).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            Spacer()
+                            Text(sizeLabel(item.bytes)).monospacedDigit()
+                            ItemActions(item: item, root: root, isApp: false) { scanID += 1 }
+                        }
+                    }
+                } else { ProgressView("Scanning folder…") }
+            } else {
+                ContentUnavailableView("Choose a folder to analyze", systemImage: "internaldrive",
+                                       description: Text("See which files take up the most space."))
+            }
+        }
+        .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .task(id: scanID) {
+            guard let root else { return }
+            report = nil
+            error = nil
+            let work = Task.detached(priority: .utility) { try StorageReport.scan(root) }
+            do {
+                let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+                if !Task.isCancelled { report = result }
+            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        }
+    }
+}
+
+struct AppsView: View {
+    @ViewState private var apps: [InstalledApp] = []
+    @ViewState private var loaded = false
+    @ViewState private var refreshID = 0
+    @ViewState private var query = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                TextField("Find an application", text: $query).textFieldStyle(.roundedBorder)
+                Button("Refresh", systemImage: "arrow.clockwise") { refreshID += 1 }
+            }
+            if loaded {
+                List(apps.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }) { app in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(app.name)
+                            Text(app.file.url.path).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Spacer()
+                        Text(app.version).foregroundStyle(.secondary)
+                        ItemActions(item: app.file, root: app.root, isApp: true,
+                                    canTrash: !app.systemApp && app.file.url.path != Bundle.main.bundlePath) {
+                            refreshID += 1
+                        }
+                    }
+                }
+            } else { ProgressView("Reading applications…") }
+        }
+        .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .task(id: refreshID) {
+            let result = await Task.detached(priority: .utility) { InstalledApp.discover() }.value
+            if !Task.isCancelled { apps = result; loaded = true }
+        }
+    }
+}

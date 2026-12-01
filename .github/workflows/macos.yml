@@ -1,0 +1,47 @@
+name: macOS CI
+
+'on':
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-package:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Build Naveway
+        run: swift build --build-system native --product Naveway
+
+      - name: Run tests
+        run: ./scripts/test.sh
+
+      - name: Build release app and verify signature and resources
+        run: ./scripts/build-app.sh
+
+      - name: Archive the verified app
+        run: ditto -c -k --sequesterRsrc --keepParent build/Naveway.app build/Naveway.zip
+
+      - name: Upload the development build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: build/Naveway.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,118 @@
+import SwiftUI
+
+@main
+enum Entry {
+    @MainActor static func main() {
+        if CommandLine.arguments.contains("--verify-resources") {
+            guard Brand.verifyResources() else {
+                FileHandle.standardError.write(Data("Incomplete Naveway app resources\n".utf8))
+                exit(1)
+            }
+            print("Naveway app resources verified")
+            return
+        }
+        NavewayApplication.main()
+    }
+}
+
+enum ToolPage: String, CaseIterable, Identifiable {
+    case capture = "Capture"
+    case text = "OCR & Translate"
+    case apps = "Apps"
+    case storage = "Storage"
+    case usage = "Usage"
+    case monitor = "Monitor"
+    var id: Self { self }
+    var icon: String {
+        switch self {
+        case .capture: "viewfinder"
+        case .text: "text.viewfinder"
+        case .apps: "square.grid.2x2"
+        case .storage: "internaldrive"
+        case .usage: "chart.bar"
+        case .monitor: "waveform.path.ecg"
+        }
+    }
+}
+
+struct NavewayApplication: App {
+    @ViewState private var selection: ToolPage? = .capture
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Scene {
+        Window(Brand.name, id: "workspace") {
+            NavigationSplitView {
+                List(selection: $selection) {
+                    Section("Tools") { rows([.capture, .text]) }
+                    Section("This Mac") { rows([.apps, .storage]) }
+                    Section("Activity") { rows([.usage, .monitor]) }
+                }
+                .listStyle(.sidebar)
+                .navigationSplitViewColumnWidth(min: 160, ideal: 185, max: 240)
+                .safeAreaInset(edge: .top) {
+                    HStack(spacing: 9) {
+                        Image(nsImage: Brand.template("Mark", points: 30)).foregroundStyle(Brand.accent)
+                        Text(Brand.name).font(.title2.weight(.semibold))
+                    }
+                    .accessibilityElement(children: .combine)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.vertical, 12)
+                }
+            } detail: {
+                switch selection {
+                case .capture: CaptureView()
+                case .text: TextToolsView()
+                case .apps: AppsView()
+                case .storage: StorageView()
+                case .usage: UsageView()
+                case .monitor: MonitorView()
+                case nil: ContentUnavailableView("Choose a tool", systemImage: "sidebar.left")
+                }
+            }
+            .navigationTitle(selection?.rawValue ?? Brand.name)
+            .frame(minWidth: 680, minHeight: 430)
+        }
+        .defaultSize(width: 860, height: 540)
+        .commands {
+            CommandGroup(replacing: .appInfo) { Button("About Naveway") { show("about") } }
+        }
+
+        Window("About Naveway", id: "about") { AboutView() }
+            .windowResizability(.contentSize)
+
+        MenuBarExtra {
+            ForEach(ToolPage.allCases) { page in
+                Button { selection = page; show("workspace") } label: { Label(page.rawValue, systemImage: page.icon) }
+            }
+            Divider()
+            Button("About Naveway") { show("about") }
+            Button("Quit Naveway") { NSApplication.shared.terminate(nil) }.keyboardShortcut("q")
+        } label: {
+            Image(nsImage: Brand.template("MenuBarTemplate", points: 18)).accessibilityLabel(Brand.name)
+        }
+    }
+
+    private func rows(_ pages: [ToolPage]) -> some View {
+        ForEach(pages) { page in Label(page.rawValue, systemImage: page.icon).tag(page) }
+    }
+
+    private func show(_ id: String) {
+        openWindow(id: id)
+        NSApp.activate()
+    }
+}
+
+private struct AboutView: View {
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(nsImage: Brand.template("Mark", points: 60)).foregroundStyle(Brand.accent).accessibilityHidden(true)
+            Text(Brand.name).font(.largeTitle.weight(.semibold))
+            Text(Brand.philosophy).font(.headline)
+            Text("A unified utility platform for macOS.").foregroundStyle(.secondary)
+            if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+                Text("Version \(version)").font(.callout).foregroundStyle(.secondary)
+            }
+            Link("Project on GitHub", destination: Brand.repository)
+        }
+        .padding(36).frame(width: 390)
+    }
+}

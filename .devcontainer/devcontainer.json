@@ -1,0 +1,12 @@
+{
+  "name": "Naveway · Swift on Linux",
+  "image": "docker.io/library/swift:6.4.2-noble",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "swiftlang.swift-vscode"
+      ]
+    }
+  },
+  "postCreateCommand": "./scripts/check-source.sh"
+}

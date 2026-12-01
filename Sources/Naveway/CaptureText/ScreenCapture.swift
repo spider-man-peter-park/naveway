@@ -1,0 +1,46 @@
+import CoreGraphics
+import Foundation
+
+enum ScreenCapture {
+    /// A nil result means the user finished the selection without taking a screenshot.
+    static func selectRegion() async throws -> Data? {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: directory, withIntermediateDirectories: false,
+                                  attributes: [.posixPermissions: 0o700])
+        defer { try? files.removeItem(at: directory) }
+
+        let destination = directory.appendingPathComponent("capture.png")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        process.arguments = ["-i", "-s", "-x", "-t", "png", destination.path]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+
+        let status: Int32 = try await withCheckedThrowingContinuation { continuation in
+            process.terminationHandler = { process in
+                continuation.resume(returning: process.terminationStatus)
+            }
+            do {
+                try process.run()
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
+        if files.fileExists(atPath: destination.path) {
+            return try Data(contentsOf: destination)
+        }
+        if status != 0 && !CGPreflightScreenCaptureAccess() {
+            throw CaptureError.permission
+        }
+        return nil
+    }
+
+    private enum CaptureError: LocalizedError {
+        case permission
+
+        var errorDescription: String? {
+            "Allow screen recording for Naveway in System Settings → Privacy & Security, then reopen the app."
+        }
+    }
+}

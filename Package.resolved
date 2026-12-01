@@ -1,0 +1,14 @@
+{
+  "originHash" : "ac80b866af1a41a4d65e0acf13aeb9bb0477e71dfcd701a65619a64265192be2",
+  "pins" : [
+    {
+      "identity" : "codexmeter",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/spider-man-peter-park/CodexMeter.git",
+      "state" : {
+        "revision" : "dc5f877345bcaab42db80b8b3baffda41d440571"
+      }
+    }
+  ],
+  "version" : 3
+}
