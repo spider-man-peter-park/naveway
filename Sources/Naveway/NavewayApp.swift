@@ -52,10 +52,19 @@ struct NavewayApplication: App {
     @ViewState private var codexMetrics = CodexMetricsModel.shared
     @ViewState private var shortcut = SelectionShortcut()
     @ViewState private var shortcutAvailable = false
+    @ViewState private var editingShortcut = false
+    @AppStorage(TranslationShortcutConfiguration.storageKey) private var shortcutData = Data()
     @ViewState private var copyingScreen = false
     @ViewState private var selectionInbox = SelectionInbox()
     @ViewState private var selectionMessage: String?
     @Environment(\.openWindow) private var openWindow
+
+    private var shortcutConfiguration: TranslationShortcutConfiguration { .load(shortcutData) }
+
+    private var selectionCommandTitle: String {
+        guard shortcutAvailable, let label = shortcutConfiguration.label else { return "Translate Selected Text" }
+        return "Translate Selected Text (\(label))"
+    }
 
     var body: some Scene {
         Window(Brand.name, id: "workspace") {
@@ -90,6 +99,9 @@ struct NavewayApplication: App {
             .navigationTitle(selection?.rawValue ?? Brand.name)
             .frame(minWidth: 680, minHeight: 430)
             .onOpenURL(perform: openTranslationLink)
+            .sheet(isPresented: $editingShortcut) {
+                TranslationShortcutSettings(current: shortcutConfiguration, apply: applyShortcut)
+            }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 reminders.start()
             }
@@ -97,7 +109,12 @@ struct NavewayApplication: App {
                 monitor.reconcile()
                 codexMetrics.start()
                 reminders.start()
-                shortcutAvailable = shortcut.install(action: translateSelection)
+                do {
+                    try shortcut.apply(shortcutConfiguration, action: translateSelection)
+                    shortcutAvailable = shortcutConfiguration.enabled
+                } catch {
+                    shortcutAvailable = false
+                }
             }
         }
         .defaultSize(width: 860, height: 540)
@@ -116,8 +133,12 @@ struct NavewayApplication: App {
             .windowResizability(.contentSize)
 
         MenuBarExtra {
-            Button(shortcutAvailable ? "Translate Selected Text (⌥⇧T)" : "Translate Selected Text",
+            Button(selectionCommandTitle,
                    systemImage: "character.cursor.ibeam", action: translateSelection)
+            Button("Translation Shortcut…", systemImage: "keyboard.badge.ellipsis") {
+                editingShortcut = true
+                show("workspace")
+            }
             Button("Open Translation Input", systemImage: "keyboard") { showTextTools() }
             Button("Translate Clipboard", systemImage: "clipboard", action: translateClipboard)
             Button("Copy Screen Text…", systemImage: "text.viewfinder", action: copyScreenText)
@@ -172,6 +193,13 @@ struct NavewayApplication: App {
         } label: {
             CodexMetricLabel(model: codexMetrics, metric: metric)
         }
+    }
+
+    private func applyShortcut(_ configuration: TranslationShortcutConfiguration) throws {
+        let encoded = try configuration.encoded()
+        try shortcut.apply(configuration, action: translateSelection)
+        shortcutData = encoded
+        shortcutAvailable = configuration.enabled
     }
 
     private func openTranslationLink(_ url: URL) {

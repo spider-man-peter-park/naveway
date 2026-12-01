@@ -214,6 +214,7 @@ struct StorageView: View {
 
 struct AppsView: View {
     @ViewState private var showingClassifiedJunk = false
+    @ViewState private var showingOrphanedData = false
     @ViewState private var apps: [InstalledApp] = []
     @ViewState private var cleanup: CleanupPreview.Scope?
     @ViewState private var loaded = false
@@ -247,6 +248,7 @@ struct AppsView: View {
                 Button("Refresh", systemImage: "arrow.clockwise") { refreshID += 1 }
                 Menu("Review") {
                     Button("Classified Junk…") { showingClassifiedJunk = true }
+                    Button("Possible App Leftovers…") { showingOrphanedData = true }
                     Button("Choose App Bundle…", action: chooseBundle)
                     Button("App Data by Bundle Identifier…") {
                         enteredBundleID = ""
@@ -296,6 +298,7 @@ struct AppsView: View {
             Text("Use a bundle with a valid identifier other than Naveway’s.")
         }
         .sheet(isPresented: $showingClassifiedJunk) { ClassifiedJunkView() }
+        .sheet(isPresented: $showingOrphanedData) { OrphanedAppDataView() }
         .sheet(item: $cleanup) { scope in
             if case .launchAgents = scope {
                 LaunchAgentsManagement()
