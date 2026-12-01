@@ -24,6 +24,11 @@ struct AutomaticScrollPlan {
     private var target: Target?
     private var lastStep: Duration?
 
+    init(axis: Axis, region: CGRect) {
+        self.axis = axis
+        self.region = region
+    }
+
     mutating func step(at elapsed: Duration, pointer: CGPoint, candidate: Target?,
                        foregroundPID: pid_t?, permitted: Bool, displayUnchanged: Bool) -> Decision {
         guard permitted else { return .permissionDenied }
