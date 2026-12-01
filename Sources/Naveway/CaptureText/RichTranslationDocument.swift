@@ -98,13 +98,16 @@ private struct MarkdownWebDocument: NSViewRepresentable {
 
         func render(_ view: WKWebView) {
             guard ready else { return }
-            view.callAsyncJavaScript("return await renderDocument(source, canLoadImages)",
-                                     arguments: ["source": text, "canLoadImages": remoteImages],
-                                     in: nil, contentWorld: .page) { result in
-                if case .failure = result {
-                    view.callAsyncJavaScript("document.getElementById('document').textContent = source",
-                                             arguments: ["source": self.text], in: nil, contentWorld: .page,
-                                             completionHandler: nil)
+            let source = text
+            Task { @MainActor in
+                do {
+                    _ = try await view.callAsyncJavaScript("return await renderDocument(source, canLoadImages)",
+                                                            arguments: ["source": source, "canLoadImages": remoteImages],
+                                                            in: nil, contentWorld: .page)
+                } catch {
+                    guard text == source else { return }
+                    _ = try? await view.callAsyncJavaScript("document.getElementById('document').textContent = source",
+                                                           arguments: ["source": source], in: nil, contentWorld: .page)
                 }
             }
         }
