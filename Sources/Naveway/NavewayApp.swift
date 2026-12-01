@@ -110,7 +110,6 @@ struct NavewayApplication: App {
                 reminders.start()
             }
             .onAppear {
-                preferences.applyAppearance()
                 monitor.reconcile()
                 monitor.projection.restore()
                 codexMetrics.start()

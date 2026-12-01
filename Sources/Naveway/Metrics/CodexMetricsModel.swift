@@ -66,6 +66,8 @@ final class CodexMetricsModel {
     private(set) var accountInfo: AccountInfoSnapshot?
     private(set) var quotaError: String?
     private(set) var accountError: String?
+    private(set) var quotaDiagnosticFailure: DiagnosticFailure?
+    private(set) var accountDiagnosticFailure: DiagnosticFailure?
     private(set) var checkingQuota = false
     private(set) var checkingAccount = false
     private(set) var now = Date()
@@ -384,6 +386,7 @@ final class CodexMetricsModel {
         if let quotaRequest { return try await quotaRequest.value }
         checkingQuota = true
         quotaError = nil
+        quotaDiagnosticFailure = nil
         quotaGate.began(at: Date())
         let pending = Task { [weak self, home, readQuota] in
             defer {
@@ -397,6 +400,7 @@ final class CodexMetricsModel {
                 return snapshot
             } catch {
                 self?.quotaGate.finished(success: false)
+                self?.quotaDiagnosticFailure = DiagnosticFailure(error)
                 self?.quotaError = error.localizedDescription
                 throw error
             }
@@ -410,6 +414,7 @@ final class CodexMetricsModel {
         if let accountRequest { _ = try? await accountRequest.value; return }
         checkingAccount = true
         accountError = nil
+        accountDiagnosticFailure = nil
         accountGate.began(at: Date())
         let pending = Task { [weak self, home, readAccountInfo] in
             defer {
@@ -424,6 +429,7 @@ final class CodexMetricsModel {
             } catch {
                 self?.accountGate.finished(success: false)
                 self?.accountInfo?.isStale = true
+                self?.accountDiagnosticFailure = DiagnosticFailure(error)
                 self?.accountError = error.localizedDescription
                 throw error
             }

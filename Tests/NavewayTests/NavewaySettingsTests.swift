@@ -35,6 +35,8 @@ struct NavewaySettingsTests {
         })
         let codex = CodexMetricsModel(home: URL(fileURLWithPath: "/Users/fixture/secret-home"), defaults: suite)
         await providers.refresh(.cursor)
+        #expect(DiagnosticFailure(AppServerError.notSignedIn) == .signInRequired)
+        #expect(DiagnosticFailure(NSError(domain: secret, code: 123, userInfo: [NSLocalizedDescriptionKey: secret])) == .unavailable)
         let diagnostics = DiagnosticReadings(codex: codex, providers: providers)
         let exported = try diagnostics.make(groups: [.providers])
         #expect(exported.contains("unavailable"))

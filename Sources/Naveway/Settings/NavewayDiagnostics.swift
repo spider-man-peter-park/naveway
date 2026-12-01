@@ -1,6 +1,27 @@
 import CodexMeterCore
 import Foundation
 
+enum DiagnosticFailure: String {
+    case executableMissing, launchFailed, timeout, invalidResponse, signInRequired, queryFailed, unsupported, cancelled, offline, unavailable
+    init(_ error: Error) {
+        if let server = error as? AppServerError {
+            switch server {
+            case .executableMissing: self = .executableMissing
+            case .launchFailed: self = .launchFailed
+            case .timeout: self = .timeout
+            case .invalidResponse: self = .invalidResponse
+            case .notSignedIn: self = .signInRequired
+            case .queryFailed: self = .queryFailed
+            case .unsupportedMethod: self = .unsupported
+            case .cancelled: self = .cancelled
+            }
+        } else if error is CancellationError { self = .cancelled }
+        else if let url = error as? URLError, url.code == .notConnectedToInternet { self = .offline }
+        else if let url = error as? URLError, url.code == .timedOut { self = .timeout }
+        else { self = .unavailable }
+    }
+}
+
 enum DiagnosticGroup: String, CaseIterable, Identifiable {
     case system = "System information"
     case providers = "Usage sources"
@@ -49,12 +70,17 @@ struct DiagnosticReadings {
             sections["sources"] = values
         }
         if groups.contains(.refresh) {
-            var value: [String: Any] = [
-                "codex": ["automatic": codex.automaticRefresh, "quotaInProgress": codex.checkingQuota,
-                          "accountInProgress": codex.checkingAccount, "quotaFailed": codex.quotaError != nil,
-                          "accountFailed": codex.accountError != nil, "quotaSeconds": codex.refresh.quotaSeconds,
-                          "accountSeconds": codex.refresh.accountSeconds] as [String: Any]
+            var codexState: [String: Any] = [
+                "automatic": codex.automaticRefresh, "quotaInProgress": codex.checkingQuota,
+                "accountInProgress": codex.checkingAccount, "quotaFailed": codex.quotaError != nil,
+                "accountFailed": codex.accountError != nil, "quotaSeconds": codex.refresh.quotaSeconds,
+                "accountSeconds": codex.refresh.accountSeconds
             ]
+            codexState["quotaError"] = codex.quotaDiagnosticFailure?.rawValue
+            codexState["accountError"] = codex.accountDiagnosticFailure?.rawValue
+            codexState["quotaSampledAt"] = codex.readings.displayQuota?.updatedAt.ISO8601Format()
+            codexState["accountSampledAt"] = codex.accountInfo?.updatedAt.ISO8601Format()
+            var value: [String: Any] = ["codex": codexState]
             for id in ProviderMetricsModel.supported {
                 value[id.rawValue] = ["automatic": providers.autoRefresh(id), "seconds": providers.interval(id)] as [String: Any]
             }

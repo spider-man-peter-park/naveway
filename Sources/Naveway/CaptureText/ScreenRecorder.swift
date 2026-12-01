@@ -410,6 +410,7 @@ final class NavewayRecordingDelegate: NSObject, NSApplicationDelegate {
     private var waitingForReview = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NavewayPreferences.shared.applyAppearance()
         NSApp.servicesProvider = NavewayMacServices.shared
     }
 
