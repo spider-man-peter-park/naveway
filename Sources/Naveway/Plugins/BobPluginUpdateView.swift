@@ -110,6 +110,9 @@ struct BobUpdateReviewView: View {
             Text(review.installed.package.info.version + " → " + review.package.info.version)
             Text(review.source).textSelection(.enabled).foregroundStyle(.secondary)
             if !review.releaseNotes.isEmpty { ScrollView { Text(review.releaseNotes).textSelection(.enabled) }.frame(maxHeight:90) }
+            if !review.installed.hosts.isEmpty {
+                Text("Runtime hosts: " + review.installed.hosts.joined(separator:", ")).font(.callout).textSelection(.enabled)
+            }
             if !review.changes.isEmpty {
                 ForEach(review.changes,id:\.self) { Text($0).font(.callout) }
                 Toggle("Approve these scope changes",isOn:$approved)

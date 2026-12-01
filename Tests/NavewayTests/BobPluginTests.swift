@@ -651,6 +651,9 @@ extension BobPluginTests {
         #expect(try await current().package.info.version=="1.9")
         let review=try await updates.download(offer,current:current())
         #expect(review.source==mirror.absoluteString && review.changes.isEmpty)
+        try await store.setUpdateHost(mirror,allowed:false,for:originally)
+        await #expect(throws:BobPluginFailure.self) {try await store.apply(review,confirmScopeChanges:false)}
+        try await store.setUpdateHost(mirror,allowed:true,for:originally)
         try await store.apply(review,confirmScopeChanges:false)
         let saved=try await current()
         #expect(saved.enabled && saved.package.info.version=="1.10" && saved.options==["prefix":"kept"])
@@ -721,5 +724,55 @@ extension BobPluginTests {
         _=try BobPluginWorker.evaluate(clipped,onTimeout:{deadline=$0})
         #expect(deadline==300)
         #expect(BobValidation(passed:false,troubleshootingLink:"file:///some-path").helpURL==nil)
+    }
+}
+
+extension BobPluginTests {
+    @Test func actualWorkerDeclaresItsDeadlineAndOnlyDefaultCallersUseIt() async throws {
+        let js="""
+            function supportLanguages(){return ['en']}
+            function pluginTimeoutInterval(){return 95}
+            function translate(q){$timer.schedule({interval:0.8,handler:()=>q.onCompletion({result:{toParagraphs:['finished']}})})}
+            """
+        let fixture=try Fixture(kind:.translate,script:js)
+        defer {fixture.close()}
+        let job=BobJob(service:try fixture.service(),inspect:false)
+        let folder=fixture.root.appendingPathComponent("worker")
+        try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+        let input=folder.appendingPathComponent("input"),output=folder.appendingPathComponent("output")
+        try JSONEncoder().encode(job).write(to:input)
+        try Data().write(to:output)
+        let request=try FileHandle(forReadingFrom:input),response=try FileHandle(forWritingTo:output)
+        defer {try? request.close();try? response.close()}
+        let child=try BobChildProcess.launch(executable:fixture.executable,input:request.fileDescriptor,output:response.fileDescriptor,
+                                             progressDirectory:folder,reportsProgress:false)
+        let marker=folder.appendingPathComponent("query-timeout")
+        let status=try await child.wait(timeout:0.5,declaredTimeout:{
+            (try? String(contentsOf:marker,encoding:.utf8)).flatMap(Double.init)
+        })
+        #expect(status==0)
+        #expect(try String(contentsOf:marker,encoding:.utf8)=="95.0")
+        #expect(try JSONDecoder().decode(BobReply.self,from:Data(contentsOf:output)).text=="finished")
+        await #expect(throws:BobPluginFailure.self) {try await BobPluginRunner.invoke(job,timeout:0.07,executable:fixture.executable)}
+    }
+
+    @Test func olderStoredManifestsKeepTheirAppcastAndMismatchedFeedCannotOfferARelease() async throws {
+        let root=URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let released=try BobPluginArchive.read(root.appendingPathComponent("Fixtures/BobUniversal/universal-1.0.0.bobplugin"))
+        #expect(released.feedURL?.host=="github.com")
+        var json=try #require(try JSONSerialization.jsonObject(with:JSONEncoder().encode(released)) as? [String:Any])
+        var oldInfo=try #require(json["info"] as? [String:Any])
+        oldInfo.removeValue(forKey:"appcast");json["info"]=oldInfo
+        let legacy=try JSONDecoder().decode(BobPluginPackage.self,from:JSONSerialization.data(withJSONObject:json))
+        #expect(legacy.feedURL==released.feedURL)
+        let url=try #require(legacy.feedURL)
+        var service=BobService(package:legacy)
+        service.updateHosts=["github.com"]
+        BobUpdateFixtureProtocol.serve(url,.init(status:200,data:Data(#"{"identifier":"another.plugin","versions":[]}"#.utf8)))
+        await #expect(throws:BobPluginFailure.self) {
+            try await BobPluginUpdates(protocols:[BobUpdateFixtureProtocol.self]).check(service)
+        }
+        #expect(throws:BobPluginFailure.self){try BobPluginUpdates.validSource(URL(string:"http://github.com/download")!)}
+        #expect(throws:BobPluginFailure.self){try BobPluginUpdates.validSource(URL(string:"https://user@github.com/download")!)}
     }
 }
