@@ -16,6 +16,9 @@ final class BobFixtureURLProtocol: URLProtocol, @unchecked Sendable {
         let bytes: Data
         let type: String
         switch url.path {
+        case "/universal":
+            bytes = Data(#"{"data":"Hallo"}"#.utf8)
+            type = "application/json"
         case "/json":
             bytes = Data(#"{"value":"ok"}"#.utf8)
             type = "application/json"
@@ -26,7 +29,7 @@ final class BobFixtureURLProtocol: URLProtocol, @unchecked Sendable {
             bytes = Data([0, 255, 65])
             type = "application/octet-stream"
         }
-        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+        let response = HTTPURLResponse(url: url, statusCode: url.path == "/rate-limit" ? 429 : 200, httpVersion: "HTTP/1.1",
                                        headerFields: ["Content-Type": type, "Content-Length": String(bytes.count), "X-Fixture": "yes"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: bytes)
@@ -68,5 +71,30 @@ struct BobHTTPTransportTests {
         }
         #expect(throws: BobPluginFailure.self) { try BobHTTPRequest.make(["url":destination],hosts:[]) }
         #expect(throws: BobPluginFailure.self) { try BobHTTPRequest.make(["url":destination,"timeout":0],hosts:hosts) }
+    }
+}
+
+extension BobHTTPTransportTests {
+    @Test func unchangedUniversalReleaseTranslatesAndReportsUpstreamRateLimitOffline() throws {
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/BobUniversal/universal-1.0.0.bobplugin")
+        let package = try BobPluginArchive.read(fixture)
+        #expect(package.id == "me.missuo.bobplugin.universal")
+        #expect(package.info.version == "1.0.0")
+        var service = BobService(package:package, enabled:true)
+        service.hosts = ["fixture.invalid"]
+        func call(_ route: String) throws -> BobReply {
+            var job = BobJob(service:service, inspect:false)
+            job.text = "Hello"
+            job.from = "en"; job.to = "de"; job.detectFrom = "en"
+            job.sessionOptions["url"] = "https://fixture.invalid/" + route
+            return try BobPluginWorker.evaluate(job, protocols:[BobFixtureURLProtocol.self])
+        }
+        let success = try call("universal")
+        #expect(success.error == nil)
+        #expect(success.text == "Hallo")
+        #expect(success.sourceLanguage == "en")
+        #expect(success.targetLanguage == "de")
+        #expect(try call("rate-limit").error == "Too many requests")
     }
 }

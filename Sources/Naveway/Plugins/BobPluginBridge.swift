@@ -15,6 +15,7 @@ enum BobPluginBridge {
       Object.assign(options, service.options, job.sessionOptions);
       globalThis.$option = Object.freeze(options);
       globalThis.$info = Object.freeze(service.package.originalManifest ? JSON.parse(service.package.originalManifest) : info);
+      globalThis.console = Object.freeze({log() {}, info() {}, warn() {}, error() {}, debug() {}});
       globalThis.$log = Object.freeze({info() {}, warn() {}, error() {}});
       const blob = value => $data.fromBase64(value);
       function request(params) {
