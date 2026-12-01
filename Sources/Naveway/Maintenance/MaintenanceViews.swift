@@ -238,6 +238,7 @@ struct AppsView: View {
                         identifierPrompt = true
                     }
                     Button("Browser Caches") { cleanup = .browser }
+                    Button("Browser History and Cookies") { cleanup = .browserPrivacy }
                     Button("User LaunchAgents") { cleanup = .launchAgents }
                 }.fixedSize()
             }

@@ -19,4 +19,17 @@ struct CleanupCandidatesTests {
         #expect(CleanupCandidate.appData(bundleID: "../com.example.app", home: root).isEmpty)
         #expect(!CleanupCandidate.validBundleID("com..example"))
     }
+
+    @Test func browserPrivacyRefusesToSplitDatabaseAndJournal() throws {
+        let files = FileManager.default
+        let home = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: home) }
+        let folder = home.appendingPathComponent("Library/Application Support/Google/Chrome/Default")
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data([1]).write(to: folder.appendingPathComponent("History"))
+        let history = try #require(CleanupCandidate.browserPrivacyData(home: home).first)
+        try history.verifyReady()
+        try Data([2]).write(to: folder.appendingPathComponent("History-wal"))
+        #expect(throws: CocoaError.self) { try history.verifyReady() }
+    }
 }

@@ -7,6 +7,7 @@ struct CleanupCandidate: Identifiable {
     let root: URL
     let isDirectory: Bool
     let category: String
+    var sidecars: [URL] = []
     var id: URL { item.id }
 
     static func appData(bundleID: String, home: URL) -> [Self] {
@@ -35,6 +36,37 @@ struct CleanupCandidate: Identifiable {
         ])
     }
 
+    static func browserPrivacyData(home: URL) -> [Self] {
+        let items = candidates(in: home, specs: [
+            ("Library/Safari", "History.db", "Safari Local History", false),
+            ("Library/Containers/com.apple.Safari/Data/Library/Cookies", "Cookies.binarycookies", "Safari Cookies", false),
+            ("Library/Application Support/Google/Chrome/Default", "History", "Chrome Default Local History", false),
+            ("Library/Application Support/Google/Chrome/Default", "Cookies", "Chrome Default Cookies", false),
+            ("Library/Application Support/Google/Chrome/Default/Network", "Cookies", "Chrome Default Network Cookies", false)
+        ])
+        return items.map { item in
+            var copy = item
+            copy.sidecars = ["-wal", "-shm", "-journal"].map {
+                URL(fileURLWithPath: item.item.url.path + $0)
+            }
+            return copy
+        }
+    }
+
+    func verifyReady() throws {
+        try item.verify(in: root, directory: isDirectory, unchanged: true)
+        for sidecar in sidecars {
+            do {
+                _ = try FileManager.default.attributesOfItem(atPath: sidecar.path)
+                throw CocoaError(.fileWriteNoPermission, userInfo: [
+                    NSLocalizedDescriptionKey: "A database sidecar is still present for \(category). Leave these files together."
+                ])
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                continue
+            }
+        }
+    }
+
     static func launchAgents(home: URL) -> [Self] {
         let root = home.appendingPathComponent("Library/LaunchAgents").standardizedFileURL
         guard root.resolvingSymlinksInPath().path == root.path else { return [] }
@@ -61,12 +93,14 @@ struct CleanupPreview: View {
     enum Scope: Identifiable {
         case app(name: String, bundleID: String)
         case browser
+        case browserPrivacy
         case launchAgents
 
         var id: String {
             switch self {
             case let .app(_, bundleID): "app:" + bundleID
             case .browser: "browser"
+            case .browserPrivacy: "browserPrivacy"
             case .launchAgents: "launchAgents"
             }
         }
@@ -75,6 +109,7 @@ struct CleanupPreview: View {
             switch self {
             case let .app(name, _): "\(name) App Data"
             case .browser: "Browser Cache Preview"
+            case .browserPrivacy: "Browser Privacy Data Preview"
             case .launchAgents: "User LaunchAgents"
             }
         }
@@ -97,6 +132,8 @@ struct CleanupPreview: View {
                 Text("Review separately from the application. Application Support and preferences may contain your data.")
             case .browser:
                 Text("Caches for Safari and Chrome’s default profile. Quit both browsers before cleanup.")
+            case .browserPrivacy:
+                Text("These files can contain browsing history or sign-in cookies. Quit Safari and Chrome, then review each exact path. Websites may ask you to sign in again.")
             case .launchAgents:
                 Text("Preview per-user LaunchAgent files. Use System Settings to manage login items.")
                 Button("Open Login Items Settings") {
@@ -128,7 +165,10 @@ struct CleanupPreview: View {
                         Spacer()
                         ItemActions(item: candidate.item, root: candidate.root, isApp: false,
                                     canTrash: canTrash, isDirectory: candidate.isDirectory,
-                                    beforeTrash: requireClosed, onChange: load)
+                                    beforeTrash: {
+                                        try requireClosed()
+                                        try candidate.verifyReady()
+                                    }, onChange: load)
                     }
                 }
             }
@@ -163,7 +203,7 @@ struct CleanupPreview: View {
         let bundleIDs: Set<String>
         switch scope {
         case let .app(_, bundleID): bundleIDs = [bundleID]
-        case .browser: bundleIDs = ["com.apple.Safari", "com.google.Chrome"]
+        case .browser, .browserPrivacy: bundleIDs = ["com.apple.Safari", "com.google.Chrome"]
         case .launchAgents: bundleIDs = []
         }
         guard !NSWorkspace.shared.runningApplications.contains(where: {
@@ -180,7 +220,7 @@ struct CleanupPreview: View {
         do {
             try requireClosed()
             for candidate in items {
-                try candidate.item.verify(in: candidate.root, directory: candidate.isDirectory, unchanged: true)
+                try candidate.verifyReady()
             }
         } catch {
             summary = error.localizedDescription
@@ -192,7 +232,8 @@ struct CleanupPreview: View {
         var failures: [String] = []
         for candidate in items {
             do {
-                try candidate.item.verify(in: candidate.root, directory: candidate.isDirectory, unchanged: true)
+                try requireClosed()
+                try candidate.verifyReady()
                 try FileManager.default.trashItem(at: candidate.item.url, resultingItemURL: nil)
                 moved += 1
             } catch {
@@ -209,6 +250,7 @@ struct CleanupPreview: View {
         switch scope {
         case let .app(_, bundleID): candidates = CleanupCandidate.appData(bundleID: bundleID, home: home)
         case .browser: candidates = CleanupCandidate.browserCaches(home: home)
+        case .browserPrivacy: candidates = CleanupCandidate.browserPrivacyData(home: home)
         case .launchAgents: candidates = CleanupCandidate.launchAgents(home: home)
         }
     }
