@@ -42,6 +42,8 @@ struct NavewayApplication: App {
     @ViewState private var selection: ToolPage? = .capture
     @ViewState private var monitor = MonitorModel()
     @ViewState private var reminders = QuotaReminders()
+    @ViewState private var shortcut = SelectionShortcut()
+    @ViewState private var shortcutAvailable = false
     @ViewState private var selectionInbox = SelectionInbox()
     @ViewState private var selectionMessage: String?
     @Environment(\.openWindow) private var openWindow
@@ -77,7 +79,11 @@ struct NavewayApplication: App {
             }
             .navigationTitle(selection?.rawValue ?? Brand.name)
             .frame(minWidth: 680, minHeight: 430)
-            .onAppear { monitor.reconcile(); reminders.start() }
+            .onAppear {
+                monitor.reconcile()
+                reminders.start()
+                shortcutAvailable = shortcut.install(action: translateSelection)
+            }
         }
         .defaultSize(width: 860, height: 540)
         .commands {
@@ -95,7 +101,8 @@ struct NavewayApplication: App {
             .windowResizability(.contentSize)
 
         MenuBarExtra {
-            Button("Translate Selected Text", systemImage: "character.cursor.ibeam", action: translateSelection)
+            Button(shortcutAvailable ? "Translate Selected Text (⌥⇧T)" : "Translate Selected Text",
+                   systemImage: "character.cursor.ibeam", action: translateSelection)
             Divider()
             ForEach(ToolPage.allCases) { page in
                 Button { selection = page; show("workspace") } label: { Label(page.rawValue, systemImage: page.icon) }

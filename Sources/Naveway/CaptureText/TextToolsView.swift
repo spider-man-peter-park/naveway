@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct TextToolsView: View {
     @Binding var inbox: SelectionInbox
     let selectionMessage: String?
+    @ViewState private var translator = false
     @ViewState private var continuous = false
     @ViewState private var presentationID = 0
     @ViewState private var recognitionTask: Task<Void, Never>?
@@ -39,6 +40,9 @@ struct TextToolsView: View {
                 .frame(minHeight: 140)
             HStack {
                 TranslationAction(text: text, presentationID: presentationID)
+                if #available(macOS 15.0, *) {
+                    Button("Translation Workspace…") { translator = true }
+                }
                 SpeechActions(text: text)
                     .buttonStyle(.borderedProminent)
                 Button("Copy Text", systemImage: "doc.on.doc") {
@@ -48,6 +52,11 @@ struct TextToolsView: View {
                 .disabled(text.isEmpty)
             }
             if !message.isEmpty { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
+        }
+        .sheet(isPresented: $translator) {
+            if #available(macOS 15.0, *) {
+                TranslationWorkspace(text: text)
+            }
         }
         .onChange(of: inbox.revision, initial: true) {
             recognitionTask?.cancel()
