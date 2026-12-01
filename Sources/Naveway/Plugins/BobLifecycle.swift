@@ -87,7 +87,8 @@ enum BobLifecycle {
         if (sockets.size) for(const event of native({op:"poll"}).events) sockets.get(event.id)?.(event);
         return false;
       }
-      globalThis.__bobQueryLifecycle={querySignal,pump};
+      function finish(){stopped=true;timers.clear();sockets.clear();querySignal.removeAllSubscriber();}
+      globalThis.__bobQueryLifecycle={querySignal,pump,finish};
       return pump;
     })()
     """#

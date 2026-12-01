@@ -97,6 +97,7 @@ enum BobPluginBridge {
       const reply = object => {
         if (completed) return;
         completed = true;
+        lifecycle.finish();
         finish(JSON.stringify(object));
       };
       const fail = error => reply({error: String(error && error.message || error || "Plugin error.").slice(0,1200)});

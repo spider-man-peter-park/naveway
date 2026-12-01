@@ -147,7 +147,7 @@ private struct BobServiceView: View {
                     Button("Use Provider Host") { hosts = bundled.host }
                 }
             }
-            TextField("Allowed HTTPS hosts (comma-separated)", text: $hosts)
+            TextField("Allowed HTTPS and WSS hosts (comma-separated)", text: $hosts)
             HStack {
                 Button("Save Settings") {
                     Task {
