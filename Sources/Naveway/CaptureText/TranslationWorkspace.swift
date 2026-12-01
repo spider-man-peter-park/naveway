@@ -9,6 +9,7 @@ private enum TranslationProviderError: LocalizedError {
     case missingKey
     case requestFailed(Int)
     case emptyResponse
+    case unsupportedProvider
 
     var errorDescription: String? {
         switch self {
@@ -16,6 +17,7 @@ private enum TranslationProviderError: LocalizedError {
         case .missingKey: "Save a DeepL API key before translating with this service."
         case .requestFailed(let code): "DeepL returned HTTP \(code). Check your key and plan."
         case .emptyResponse: "The service returned no translated text."
+        case .unsupportedProvider: "This provider does not use the DeepL API."
         }
     }
 }
@@ -51,19 +53,22 @@ private enum TranslationKeychain {
     }
 }
 
-private struct DeepLRequest: Encodable {
+struct DeepLRequest: Encodable {
     let text: [String]
     let target_lang: String
     let source_lang: String?
 
     struct Response: Decodable {
-        struct Result: Decodable { let text: String }
+        struct Result: Decodable {
+            let text: String
+            let detected_source_language: String?
+        }
         let translations: [Result]
     }
 
-    static func translate(_ context: TranslationContext) async throws -> String {
+    static func request(for context: TranslationContext, key: String) throws -> URLRequest {
+        guard context.provider != .apple else { throw TranslationProviderError.unsupportedProvider }
         guard let url = URL(string: "https://\(context.provider.host)/v2/translate") else { throw URLError(.badURL) }
-        let key = try TranslationKeychain.read(for: context.provider)
         var request = URLRequest(url: url, timeoutInterval: 25)
         request.httpMethod = "POST"
         request.setValue("DeepL-Auth-Key " + key, forHTTPHeaderField: "Authorization")
@@ -71,14 +76,21 @@ private struct DeepLRequest: Encodable {
         request.httpBody = try JSONEncoder().encode(Self(
             text: [context.text], target_lang: context.target.deepLCode, source_lang: context.sourceLanguage?.deepLSourceCode
         ))
+        return request
+    }
+
+    static func translate(_ context: TranslationContext) async throws -> TranslationComparisonPayload {
+        guard context.provider != .apple else { throw TranslationProviderError.unsupportedProvider }
+        let key = try TranslationKeychain.read(for: context.provider)
+        let request = try request(for: context, key: key)
         let (data, response) = try await URLSession.shared.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else { throw TranslationProviderError.requestFailed(status) }
         let decoded = try JSONDecoder().decode(Response.self, from: data)
-        guard let result = decoded.translations.first?.text, !result.isEmpty else {
+        guard let result = decoded.translations.first, !result.text.isEmpty else {
             throw TranslationProviderError.emptyResponse
         }
-        return result
+        return TranslationComparisonPayload(text: result.text, detectedSourceLanguage: result.detected_source_language)
     }
 }
 
@@ -284,7 +296,7 @@ struct TranslationWorkspace: View {
                 do {
                     let output = try await DeepLRequest.translate(request.context)
                     guard !Task.isCancelled else { return }
-                    complete(output, for: request)
+                    complete(output.text, for: request)
                 } catch {
                     guard !Task.isCancelled else { return }
                     fail(error, for: request)

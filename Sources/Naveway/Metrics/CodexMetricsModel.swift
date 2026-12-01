@@ -65,6 +65,7 @@ final class CodexMetricsModel {
     private let checkpoint: URL?
     private var logMonitor: LogMonitor?
     private var workspaceVisible = false
+    private var hudVisible = false
 
     @ObservationIgnored private var quotaRequest: Task<QuotaSnapshot, Error>?
     @ObservationIgnored private var accountRequest: Task<AccountInfoSnapshot, Error>?
@@ -110,6 +111,11 @@ final class CodexMetricsModel {
 
     func setWorkspaceVisible(_ visible: Bool) {
         workspaceVisible = visible
+        start()
+    }
+
+    func setHUDVisible(_ visible: Bool) {
+        hudVisible = visible
         start()
     }
 
@@ -163,11 +169,15 @@ final class CodexMetricsModel {
     }
 
     func item(_ metric: MenuBarMetric) -> MenuBarItem? {
-        let quota = readings.displayQuota
-        let age = quota.map { now.timeIntervalSince($0.updatedAt) } ?? 0
-        return MenuBarFormatter.items(quota: quota, sample: readings.lastValidResponse, options: display,
+        MenuBarFormatter.items(quota: readings.displayQuota, sample: readings.lastValidResponse, options: display,
                                       todayUsage: readings.logs?.todayUsage, now: now,
-                                      stale: quotaError != nil || age > 300).first { $0.metric == metric }
+                                      stale: quotaIsCached).first { $0.metric == metric }
+    }
+
+    var quotaIsCached: Bool {
+        guard let quota = readings.displayQuota else { return false }
+        return quota.source != .appServer || quota.isStale || quotaError != nil
+            || now.timeIntervalSince(quota.updatedAt) > 300
     }
 
     /// Initial reads start on the first consumer. Account reads require the scoped automatic
@@ -175,7 +185,7 @@ final class CodexMetricsModel {
     func start() {
         let quotaVisible = menuInserted(.fiveHour) || menuInserted(.weekly)
         let localVisible = menuInserted(.tps) || menuInserted(.todayTokens)
-        if workspaceVisible || localVisible || quotaVisible {
+        if workspaceVisible || hudVisible || localVisible || quotaVisible {
             if logsWorker == nil {
                 logsWorker = Task { [weak self] in
                     while !Task.isCancelled, let interval = self?.refresh.logInterval {
@@ -190,7 +200,7 @@ final class CodexMetricsModel {
             logsWorker = nil
             logMonitor = nil
         }
-        if quotaVisible || menuInserted(.todayTokens) {
+        if hudVisible || quotaVisible || menuInserted(.todayTokens) {
             if displayWorker == nil {
                 displayWorker = Task { [weak self] in
                     while !Task.isCancelled, let interval = self?.refresh.displayInterval {
@@ -203,7 +213,7 @@ final class CodexMetricsModel {
             displayWorker?.cancel()
             displayWorker = nil
         }
-        if automaticRefresh && (quotaVisible || workspaceVisible) {
+        if automaticRefresh && (quotaVisible || workspaceVisible || hudVisible) {
             if quotaWorker == nil {
                 quotaWorker = Task { [weak self] in
                     while !Task.isCancelled, let interval = self?.refresh.quotaInterval {

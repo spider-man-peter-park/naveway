@@ -58,8 +58,7 @@ struct CodexUsageSections: View {
             if let quota = model.readings.displayQuota {
                 if let window = quota.fiveHour { quotaRow("5-hour window", window: window) }
                 if let window = quota.weekly { quotaRow("Weekly window", window: window) }
-                let live = quota.source == .appServer && !quota.isStale && model.quotaError == nil
-                LabeledContent(live ? "Account checked" : "Cached reading", value: quota.updatedAt.formatted())
+                LabeledContent(model.quotaIsCached ? "Cached reading" : "Account checked", value: quota.updatedAt.formatted())
             }
             if let credits = (model.readings.accountQuota ?? logs?.cachedQuota)?.resetCredits {
                 LabeledContent("Available reset credits", value: credits.availableCount.formatted())

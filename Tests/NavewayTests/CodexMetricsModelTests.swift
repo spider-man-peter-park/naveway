@@ -38,6 +38,89 @@ struct CodexMetricsModelTests {
     }
 
     @MainActor
+    @Test func overlappingQuotaConsumersShareAnAccountRead() async throws {
+        actor QuotaFixture {
+            var calls = 0
+            var started: CheckedContinuation<Void, Never>?
+            var pending: CheckedContinuation<Void, Never>?
+
+            func read(_ home: URL) async -> QuotaSnapshot {
+                calls += 1
+                if calls == 1 {
+                    await withCheckedContinuation { continuation in
+                        pending = continuation
+                        started?.resume()
+                        started = nil
+                    }
+                }
+                return QuotaSnapshot(fiveHour: nil,
+                                     weekly: QuotaWindow(usedPercent: 32, windowDurationMins: 10_080, resetsAt: nil),
+                                     updatedAt: Date(timeIntervalSince1970: 1_000), source: .appServer)
+            }
+
+            func waitForRead() async {
+                if pending != nil { return }
+                await withCheckedContinuation { started = $0 }
+            }
+
+            func complete() {
+                pending?.resume()
+                pending = nil
+            }
+        }
+
+        let fixture = QuotaFixture()
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("codex-quota-" + suite)
+        let model = CodexMetricsModel(home: home, defaults: defaults, readQuota: { await fixture.read($0) })
+        let first = Task { try await model.refreshQuota(codexHome: home) }
+        await fixture.waitForRead()
+
+        var secondEntered = false
+        let second = Task {
+            secondEntered = true
+            return try await model.refreshQuota(codexHome: home)
+        }
+        while !secondEntered { await Task.yield() }
+        await fixture.complete()
+
+        let firstQuota = try await first.value
+        let secondQuota = try await second.value
+        let calls = await fixture.calls
+        #expect(calls == 1)
+        #expect(firstQuota == secondQuota)
+        #expect(model.readings.accountQuota == firstQuota)
+    }
+
+    @MainActor
+    @Test func floatingHUDUsesLocalReadingsWithoutImplicitAccountPermission() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("codex-hud-" + suite)
+        let sample = TPSSample(id: "hud", model: nil, outputTokens: 120, reasoningTokens: 0,
+                               elapsedSeconds: 4, completedAt: Date())
+        let model = CodexMetricsModel(home: home, defaults: defaults, readQuota: { _ in
+            Issue.record("Showing the HUD must not implicitly authorize an account read.")
+            throw CancellationError()
+        }, pollLogs: {
+            LogSnapshot(latestSample: sample, cachedQuota: nil, latestResponseAt: sample.completedAt,
+                        hasUnmeasurableResponse: false)
+        })
+        model.setHUDVisible(true)
+        defer { model.setHUDVisible(false) }
+        await model.refreshLocal()
+        model.setMenuInserted(.tps, true)
+        defer { model.setMenuInserted(.tps, false) }
+
+        #expect(model.readings.lastValidResponse == sample)
+        #expect(model.item(.tps)?.tpsValue == "30")
+        #expect(model.readings.displayQuota == nil)
+    }
+
+    @MainActor
     @Test func accountReadFailureDoesNotReplaceLastRealStatistics() async throws {
         enum ReadError: Error { case unavailable }
         actor AccountFixture {

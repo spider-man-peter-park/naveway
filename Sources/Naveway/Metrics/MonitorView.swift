@@ -189,15 +189,18 @@ final class MonitorModel: NSObject, NSWindowDelegate {
         }
         demand.hud = true
         reconcile()
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 310, height: 145),
-                            styleMask: [.titled, .closable, .utilityWindow], backing: .buffered, defer: false)
+        let usage = CodexMetricsModel.shared
+        usage.setHUDVisible(true)
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 310),
+                            styleMask: [.titled, .closable, .resizable, .utilityWindow],
+                            backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
         panel.level = .floating
         panel.title = "Naveway Monitor"
         panel.delegate = self
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.contentView = NSHostingView(rootView: MonitorHUD(model: self))
+        panel.contentView = NSHostingView(rootView: MonitorHUD(model: self, usage: usage))
         panel.center()
         panel.orderFrontRegardless()
         hud = panel
@@ -207,20 +210,25 @@ final class MonitorModel: NSObject, NSWindowDelegate {
         hud?.contentView = nil
         hud = nil
         demand.hud = false
+        CodexMetricsModel.shared.setHUDVisible(false)
         reconcile()
     }
 }
 
 private struct MonitorHUD: View {
     let model: MonitorModel
+    let usage: CodexMetricsModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            Text("This Mac").font(.headline)
             LabeledContent("CPU", value: SystemMetricsFormatter.percent(model.snapshot?.cpuUsagePercent))
             LabeledContent("GPU", value: SystemMetricsFormatter.percent(model.snapshot?.gpuUsagePercent))
             LabeledContent("Memory", value: SystemMetricsFormatter.bytes(model.snapshot?.memoryUsedBytes))
-            if model.paused { Text("Sampling paused").foregroundStyle(.secondary) }
+            if model.paused { Text("Hardware sampling paused").foregroundStyle(.secondary) }
             if let alert = model.alert { Text(alert).foregroundStyle(.orange) }
+            Divider()
+            CodexMonitorHUD(model: usage)
         }
         .monospacedDigit()
         .padding()

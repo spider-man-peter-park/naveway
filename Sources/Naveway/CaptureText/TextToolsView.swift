@@ -5,6 +5,7 @@ struct TextToolsView: View {
     @Binding var inbox: SelectionInbox
     let selectionMessage: String?
     @ViewState private var translator = false
+    @ViewState private var comparison = false
     @ViewState private var imageTranslator = false
     @ViewState private var dictionary = false
     @ViewState private var continuous = false
@@ -69,6 +70,8 @@ struct TextToolsView: View {
                 Button("Look Up…", systemImage: "text.book.closed") { dictionary = true }
                 if #available(macOS 15.0, *) {
                     Button("Translate Original Image…", systemImage: "photo") { imageTranslator = true }
+                    Button("Compare Services…", systemImage: "rectangle.split.2x1") { comparison = true }
+                        .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             if !message.isEmpty { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
@@ -76,6 +79,11 @@ struct TextToolsView: View {
         .sheet(isPresented: $translator) {
             if #available(macOS 15.0, *) {
                 TranslationWorkspace(text: text)
+            }
+        }
+        .sheet(isPresented: $comparison) {
+            if #available(macOS 15.0, *) {
+                ComparisonWorkspace(text: text)
             }
         }
         .sheet(isPresented: $dictionary) { DictionaryWorkspace(initialTerm: text) }
