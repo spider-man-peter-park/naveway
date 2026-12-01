@@ -38,7 +38,7 @@ enum Brand {
     }
 
     static func verifyResources() -> Bool {
-        let resources = ["AppIcon.icns", "Mark.png", "MenuBarTemplate.png", "MenuBarTemplate@2x.png",
+        let resources = ["Naveway.sdef", "AppIcon.icns", "Mark.png", "MenuBarTemplate.png", "MenuBarTemplate@2x.png",
                          "palette.json", "CodexMeter-LICENSE.txt", "LICENSE", "CodexMeter_CodexMeterCore.bundle"]
         guard let directory = Bundle.main.resourceURL,
               resources.allSatisfy({ FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path) }),

@@ -22,3 +22,18 @@ Open [Translate-in-Naveway.popcliptxt](../Integrations/Translate-in-Naveway.popc
 Use each action with text containing spaces, ampersands, newlines and Chinese characters. [PopClip URL actions](https://www.popclip.app/dev/url-actions) · [Raycast Script Command arguments](https://github.com/raycast/script-commands/blob/master/documentation/ARGUMENTS.md)
 
 On a Mac, try an empty value, a value with multiple query parameters and an oversized value. Those commands do not open a translation. Verify the actual launch flow once with Naveway quit and once with its workspace already open.
+
+## Native Apple Events and Finder Services
+
+The packaged app includes a scripting dictionary. In Script Editor, select JavaScript and run the following with Naveway installed.
+
+```javascript
+const naveway = Application("io.github.spider-man-peter-park.naveway")
+naveway.request(JSON.stringify({path: "translate", body: {action: "translateText", text: "Bonjour"}}))
+```
+
+AppleScript callers can use `tell application id "io.github.spider-man-peter-park.naveway" to request jsonText`. Interactive translation returns `opened`. The `translate` path supports `inputTranslate`, `selectionTranslate`, `pasteboardTranslate`, `translateText`, `snipTranslate` and `translateImage`. For images, provide the raw Base64 in `body.imageBase64`. The `ocr` path accepts `ocrImage`, `snipOCR` and `fileOCR`. It returns recognized text, including QR content. `isSilent: true` on OCR copies the result without opening a results window.
+
+On macOS 26 or later, `silentSelectionTranslate` replaces selected editable text and `silentInputBoxTranslate` replaces the focused field. Both require Accessibility access and installed Apple translation languages. If focus or text changes, the operation stops. Set `sourceLanguage` and `targetLanguage` in the body to override language detection and your preferred system language.
+
+Select images in Finder and choose **Services → Recognize Images in Naveway**. In a text app, select text and choose **Services → Translate Text in Naveway**. The macOS Keyboard Shortcuts → Services pane can enable either service or assign it a shortcut.

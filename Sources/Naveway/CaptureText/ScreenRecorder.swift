@@ -409,6 +409,10 @@ struct RecordingView: View {
 final class NavewayRecordingDelegate: NSObject, NSApplicationDelegate {
     private var waitingForReview = false
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.servicesProvider = NavewayMacServices.shared
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard #available(macOS 15.0, *), ScreenRecorder.shared.needsReview else { return .terminateNow }
         guard !waitingForReview else { return .terminateLater }

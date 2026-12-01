@@ -19,6 +19,23 @@
             <key>CFBundleURLSchemes</key><array><string>naveway</string></array>
         </dict>
     </array>
+    <key>NSAppleScriptEnabled</key><true/>
+    <key>OSAScriptingDefinition</key><string>Naveway.sdef</string>
+    <key>NSServices</key>
+    <array>
+        <dict>
+            <key>NSMenuItem</key><dict><key>default</key><string>Translate Text in Naveway</string></dict>
+            <key>NSMessage</key><string>translateSelectedText</string>
+            <key>NSPortName</key><string>Naveway</string>
+            <key>NSSendTypes</key><array><string>public.utf8-plain-text</string></array>
+        </dict>
+        <dict>
+            <key>NSMenuItem</key><dict><key>default</key><string>Recognize Images in Naveway</string></dict>
+            <key>NSMessage</key><string>recognizeSelectedImages</string>
+            <key>NSPortName</key><string>Naveway</string>
+            <key>NSSendFileTypes</key><array><string>public.image</string></array>
+        </dict>
+    </array>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
     <key>NSMicrophoneUsageDescription</key><string>Naveway records your microphone when you enable it for screen recording.</string>

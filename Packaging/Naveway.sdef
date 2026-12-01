@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
+<dictionary title="Naveway">
+    <suite name="Naveway Utilities" code="NWay" description="Translate text and recognize images with Naveway.">
+        <command name="request" code="NWayNReq" description="Run a translate or OCR request supplied as JSON.">
+            <cocoa class="NavewayRequestCommand"/>
+            <direct-parameter type="text" description="A JSON object containing path and body."/>
+            <result type="text" description="Recognized text, silent translation, or the status of an interactive request."/>
+        </command>
+    </suite>
+</dictionary>
