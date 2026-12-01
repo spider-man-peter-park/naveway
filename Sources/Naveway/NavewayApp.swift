@@ -1,4 +1,5 @@
 import ApplicationServices
+import Combine
 import SwiftUI
 
 @main
@@ -81,6 +82,9 @@ struct NavewayApplication: App {
             .navigationTitle(selection?.rawValue ?? Brand.name)
             .frame(minWidth: 680, minHeight: 430)
             .onOpenURL(perform: openTranslationLink)
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                reminders.start()
+            }
             .onAppear {
                 monitor.reconcile()
                 reminders.start()

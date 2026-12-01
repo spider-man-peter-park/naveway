@@ -13,10 +13,12 @@ const text = "Bonjour & 你好";
 app.openLocation("naveway://translate?text=" + encodeURIComponent(text));
 ```
 
-In an AppleScript workflow that already has a percent-encoded query value, call `open location ("naveway://translate?text=" & encodedText)`. Percent-encode the selected text before constructing the URL.
+[translate-in-naveway.applescript](../Integrations/translate-in-naveway.applescript) also accepts one text argument. Run `osascript Integrations/translate-in-naveway.applescript 'Bonjour & 你好'` from a checkout.
 
 ## PopClip and Raycast
 
-Send selected text or an argument as the `text` query parameter using the client’s URL encoding. In a Raycast Script Command, use the JavaScript snippet with the supplied argument and run it with `osascript -l JavaScript`. In a PopClip URL action, use its percent-encoded selection placeholder. Verify that text containing spaces, ampersands and Chinese characters arrives intact.
+Open [Translate-in-Naveway.popcliptxt](../Integrations/Translate-in-Naveway.popcliptxt) with PopClip to install the selection action. Add the directory containing [translate-in-naveway.sh](../Integrations/translate-in-naveway.sh) as a Raycast Script Commands directory and invoke Translate in Naveway with a text argument. The action in each client passes percent-encoded text to the same Naveway URL handler.
+
+Use each action with text containing spaces, ampersands, newlines and Chinese characters. [PopClip URL actions](https://www.popclip.app/dev/url-actions) · [Raycast Script Command arguments](https://github.com/raycast/script-commands/blob/master/documentation/ARGUMENTS.md)
 
 On a Mac, try an empty value, a value with multiple query parameters and an oversized value. Those commands do not open a translation. Verify the actual launch flow once with Naveway quit and once with its workspace already open.

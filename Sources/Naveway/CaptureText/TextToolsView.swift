@@ -5,6 +5,8 @@ struct TextToolsView: View {
     @Binding var inbox: SelectionInbox
     let selectionMessage: String?
     @ViewState private var translator = false
+    @ViewState private var imageTranslator = false
+    @ViewState private var dictionary = false
     @ViewState private var continuous = false
     @ViewState private var recognitionMode: ImageTextRecognition.Mode = .textAndQR
     @ViewState private var autoCopy = false
@@ -63,11 +65,23 @@ struct TextToolsView: View {
                 }
                 .disabled(text.isEmpty)
             }
+            HStack {
+                Button("Look Up…", systemImage: "text.book.closed") { dictionary = true }
+                if #available(macOS 15.0, *) {
+                    Button("Translate Original Image…", systemImage: "photo") { imageTranslator = true }
+                }
+            }
             if !message.isEmpty { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
         }
         .sheet(isPresented: $translator) {
             if #available(macOS 15.0, *) {
                 TranslationWorkspace(text: text)
+            }
+        }
+        .sheet(isPresented: $dictionary) { DictionaryWorkspace(initialTerm: text) }
+        .sheet(isPresented: $imageTranslator) {
+            if #available(macOS 15.0, *) {
+                ImageTranslationWorkspace()
             }
         }
         .onChange(of: inbox.revision, initial: true) {

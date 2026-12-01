@@ -65,60 +65,54 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
             confirmation.addButton(withTitle: "Keep Draft")
             confirmation.addButton(withTitle: "Discard Recording")
             guard confirmation.runModal() == .alertSecondButtonReturn else { return false }
-            discard()
-            return phase == .idle
+            return discard()
         default: return false
         }
     }
 
-    func restart(systemAudio: Bool, microphone: Bool) async {
-        guard await prepareToLeave("record again"), phase == .idle else { return }
-        await start(systemAudio: systemAudio, microphone: microphone)
+    func restart(source: RecordingSource, systemAudio: Bool, microphone: Bool) async {
+        guard await prepareToLeave("record again") else { return }
+        movie = nil
+        phase = .idle
+        await start(source: source, systemAudio: systemAudio, microphone: microphone)
     }
 
-    func start(systemAudio: Bool, microphone: Bool) async {
+    func start(source: RecordingSource, systemAudio: Bool, microphone: Bool) async {
         guard phase == .idle else { return }
         stopWhenStarted = false
         phase = .starting
         if microphone, AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
             phase = .starting
             guard await AVCaptureDevice.requestAccess(for: .audio) else {
-                phase = movie == nil ? .idle : .ready
+                restoreDraft()
                 message = "Allow microphone access in System Settings to record your microphone."
                 return
             }
         }
         guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
-            phase = movie == nil ? .idle : .ready
+            restoreDraft()
             message = "Allow screen recording in System Settings, then reopen Naveway."
             return
         }
 
         if stopWhenStarted {
-            phase = .idle
+            restoreDraft()
             message = "Recording cancelled."
             return
         }
         message = ""
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) else {
-                throw CocoaError(.fileReadUnknown, userInfo: [
-                    NSLocalizedDescriptionKey: "The main display is unavailable."
-                ])
-            }
-            let ownApps = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
-            let filter = SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
+            let (filter, width, height) = try await RecordingSourcePicker.filter(for: source)
             let config = SCStreamConfiguration()
-            config.width = CGDisplayPixelsWide(display.displayID)
-            config.height = CGDisplayPixelsHigh(display.displayID)
+            config.width = width
+            config.height = height
             config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
             config.capturesAudio = systemAudio
             config.excludesCurrentProcessAudio = true
             config.captureMicrophone = microphone
 
             guard !stopWhenStarted else {
-                phase = .idle
+                restoreDraft()
                 message = "Recording cancelled."
                 return
             }
@@ -164,20 +158,25 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
             try drafts.save(movie, to: destination)
             restoreDraft()
             message = "Saved \(destination.lastPathComponent)."
-            return phase == .idle
+            return true
         } catch {
             message = error.localizedDescription
             return false
         }
     }
 
-    func discard() {
-        guard phase == .ready, let movie, let drafts else { return }
+    @discardableResult
+    func discard() -> Bool {
+        guard phase == .ready, let movie, let drafts else { return false }
         do {
             try drafts.discard(movie)
             restoreDraft()
             if phase == .idle { message = "Unsaved recording discarded." }
-        } catch { message = error.localizedDescription }
+            return true
+        } catch {
+            message = error.localizedDescription
+            return false
+        }
     }
 
     nonisolated func recordingOutputDidStartRecording(_ recordingOutput: SCRecordingOutput) {}
@@ -228,8 +227,48 @@ struct RecordingView: View {
     @ViewState private var systemAudio = false
     @ViewState private var microphone = false
     @ViewState private var discardPrompt = false
+    @ViewState private var windowMode = false
+    @ViewState private var windowID: CGWindowID?
+    @ViewState private var windows: [RecordingWindowOption] = []
+    @ViewState private var windowsAreLoading = false
+    @ViewState private var windowError: String?
+
+    private var source: RecordingSource? {
+        windowMode ? windowID.map(RecordingSource.window) : .mainDisplay
+    }
+
+    private var canChoose: Bool { recorder.phase == .idle || recorder.phase == .ready }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Picker("Source", selection: $windowMode) {
+                Text("Main Display").tag(false)
+                Text("Window").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .disabled(!canChoose)
+            if windowMode {
+                HStack {
+                    Picker("Window", selection: $windowID) {
+                        Text("Choose a window").tag(nil as CGWindowID?)
+                        ForEach(windows) { option in
+                            Text(option.label).tag(Optional(option.id))
+                        }
+                    }
+                    Button("Refresh Windows", systemImage: "arrow.clockwise") { Task { await loadWindows() } }
+                        .disabled(windowsAreLoading)
+                        .labelStyle(.iconOnly)
+                    if windowsAreLoading { ProgressView().controlSize(.small) }
+                }
+                .disabled(!canChoose)
+                .task { await loadWindows() }
+                if let windowError { Text(windowError).foregroundStyle(.secondary) }
+            }
+            recordingControls
+        }
+    }
+
+    private var recordingControls: some View {
         HStack {
             Toggle("System Audio", isOn: $systemAudio)
                 .disabled(recorder.phase != .idle && recorder.phase != .ready)
@@ -237,14 +276,18 @@ struct RecordingView: View {
                 .disabled(recorder.phase != .idle && recorder.phase != .ready)
             switch recorder.phase {
             case .idle:
-                Button("Record Main Display", systemImage: "record.circle") {
-                    Task { await recorder.start(systemAudio: systemAudio, microphone: microphone) }
+                Button("Record", systemImage: "record.circle") {
+                    guard let source else { return }
+                    Task { await recorder.start(source: source, systemAudio: systemAudio, microphone: microphone) }
                 }
+                .disabled(source == nil)
             case .ready:
                 Button("Save MP4…") { recorder.save() }
                 Button("Record Again…") {
-                    Task { await recorder.restart(systemAudio: systemAudio, microphone: microphone) }
+                    guard let source else { return }
+                    Task { await recorder.restart(source: source, systemAudio: systemAudio, microphone: microphone) }
                 }
+                .disabled(source == nil)
                 Button("Discard…") { discardPrompt = true }
             case .recording:
                 Button("Stop Recording", systemImage: "stop.circle") { Task { await recorder.stop() } }
@@ -256,11 +299,28 @@ struct RecordingView: View {
         }
         .toggleStyle(.checkbox)
         .confirmationDialog("Discard the unsaved recording?", isPresented: $discardPrompt) {
-            Button("Discard Recording", role: .destructive, action: recorder.discard)
+            Button("Discard Recording", role: .destructive) { recorder.discard() }
             Button("Cancel", role: .cancel) {}
         }
         if !recorder.message.isEmpty { Text(recorder.message).foregroundStyle(.secondary) }
     }
+
+    private func loadWindows() async {
+        guard !windowsAreLoading else { return }
+        windowsAreLoading = true
+        windowError = nil
+        defer { windowsAreLoading = false }
+        do {
+            windows = try await RecordingSourcePicker.windows()
+            if !windows.contains(where: { $0.id == windowID }) { windowID = nil }
+            if windows.isEmpty { windowError = "No eligible windows on screen." }
+        } catch {
+            windows = []
+            windowID = nil
+            windowError = error.localizedDescription
+        }
+    }
+
 }
 
 

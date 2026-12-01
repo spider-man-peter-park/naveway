@@ -280,7 +280,13 @@ struct AppsView: View {
         } message: {
             Text("Use a bundle with a valid identifier other than Naveway’s.")
         }
-        .sheet(item: $cleanup) { CleanupPreview(scope: $0) }
+        .sheet(item: $cleanup) { scope in
+            if case .launchAgents = scope {
+                LaunchAgentsManagement()
+            } else {
+                CleanupPreview(scope: scope)
+            }
+        }
         .task(id: refreshID) {
             let result = await Task.detached(priority: .utility) { InstalledApp.discover() }.value
             if !Task.isCancelled { apps = result; loaded = true }

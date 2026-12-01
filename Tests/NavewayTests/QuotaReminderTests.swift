@@ -4,6 +4,58 @@ import Testing
 @testable import Naveway
 
 struct QuotaReminderTests {
+    @MainActor
+    @Test func revokedPermissionStopsBeforeTheAccountRequest() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("codex-" + suite)
+        let setup = QuotaReminders(home: home, defaults: defaults, isAuthorized: { false },
+                                   requestAuthorization: { true }, readQuota: { _ in
+            Issue.record("A denied worker must not contact Codex.")
+            throw CancellationError()
+        })
+        await setup.update(\.lowQuotaEnabled, to: true)
+
+        var permitted = true
+        var requests: [URL] = []
+        let reminders = QuotaReminders(home: home, defaults: defaults, isAuthorized: { permitted },
+                                       readQuota: { requestedHome in
+            requests.append(requestedHome)
+            return QuotaSnapshot(fiveHour: nil, weekly: nil, updatedAt: Date(), source: .logCache)
+        })
+        let firstPoll = await reminders.pollOnce()
+        #expect(firstPoll)
+        permitted = false
+        let revokedPoll = await reminders.pollOnce()
+        #expect(!revokedPoll)
+        #expect(requests == [home.resolvingSymlinksInPath().standardizedFileURL])
+        #expect(reminders.message?.contains("System Settings") == true)
+    }
+
+    @MainActor
+    @Test func optInIsScopedToTheCodexHome() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("codex-" + suite)
+        let homeA = root.appendingPathComponent("a")
+        let homeB = root.appendingPathComponent("b")
+        let first = QuotaReminders(home: homeA, defaults: defaults, isAuthorized: { false },
+                                   requestAuthorization: { true })
+        await first.update(\.lowQuotaEnabled, to: true)
+        let reopenedFirst = QuotaReminders(home: homeA, defaults: defaults)
+        let other = QuotaReminders(home: homeB, defaults: defaults, isAuthorized: { true }, readQuota: { _ in
+            Issue.record("System permission alone does not opt a different Codex home in.")
+            throw CancellationError()
+        })
+
+        #expect(reopenedFirst.options.lowQuotaEnabled)
+        #expect(!other.options.anyEnabled)
+        let otherPoll = await other.pollOnce()
+        #expect(!otherPoll)
+    }
+
     @Test func onlyFreshAccountReadingsWarnAndRecoveryIsDeduplicated() throws {
         let now = Date(timeIntervalSince1970: 10_000)
         var engine = ReminderEngine(scope: "naveway.test")
