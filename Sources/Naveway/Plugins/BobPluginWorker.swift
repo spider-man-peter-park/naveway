@@ -20,6 +20,7 @@ struct BobReply: Codable {
     var text: String?
     var audio: Data?
     var error: String?
+    var sourceLanguage: String?
 }
 
 enum BobPluginRunner {

@@ -38,6 +38,7 @@ struct BobService: Codable, Identifiable {
     var enabled = false
     var options: [String: String] = [:]
     var hosts: [String] = []
+    var credentialsAccount: String?
     var id: String { package.id }
 }
 
@@ -128,8 +129,33 @@ enum BobPluginArchive {
 
 actor BobPluginStore {
     static let shared = BobPluginStore(file: URL.applicationSupportDirectory.appending(path: "Naveway/BobPlugins.json"))
+    static let didChange = Notification.Name("NavewayBobServicesChanged")
     private let file: URL
-    init(file: URL) { self.file = file }
+    private let vault: any BobSecretVault
+    private var session: [String: [String: String]] = [:]
+
+    init(file: URL, vault: any BobSecretVault = BobKeychainVault()) {
+        self.file = file
+        self.vault = vault
+    }
+
+    func credentials(id: String, version: String) throws -> [String: String] {
+        guard let service = try list().first(where: { $0.id == id && $0.package.info.version == version }) else {
+            throw BobPluginFailure("The plugin changed. Reopen its settings.")
+        }
+        if let account = service.credentialsAccount { return try vault.load(account: account) }
+        return session[id] ?? [:]
+    }
+
+    func runnable(id: String, kind: BobPluginKind) throws -> BobJob {
+        guard let service = try list().first(where: { $0.id == id && $0.enabled && $0.package.info.category == kind }) else {
+            throw BobPluginFailure("The selected plugin is disabled or was removed.")
+        }
+        var job = BobJob(service: service, inspect: false)
+        if let account = service.credentialsAccount { job.sessionOptions = try vault.load(account: account) }
+        else { job.sessionOptions = session[id] ?? [:] }
+        return job
+    }
 
     func list() throws -> [BobService] {
         do { return try JSONDecoder().decode([BobService].self, from: Data(contentsOf: file)) }
@@ -137,7 +163,9 @@ actor BobPluginStore {
     }
 
     func install(_ package: BobPluginPackage) throws {
-        var items = try list()
+        let previous = try list()
+        var items = previous
+        var retiring: String?
         if let index = items.firstIndex(where: { $0.id == package.id }) {
             let old = items[index]
             guard old.package.info.category == package.info.category,
@@ -145,13 +173,17 @@ actor BobPluginStore {
                 throw BobPluginFailure("An update must retain the category and have a newer version.")
             }
             // Updating executable code requires the user to grant external access again.
+            retiring = old.credentialsAccount
             items[index] = BobService(package: package)
         } else { items.append(BobService(package: package)) }
-        try save(items)
+        try commit(items, previous: previous, retiring: retiring)
+        session[package.id] = nil
     }
 
-    func configure(id: String, version: String, enabled: Bool, options: [String: String], hosts: [String]) throws {
-        var items = try list()
+    func configure(id: String, version: String, enabled: Bool, options: [String: String], hosts: [String],
+                   rememberSecrets: Bool = false) throws {
+        let previous = try list()
+        var items = previous
         guard let i = items.firstIndex(where: { $0.id == id && $0.package.info.version == version }) else {
             throw BobPluginFailure("This plugin has changed. Reopen it to configure the current version.")
         }
@@ -163,10 +195,35 @@ actor BobPluginStore {
         items[i].enabled = enabled
         items[i].options = options.filter { persistable.contains($0.key) }
         items[i].hosts = normalized.sorted()
-        try save(items)
+        let privateFields = Set((items[i].package.info.options ?? []).filter(\.secret).map(\.id))
+        let secrets = options.filter { privateFields.contains($0.key) && !$0.value.isEmpty }
+        let oldAccount = items[i].credentialsAccount
+        let account = rememberSecrets && !secrets.isEmpty ? UUID().uuidString : nil
+        if let account { try vault.save(secrets, account: account) }
+        items[i].credentialsAccount = account
+        do {
+            try commit(items, previous: previous, retiring: oldAccount)
+        } catch {
+            if let account { try vault.remove(account: account) }
+            throw error
+        }
+        session[id] = account == nil ? secrets : nil
     }
 
-    func remove(id: String) throws { try save(list().filter { $0.id != id }) }
+    func remove(id: String) throws {
+        let previous = try list()
+        try commit(previous.filter { $0.id != id }, previous: previous, retiring: previous.first { $0.id == id }?.credentialsAccount)
+        session[id] = nil
+    }
+
+    private func commit(_ items: [BobService], previous: [BobService], retiring account: String?) throws {
+        try save(items)
+        if let account {
+            do { try vault.remove(account: account) }
+            catch { try save(previous); throw error }
+        }
+        NotificationCenter.default.post(name: Self.didChange, object: nil)
+    }
 
     private func save(_ items: [BobService]) throws {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true,

@@ -9,6 +9,7 @@ struct TextToolsView: View {
     @ViewState private var imageTranslator = false
     @ViewState private var dictionary = false
     @ViewState private var continuous = false
+    @AppStorage("bob.workflow.ocr") private var ocrProvider = ""
     @ViewState private var recognitionMode: ImageTextRecognition.Mode = .textAndQR
     @ViewState private var autoCopy = false
     @ViewState private var presentationID = 0
@@ -32,19 +33,27 @@ struct TextToolsView: View {
                 }
                 Button("Recognize Images…", systemImage: "text.viewfinder", action: selectImages)
                 Button("Recognize Screen…", systemImage: "viewfinder", action: selectRegion)
-                if recognizing { ProgressView().controlSize(.small).accessibilityLabel("Recognizing text") }
+
             }
             .disabled(recognizing)
             HStack {
-                Picker("Offline OCR", selection: $recognitionMode) {
-                    ForEach(ImageTextRecognition.Mode.allCases) { Text($0.rawValue).tag($0) }
+                BobWorkflowPicker(kind: .ocr, title: "OCR service", nativeName: "Apple Vision", selection: $ocrProvider)
+                if ocrProvider.isEmpty {
+                    Picker("Offline OCR", selection: $recognitionMode) {
+                        ForEach(ImageTextRecognition.Mode.allCases) { Text($0.rawValue).tag($0) }
+                    }.fixedSize()
                 }
-                .fixedSize()
                 Toggle("Append OCR", isOn: $continuous)
                 Toggle("Copy OCR Result", isOn: $autoCopy)
             }
             .toggleStyle(.checkbox)
             .disabled(recognizing)
+            if recognizing {
+                HStack {
+                    ProgressView().controlSize(.small).accessibilityLabel("Recognizing text")
+                    Button("Cancel Recognition") { cancelRecognition() }
+                }
+            }
             TextEditor(text: $text)
                 .font(.body)
                 .padding(8)
@@ -93,15 +102,13 @@ struct TextToolsView: View {
             }
         }
         .onChange(of: inbox.revision, initial: true) {
-            recognitionTask?.cancel()
-            recognitionTask = nil
-            recognizing = false
+            cancelRecognition()
             guard let selected = inbox.consume() else { return }
             text = selected
             message = ""
             presentationID += 1
         }
-        .onDisappear { recognitionTask?.cancel() }
+        .onDisappear { cancelRecognition() }
         .onChange(of: selectionMessage, initial: true) {
             if let selectionMessage { message = selectionMessage }
         }
@@ -117,7 +124,11 @@ struct TextToolsView: View {
         guard picker.runModal() == .OK else { return }
         let urls = picker.urls
         let mode = recognitionMode
-        recognize { try await ImageTextRecognition.recognizeFiles(urls, mode: mode) }
+        let provider = ocrProvider
+        recognize {
+            if provider.isEmpty { return try await ImageTextRecognition.recognizeFiles(urls, mode: mode) }
+            return try await BobWorkflowServices.recognizeFiles(urls, with: provider)
+        }
     }
 
     private func selectRegion() {
@@ -126,9 +137,12 @@ struct TextToolsView: View {
             return
         }
         let mode = recognitionMode
+        let provider = ocrProvider
         recognize {
             guard let capture = try await captureRegion() else { return nil }
-            let text = try await ImageTextRecognition.recognize(capture, mode: mode)
+            let text: String
+            if provider.isEmpty { text = try await ImageTextRecognition.recognize(capture, mode: mode) }
+            else { text = try await BobWorkflowServices.recognize(capture, with: provider) }
             return ImageTextRecognition.Batch(texts: [text])
         }
     }
@@ -141,6 +155,12 @@ struct TextToolsView: View {
         }
         try await Task.sleep(for: .milliseconds(200))
         return try await ScreenCapture.capture(.region)
+    }
+
+    private func cancelRecognition() {
+        recognitionTask?.cancel()
+        recognitionTask = nil
+        recognizing = false
     }
 
     private func recognize(load: @escaping @MainActor () async throws -> ImageTextRecognition.Batch?) {

@@ -93,6 +93,8 @@ private struct BobServiceView: View {
     let didSave: () async -> Void
     let remove: () -> Void
     @ViewState private var enabled = false
+    @ViewState private var rememberSecrets = false
+    @ViewState private var credentialsLoaded = false
     @ViewState private var options: [String: String] = [:]
     @ViewState private var hosts = ""
     @ViewState private var source = "auto"
@@ -117,8 +119,13 @@ private struct BobServiceView: View {
                         ForEach(option.menuValues ?? [], id: \.value) { Text($0.title).tag($0.value) }
                     }
                 } else if option.secret {
-                    SecureField(option.title + " (this session)", text: value)
+                    SecureField(option.title, text: value)
                 } else { TextField(option.title, text: value) }
+            }
+            if (service.package.info.options ?? []).contains(where: \.secret) {
+                Toggle("Remember private options in Keychain", isOn: $rememberSecrets)
+                Text(rememberSecrets ? "Private options will be available after relaunch." : "Private options are available until Naveway quits.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             TextField("Allowed HTTPS hosts (comma-separated)", text: $hosts)
             HStack {
@@ -126,14 +133,15 @@ private struct BobServiceView: View {
                     Task {
                         do {
                             try await BobPluginStore.shared.configure(id: service.id, version: service.package.info.version, enabled: enabled,
-                                                                      options: options, hosts: hosts.components(separatedBy: ","))
+                                                                      options: options, hosts: hosts.components(separatedBy: ","),
+                                                                      rememberSecrets: rememberSecrets)
                             await didSave()
                             status = "Settings saved."
                         } catch { status = error.localizedDescription }
                     }
                 }
                 Button("Remove…", role: .destructive, action: remove)
-            }.disabled(task != nil)
+            }.disabled(task != nil || !credentialsLoaded)
             Divider()
             if service.package.info.category == .ocr {
                 Button(imageURL?.lastPathComponent ?? "Choose Image…") {
@@ -171,7 +179,11 @@ private struct BobServiceView: View {
             enabled = service.enabled
             hosts = service.hosts.joined(separator: ", ")
             options = service.options
+            rememberSecrets = service.credentialsAccount != nil
             do {
+                let privateOptions = try await BobPluginStore.shared.credentials(id: service.id, version: service.package.info.version)
+                options.merge(privateOptions) { _, current in current }
+                credentialsLoaded = true
                 let reply = try await BobPluginRunner.invoke(BobJob(service: service, inspect: true), timeout: 8)
                 languages = reply.languages ?? []
                 let concrete = languages.filter { $0 != "auto" }

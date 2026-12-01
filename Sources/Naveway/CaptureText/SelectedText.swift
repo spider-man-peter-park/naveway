@@ -45,22 +45,44 @@ struct SpeechActions: View {
     var language: String? = nil
     var title = "Read Aloud"
     var original: Original? = nil
+    @AppStorage("bob.workflow.tts") private var provider = ""
     @ViewState private var synthesizer = AVSpeechSynthesizer()
+    @ViewState private var player: AVAudioPlayer?
+    @ViewState private var request: Task<Void, Never>?
+    @ViewState private var message = ""
 
     var body: some View {
-        if let original {
-            readButton(original.title, text: original.text, language: original.language)
-        }
+        BobWorkflowPicker(kind: .tts, title: "Voice", nativeName: "System voice", selection: $provider)
+        if let original { readButton(original.title, text: original.text, language: original.language) }
         readButton(title, text: text, language: language)
-        Button("Stop", systemImage: "stop.fill") {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
-        .onDisappear { synthesizer.stopSpeaking(at: .immediate) }
+        Button("Stop", systemImage: "stop.fill", action: stop)
+            .onChange(of: text) { stop() }
+            .onChange(of: original?.text) { stop() }
+            .onChange(of: provider) { stop() }
+            .onDisappear { stop() }
+        if !message.isEmpty { Text(message).font(.caption).foregroundStyle(.secondary) }
     }
 
     private func readButton(_ title: String, text: String, language: String?) -> some View {
         Button(title, systemImage: "speaker.wave.2") {
-            synthesizer.stopSpeaking(at: .immediate)
+            stop()
+            if !provider.isEmpty {
+                let selected = provider
+                message = "Generating audio…"
+                request = Task {
+                    do {
+                        let audio = try await BobWorkflowServices.speech(text, language: language, with: selected)
+                        try Task.checkCancellation()
+                        let output = try AVAudioPlayer(data: audio)
+                        guard output.play() else { throw BobPluginFailure("The generated audio could not be played.") }
+                        player = output
+                        message = ""
+                    } catch {
+                        if !Task.isCancelled { message = error.localizedDescription }
+                    }
+                }
+                return
+            }
             let utterance = AVSpeechUtterance(string: text)
             if let language {
                 utterance.voice = AVSpeechSynthesisVoice(language: language)
@@ -69,5 +91,14 @@ struct SpeechActions: View {
             synthesizer.speak(utterance)
         }
         .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    private func stop() {
+        request?.cancel()
+        request = nil
+        player?.stop()
+        player = nil
+        synthesizer.stopSpeaking(at: .immediate)
+        message = ""
     }
 }
