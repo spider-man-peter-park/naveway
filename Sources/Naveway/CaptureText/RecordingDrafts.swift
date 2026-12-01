@@ -27,7 +27,7 @@ struct RecordingDrafts {
                 let b = (try? $1.resourceValues(forKeys: dates).creationDate) ?? .distantPast
                 return a == b ? $0.path < $1.path : a < b
             }
-            .map { $0.appendingPathComponent(filename) }
+            .map { root.appendingPathComponent($0.lastPathComponent).appendingPathComponent(filename) }
             .first(where: containsData)
     }
 

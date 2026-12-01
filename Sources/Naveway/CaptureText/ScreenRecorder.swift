@@ -268,6 +268,7 @@ struct RecordingView: View {
         }
     }
 
+    @ViewBuilder
     private var recordingControls: some View {
         HStack {
             Toggle("System Audio", isOn: $systemAudio)
