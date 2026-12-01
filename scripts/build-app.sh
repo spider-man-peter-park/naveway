@@ -16,6 +16,7 @@ done
 install -m 644 Packaging/Naveway.sdef LICENSE Brand/palette.json Packaging/CodexMeter-LICENSE.txt "$contents/Resources/"
 # CodexMeterCore checks the packaged resource directory before its SwiftPM fallback.
 ditto "$bin/CodexMeter_CodexMeterCore.bundle" "$contents/Resources/CodexMeter_CodexMeterCore.bundle"
+python3 scripts/package-service-plugins.py "$contents/Resources/ServicePlugins"
 codesign --force --sign - "$stage/Naveway.app"
 codesign --verify --strict "$stage/Naveway.app"
 "$contents/MacOS/Naveway" --verify-resources

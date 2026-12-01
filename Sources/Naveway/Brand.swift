@@ -47,6 +47,6 @@ enum Brand {
               let data = try? Data(contentsOf: directory.appendingPathComponent("MenuBarTemplate.png")),
               let menu = NSBitmapImageRep(data: data)
         else { return false }
-        return menu.pixelsWide == 18 && menu.pixelsHigh == 18 && template("MenuBarTemplate", points: 18).isTemplate
+        return BundledServices.all.allSatisfy { $0.url != nil } && menu.pixelsWide == 18 && menu.pixelsHigh == 18 && template("MenuBarTemplate", points: 18).isTemplate
     }
 }

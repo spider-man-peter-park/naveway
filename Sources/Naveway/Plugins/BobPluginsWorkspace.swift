@@ -16,6 +16,14 @@ struct BobPluginsWorkspace: View {
     var body: some View {
         HSplitView {
             VStack(alignment: .leading) {
+                Menu("Add a Service") {
+                    ForEach(BundledServices.all) { item in
+                        Button(item.title) {
+                            if let url = item.url { inspectPackage(url) }
+                            else { message = "This service is available in the packaged Naveway app." }
+                        }
+                    }
+                }.disabled(loading)
                 Button("Install Plugin…", systemImage: "plus", action: choosePackage).disabled(loading)
                 List(services, selection: $selection) { service in
                     VStack(alignment: .leading) {
@@ -75,6 +83,10 @@ struct BobPluginsWorkspace: View {
         let picker = NSOpenPanel()
         picker.allowedContentTypes = [UTType(filenameExtension: "bobplugin") ?? .data]
         guard picker.runModal() == .OK, let url = picker.url else { return }
+        inspectPackage(url)
+    }
+
+    private func inspectPackage(_ url: URL) {
         loading = true
         message = ""
         Task {
@@ -127,6 +139,12 @@ private struct BobServiceView: View {
                 Toggle("Remember private options in Keychain", isOn: $rememberSecrets)
                 Text(rememberSecrets ? "Private options will be available after relaunch." : "Private options are available until Naveway quits.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            if let bundled = BundledServices.all.first(where: { $0.id == service.id }) {
+                HStack {
+                    Text(bundled.host).font(.caption).textSelection(.enabled)
+                    Button("Use Provider Host") { hosts = bundled.host }
+                }
             }
             TextField("Allowed HTTPS hosts (comma-separated)", text: $hosts)
             HStack {

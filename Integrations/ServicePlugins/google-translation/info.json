@@ -1,0 +1,21 @@
+{
+  "identifier": "io.github.naveway.google.translation",
+  "version": "1.0.0",
+  "name": "Google Cloud Translation",
+  "category": "translate",
+  "author": "Naveway contributors",
+  "homepage": "https://docs.cloud.google.com/translate/docs/reference/rest/v2/translate",
+  "summary": "Connect to Google Cloud Translation using your own account.",
+  "minBobVersion": "1.8.0",
+  "navewayHost": "translation.googleapis.com",
+  "options": [
+    {
+      "identifier": "key",
+      "type": "text",
+      "title": "API key",
+      "textConfig": {
+        "type": "secure"
+      }
+    }
+  ]
+}
