@@ -42,6 +42,8 @@ enum ToolPage: String, CaseIterable, Identifiable {
 
 @MainActor
 struct NavewayApplication: App {
+    init() { DeviceActivityObserver.shared.restore() }
+
     @NSApplicationDelegateAdaptor(NavewayRecordingDelegate.self) private var recordingDelegate
     @ViewState private var selection: ToolPage? = .capture
     @ViewState private var monitor = MonitorModel()
@@ -90,7 +92,6 @@ struct NavewayApplication: App {
                 reminders.start()
             }
             .onAppear {
-                DeviceActivityObserver.shared.restore()
                 monitor.reconcile()
                 reminders.start()
                 shortcutAvailable = shortcut.install(action: translateSelection)
