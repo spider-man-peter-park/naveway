@@ -104,6 +104,7 @@ struct TranslationContext: Equatable {
     let provider: TranslationProvider
     let sourceLanguage: TranslationLanguage?
     let target: TranslationLanguage
+    var externalService: TranslationComparisonService.Identity? = nil
 }
 
 struct TranslationRequest: Equatable {

@@ -101,7 +101,11 @@ struct TranslationWorkspace: View {
     @AppStorage("translation.saveHistory") private var saveHistory = false
     @AppStorage("translation.history") private var savedHistory = Data()
     @AppStorage("translation.recentHistoryLimit") private var recentLimit = 50
-    @ViewState private var provider: TranslationProvider = .apple
+    @AppStorage("translation.singleProvider") private var provider: TranslationProvider = .apple
+    @AppStorage("bob.workflow.single") private var externalID: String?
+    @ViewState private var plugins: [TranslationComparisonService] = []
+    @ViewState private var revision = 0
+    @ViewState private var comparing = false
     @ViewState private var language: TranslationLanguage = .english
     @ViewState private var sourceLanguage: TranslationLanguage?
     @ViewState private var config: TranslationSession.Configuration?
@@ -115,8 +119,12 @@ struct TranslationWorkspace: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Picker("Service", selection: $provider) {
-                    ForEach(TranslationProvider.allCases) { Text($0.rawValue).tag($0) }
+                Picker("Service", selection: Binding(get: { externalID ?? provider.rawValue }, set: { id in
+                    if let native = TranslationProvider(rawValue: id) { provider = native; externalID = nil }
+                    else { externalID = id }
+                })) {
+                    ForEach(TranslationProvider.allCases) { Text($0.rawValue).tag($0.rawValue) }
+                    ForEach(plugins, id: \.identity.id) { Text($0.identity.title).tag($0.identity.id) }
                 }
                 Picker("Source", selection: $sourceLanguage) {
                     Text("Automatic").tag(nil as TranslationLanguage?)
@@ -131,7 +139,11 @@ struct TranslationWorkspace: View {
                 if busy { ProgressView().controlSize(.small) }
             }
             .disabled(busy)
-            if provider != .apple {
+            HStack {
+                Button("Compare Services…") { comparing = true }.disabled(busy)
+                if busy { Button("Cancel Translation") { networkTask?.cancel(); submittedTranslationEnded() } }
+            }
+            if externalID == nil && provider != .apple {
                 HStack {
                     SecureField("DeepL API key", text: $key)
                     Button("Save Key") {
@@ -197,7 +209,7 @@ struct TranslationWorkspace: View {
         .padding(24)
         .frame(minWidth: 600, minHeight: 450)
         .translationTask(config) { [submitted] session in
-            guard let request = submitted, request.context.provider == .apple else { return }
+            guard let request = submitted, request.context.externalService == nil, request.context.provider == .apple else { return }
             do {
                 let response = try await session.translate(request.context.text)
                 guard !Task.isCancelled else { return }
@@ -207,6 +219,14 @@ struct TranslationWorkspace: View {
                 fail(error, for: request)
             }
         }
+        .sheet(isPresented: $comparing) { ComparisonWorkspace(text: text) }
+        .task(id: revision) {
+            do {
+                plugins = try await BobWorkflowServices.translationAdapters()
+                if let externalID, !plugins.contains(where: { $0.identity.id == externalID }) { self.externalID = nil }
+            } catch { message = error.localizedDescription }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: BobPluginStore.didChange).receive(on: RunLoop.main)) { _ in revision += 1 }
         .onChange(of: provider) { key = "" }
         .onChange(of: context) {
             message = nil
@@ -233,7 +253,8 @@ struct TranslationWorkspace: View {
     }
 
     private var context: TranslationContext {
-        TranslationContext(text: text, provider: provider, sourceLanguage: sourceLanguage, target: language)
+        TranslationContext(text: text, provider: provider, sourceLanguage: sourceLanguage, target: language,
+                           externalService: plugins.first { $0.identity.id == externalID }?.identity)
     }
 
     private var busy: Bool { submitted != nil }
@@ -283,7 +304,20 @@ struct TranslationWorkspace: View {
         message = nil
         presentation = nil
         submitted = request
-        if request.context.provider == .apple {
+        if let externalID {
+            guard let plugin = plugins.first(where: { $0.identity.id == externalID }) else {
+                fail(BobPluginFailure("The selected plugin is unavailable."), for: request)
+                return
+            }
+            networkTask = Task {
+                do {
+                    let reply = try await plugin.translate(.init(text: request.context.text,
+                        sourceLanguage: request.context.sourceLanguage?.rawValue, targetLanguage: request.context.target.rawValue))
+                    try Task.checkCancellation()
+                    complete(reply.text, for: request, detectedSource: reply.detectedSourceLanguage)
+                } catch { if !Task.isCancelled { fail(error, for: request) } }
+            }
+        } else if request.context.provider == .apple {
             let source = request.context.sourceLanguage.map { Locale.Language(identifier: $0.rawValue) }
             let target = Locale.Language(identifier: request.context.target.rawValue)
             if config?.source == source, config?.target == target {
@@ -316,12 +350,13 @@ struct TranslationWorkspace: View {
         message = error.localizedDescription
     }
 
-    private func complete(_ output: String, for request: TranslationRequest) {
+    private func complete(_ output: String, for request: TranslationRequest, detectedSource: String? = nil) {
         guard submitted?.id == request.id, context == request.context else { return }
         let submittedContext = request.context
         let entry = SavedTranslation(id: UUID(), source: submittedContext.text, result: output,
-                                     provider: submittedContext.provider.rawValue, language: submittedContext.target.rawValue,
-                                     sourceLanguage: submittedContext.sourceLanguage?.rawValue, favorite: false)
+                                     provider: submittedContext.externalService.map { $0.title + " [" + $0.id + "]" } ?? submittedContext.provider.rawValue,
+                                     language: submittedContext.target.rawValue,
+                                     sourceLanguage: detectedSource ?? submittedContext.sourceLanguage?.rawValue, favorite: false)
         presentation = .current(entry, submittedContext)
         submittedTranslationEnded()
         if saveHistory {
