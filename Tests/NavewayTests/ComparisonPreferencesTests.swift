@@ -16,6 +16,17 @@ struct ComparisonPreferencesTests {
         #expect(choices.selected(available: available) == ["apple", "remote"])
     }
 
+    @Test func discoveryCannotDropPersistedExternalSelection() {
+        let available = ["apple", "remote", "bob.fixture"]
+        var choices = ComparisonPreferences(data: Data(), fallback: "apple")
+        choices.set("bob.fixture", enabled: true, available: available)
+        choices.move("bob.fixture", by: -1, available: available)
+        var restored = ComparisonPreferences(data: choices.data, fallback: "apple")
+        restored.set("apple", enabled: false, available: nil)
+        restored.move("apple", by: -1, available: nil)
+        #expect(restored.selected(available: available) == ["bob.fixture", "apple"])
+    }
+
     @MainActor @Test func returnsEarlyAppleResponsesAndRejectsReplacedRequests() async throws {
         let gate = ComparisonAppleResult()
         let stale = UUID()

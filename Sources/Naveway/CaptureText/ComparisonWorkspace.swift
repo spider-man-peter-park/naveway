@@ -41,7 +41,7 @@ struct ComparisonWorkspace: View {
     let text: String
     var loadExternalServices: () async throws -> [TranslationComparisonService] = { try await BobWorkflowServices.translationAdapters() }
     @Environment(\.dismiss) private var dismiss
-    @ViewState private var external: [TranslationComparisonService] = []
+    @ViewState private var external: [TranslationComparisonService]?
     @ViewState private var source: TranslationLanguage?
     @ViewState private var target = TranslationLanguage.english
     @AppStorage("translation.compare.serviceOrder") private var savedOrder = Data()
@@ -63,12 +63,14 @@ struct ComparisonWorkspace: View {
     }
 
     private var serviceList: [TranslationComparisonService.Identity] {
-        TranslationProvider.allCases.map(BuiltInComparisonServices.identity(for:)) + external.map(\.identity)
+        TranslationProvider.allCases.map(BuiltInComparisonServices.identity(for:)) + (external ?? []).map(\.identity)
     }
 
     private var preferences: ComparisonPreferences {
         ComparisonPreferences(data: savedOrder, fallback: BuiltInComparisonServices.identity(for: .apple).id)
     }
+
+    private var availableIDs: [String]? { external.map { _ in serviceList.map(\.id) } }
 
     private var selected: [String] { preferences.selected(available: serviceList.map(\.id)) }
 
@@ -88,7 +90,7 @@ struct ComparisonWorkspace: View {
                     ForEach(TranslationLanguage.allCases) { Text($0.title).tag($0) }
                 }
                 Button("Compare", action: compare)
-                    .disabled(selected.isEmpty || source == target ||
+                    .disabled(external == nil || selected.isEmpty || source == target ||
                               text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             .disabled(active != nil)
@@ -110,7 +112,10 @@ struct ComparisonWorkspace: View {
                         }
                         .labelStyle(.automatic)
                         .buttonStyle(.borderless)
-                        .disabled(active != nil)
+                        .disabled(external == nil || active != nil)
+                    }
+                    if external == nil {
+                        ProgressView("Loading services…").controlSize(.small)
                     }
                 }
                 .frame(minWidth: 180, idealWidth: 210)
@@ -140,11 +145,13 @@ struct ComparisonWorkspace: View {
                 external = loaded.filter { !$0.identity.id.isEmpty && known.insert($0.identity.id).inserted }
             } catch {
                 guard !Task.isCancelled else { return }
+                external = []
                 message = error.localizedDescription
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: BobPluginStore.didChange).receive(on: RunLoop.main)) { _ in
             invalidate()
+            external = nil
             serviceRevision += 1
         }
         .translationTask(configuration) { [active] session in
@@ -166,14 +173,14 @@ struct ComparisonWorkspace: View {
     private func selection(for id: String) -> Binding<Bool> {
         Binding(get: { selected.contains(id) }, set: { enabled in
             var updated = preferences
-            updated.set(id, enabled: enabled, available: serviceList.map(\.id))
+            updated.set(id, enabled: enabled, available: availableIDs)
             savedOrder = updated.data
         })
     }
 
     private func move(_ id: String, by distance: Int) {
         var updated = preferences
-        updated.move(id, by: distance, available: serviceList.map(\.id))
+        updated.move(id, by: distance, available: availableIDs)
         savedOrder = updated.data
     }
 
@@ -243,6 +250,7 @@ struct ComparisonWorkspace: View {
     }
 
     private func compare() {
+        guard let external else { return }
         let request = TranslationComparisonRequest(text: text, sourceLanguage: source?.rawValue, targetLanguage: target.rawValue)
         let comparison = Comparison(
             request: request,

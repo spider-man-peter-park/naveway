@@ -414,11 +414,20 @@ final class NavewayRecordingDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard #available(macOS 15.0, *), ScreenRecorder.shared.needsReview else { return .terminateNow }
-        guard !waitingForReview else { return .terminateLater }
+        if waitingForReview { return .terminateLater }
+        let videoNeedsReview: Bool
+        if #available(macOS 15.0, *) { videoNeedsReview = ScreenRecorder.shared.needsReview }
+        else { videoNeedsReview = false }
+        guard videoNeedsReview || MicrophoneRecorder.shared.needsReview else { return .terminateNow }
         waitingForReview = true
         Task {
-            let mayQuit = await ScreenRecorder.shared.prepareToLeave("quit")
+            var mayQuit = true
+            if #available(macOS 15.0, *), videoNeedsReview {
+                mayQuit = await ScreenRecorder.shared.prepareToLeave("quit")
+            }
+            if mayQuit, MicrophoneRecorder.shared.needsReview {
+                mayQuit = MicrophoneRecorder.shared.prepareToLeave("quit")
+            }
             waitingForReview = false
             sender.reply(toApplicationShouldTerminate: mayQuit)
         }

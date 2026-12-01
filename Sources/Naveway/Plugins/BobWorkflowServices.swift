@@ -12,8 +12,9 @@ enum BobWorkflowServices {
                                     executable: URL? = Bundle.main.executableURL) async throws -> [TranslationComparisonService] {
         try await available(.translate, store: store).map { service in
             let id = service.id
+            let version = service.package.info.version
             return TranslationComparisonService(identity: .init(id: "bob." + id, title: service.package.info.name)) { request in
-                var job = try await store.runnable(id: id, kind: .translate)
+                var job = try await store.runnable(id: id, kind: .translate, version: version)
                 job.text = request.text
                 job.from = request.sourceLanguage ?? "auto"
                 job.to = request.targetLanguage

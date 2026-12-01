@@ -73,6 +73,9 @@ final class CodexMetricsModel {
     private var logMonitor: LogMonitor?
     private var workspaceVisible = false
     private var hudVisible = false
+    private var sleeping = false
+    private var quotaGate = RecoveryRefreshGate(minimumInterval: 60, maximumBackoff: 900)
+    private var accountGate = RecoveryRefreshGate(minimumInterval: 300, maximumBackoff: 1_800)
 
     @ObservationIgnored private var quotaRequest: Task<QuotaSnapshot, Error>?
     @ObservationIgnored private var accountRequest: Task<AccountInfoSnapshot, Error>?
@@ -81,6 +84,12 @@ final class CodexMetricsModel {
     @ObservationIgnored private var logsWorker: Task<Void, Never>?
     @ObservationIgnored private var quotaWorker: Task<Void, Never>?
     @ObservationIgnored private var accountWorker: Task<Void, Never>?
+    @ObservationIgnored private var calibration: Task<Void, Never>?
+    @ObservationIgnored private lazy var recovery = CodexRefreshRecovery(
+        willSleep: { [weak self] in self?.systemWillSleep() },
+        didWake: { [weak self] canRefresh in self?.systemDidWake(canRefresh: canRefresh) },
+        reconnected: { [weak self] in self?.requestCalibration() }
+    )
 
     init(home: URL = CodexUsageSections.codexHome,
          defaults: UserDefaults = .standard,
@@ -192,7 +201,15 @@ final class CodexMetricsModel {
     func start() {
         let quotaVisible = menuInserted(.fiveHour) || menuInserted(.weekly)
         let localVisible = menuInserted(.tps) || menuInserted(.todayTokens)
-        if workspaceVisible || hudVisible || localVisible || quotaVisible {
+        let localDemand = workspaceVisible || hudVisible || localVisible || quotaVisible
+        recovery.observe(wake: localDemand || sleeping, path: automaticRefresh && quotaDemand)
+        if !automaticRefresh || !quotaDemand {
+            calibration?.cancel()
+            calibration = nil
+        }
+        guard !sleeping else { return }
+
+        if localDemand {
             if logsWorker == nil {
                 logsWorker = Task { [weak self] in
                     while !Task.isCancelled, let interval = self?.refresh.logInterval {
@@ -220,13 +237,11 @@ final class CodexMetricsModel {
             displayWorker?.cancel()
             displayWorker = nil
         }
-        if automaticRefresh && (quotaVisible || workspaceVisible || hudVisible) {
+        if automaticRefresh && quotaDemand {
             if quotaWorker == nil {
                 quotaWorker = Task { [weak self] in
                     while !Task.isCancelled, let interval = self?.refresh.quotaInterval {
-                        if let self {
-                            _ = try? await self.refreshQuota(codexHome: self.home)
-                        }
+                        await self?.refreshAutomaticQuota()
                         try? await Task.sleep(for: .seconds(interval))
                     }
                 }
@@ -239,7 +254,7 @@ final class CodexMetricsModel {
             if accountWorker == nil {
                 accountWorker = Task { [weak self] in
                     while !Task.isCancelled, let interval = self?.refresh.accountInterval {
-                        await self?.refreshAccount()
+                        await self?.refreshAutomaticAccount()
                         try? await Task.sleep(for: .seconds(interval))
                     }
                 }
@@ -259,6 +274,56 @@ final class CodexMetricsModel {
         quotaWorker = nil
         accountWorker?.cancel()
         accountWorker = nil
+    }
+
+    private var quotaDemand: Bool {
+        workspaceVisible || hudVisible || menuInserted(.fiveHour) || menuInserted(.weekly)
+    }
+
+    private func refreshAutomaticQuota() async {
+        let policy = CodexAutomaticRefreshPolicy(optedIn: automaticRefresh, hasDemand: quotaDemand,
+                                                  sleeping: sleeping, pathAvailable: recovery.pathAvailable)
+        guard policy.permitsAccountRead,
+              quotaRequest != nil || quotaGate.delay(at: Date()) == 0 else { return }
+        _ = try? await refreshQuota(codexHome: home)
+    }
+
+    private func refreshAutomaticAccount() async {
+        let policy = CodexAutomaticRefreshPolicy(optedIn: automaticRefresh, hasDemand: workspaceVisible,
+                                                  sleeping: sleeping, pathAvailable: recovery.pathAvailable)
+        guard policy.permitsAccountRead,
+              accountRequest != nil || accountGate.delay(at: Date()) == 0 else { return }
+        await refreshAccount()
+    }
+
+    private func systemWillSleep() {
+        sleeping = true
+        stopWorkers()
+        calibration?.cancel()
+        calibration = nil
+    }
+
+    private func systemDidWake(canRefresh: Bool) {
+        sleeping = false
+        now = Date()
+        if canRefresh { requestCalibration() }
+        start()
+    }
+
+    private func requestCalibration() {
+        guard automaticRefresh, quotaDemand, !sleeping, calibration == nil else { return }
+        calibration = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(3)) }
+            catch { return }
+            guard let self else { return }
+            // Other consumers reuse any in-flight read and the recent-attempt gates
+            // suppress a duplicate when the periodic or manual check already ran.
+            async let quota: Void = self.refreshAutomaticQuota()
+            async let account: Void = self.refreshAutomaticAccount()
+            await self.refreshLocal()
+            _ = await (quota, account)
+            if !Task.isCancelled { self.calibration = nil }
+        }
     }
 
     func refresh(_ metric: MenuBarMetric) async {
@@ -301,6 +366,7 @@ final class CodexMetricsModel {
         if let quotaRequest { return try await quotaRequest.value }
         checkingQuota = true
         quotaError = nil
+        quotaGate.began(at: Date())
         let pending = Task { [weak self, home, readQuota] in
             defer {
                 self?.quotaRequest = nil
@@ -308,9 +374,11 @@ final class CodexMetricsModel {
             }
             do {
                 let snapshot = try await readQuota(home)
+                self?.quotaGate.finished(success: true)
                 self?.acceptQuota(snapshot)
                 return snapshot
             } catch {
+                self?.quotaGate.finished(success: false)
                 self?.quotaError = error.localizedDescription
                 throw error
             }
@@ -324,6 +392,7 @@ final class CodexMetricsModel {
         if let accountRequest { _ = try? await accountRequest.value; return }
         checkingAccount = true
         accountError = nil
+        accountGate.began(at: Date())
         let pending = Task { [weak self, home, readAccountInfo] in
             defer {
                 self?.accountRequest = nil
@@ -331,9 +400,11 @@ final class CodexMetricsModel {
             }
             do {
                 let snapshot = try await readAccountInfo(home)
+                self?.accountGate.finished(success: true)
                 self?.accountInfo = snapshot
                 return snapshot
             } catch {
+                self?.accountGate.finished(success: false)
                 self?.accountInfo?.isStale = true
                 self?.accountError = error.localizedDescription
                 throw error

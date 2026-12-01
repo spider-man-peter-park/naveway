@@ -42,32 +42,23 @@ struct CodexMetricsModelTests {
     @Test func overlappingQuotaConsumersShareAnAccountRead() async throws {
         actor QuotaFixture {
             var calls = 0
-            var started: CheckedContinuation<Void, Never>?
-            var pending: CheckedContinuation<Void, Never>?
+            var shouldFinish = false
 
-            func read(_ home: URL) async -> QuotaSnapshot {
+            func read(_ home: URL) async throws -> QuotaSnapshot {
                 calls += 1
                 if calls == 1 {
-                    await withCheckedContinuation { continuation in
-                        pending = continuation
-                        started?.resume()
-                        started = nil
+                    let deadline = ContinuousClock.now + .seconds(5)
+                    while !shouldFinish && ContinuousClock.now < deadline {
+                        try await Task.sleep(for: .milliseconds(10))
                     }
+                    guard shouldFinish else { throw CocoaError(.userCancelled) }
                 }
                 return QuotaSnapshot(fiveHour: nil,
                                      weekly: QuotaWindow(usedPercent: 32, windowDurationMins: 10_080, resetsAt: nil),
                                      updatedAt: Date(timeIntervalSince1970: 1_000), source: .appServer)
             }
 
-            func waitForRead() async {
-                if pending != nil { return }
-                await withCheckedContinuation { started = $0 }
-            }
-
-            func complete() {
-                pending?.resume()
-                pending = nil
-            }
+            func complete() { shouldFinish = true }
         }
 
         let fixture = QuotaFixture()
@@ -75,16 +66,27 @@ struct CodexMetricsModelTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let home = FileManager.default.temporaryDirectory.appendingPathComponent("codex-quota-" + suite)
-        let model = CodexMetricsModel(home: home, defaults: defaults, readQuota: { await fixture.read($0) })
+        let model = CodexMetricsModel(home: home, defaults: defaults, readQuota: { try await fixture.read($0) })
         let first = Task { try await model.refreshQuota(codexHome: home) }
-        await fixture.waitForRead()
+        defer { first.cancel() }
+        let startDeadline = ContinuousClock.now + .seconds(2)
+        while await fixture.calls == 0, ContinuousClock.now < startDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let startedCalls = await fixture.calls
+        try #require(startedCalls == 1)
 
         var secondEntered = false
         let second = Task {
             secondEntered = true
             return try await model.refreshQuota(codexHome: home)
         }
-        while !secondEntered { await Task.yield() }
+        defer { second.cancel() }
+        let secondDeadline = ContinuousClock.now + .seconds(2)
+        while !secondEntered && ContinuousClock.now < secondDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(secondEntered)
         await fixture.complete()
 
         let firstQuota = try await first.value

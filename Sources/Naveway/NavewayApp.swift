@@ -129,6 +129,9 @@ struct NavewayApplication: App {
             .windowResizability(.contentSize)
         }
 
+        Window("Naveway Audio Recording", id: AudioRecordingWorkspace.sceneID) { AudioRecordingWorkspace() }
+            .windowResizability(.contentSize)
+
         Window("About Naveway", id: "about") { AboutView() }
             .windowResizability(.contentSize)
 
@@ -151,6 +154,7 @@ struct NavewayApplication: App {
             if #available(macOS 15.0, *) {
                 Button("Screen Recording…") { show("recorder") }
             }
+            Button("Audio Recording…") { show(AudioRecordingWorkspace.sceneID) }
             Button("Show Floating Monitor") { monitor.showHUD() }
             Button("About Naveway") { show("about") }
             Button("Quit Naveway") { NSApplication.shared.terminate(nil) }.keyboardShortcut("q")

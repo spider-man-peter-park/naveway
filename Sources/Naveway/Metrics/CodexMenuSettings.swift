@@ -105,7 +105,7 @@ struct CodexMenuSettings: View {
         } header: {
             Text("Codex Refresh")
         } footer: {
-            Text("Automatic account checks use the current Codex sign-in. This setting applies only to the active Codex home. Manual checks and separately enabled notifications remain available.")
+            Text("Automatic account checks use the current Codex sign-in, including after wake or reconnection. This setting applies only to the active Codex home. Manual checks and separately enabled notifications remain available.")
         }
     }
 

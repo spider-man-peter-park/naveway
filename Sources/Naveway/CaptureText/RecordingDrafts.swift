@@ -3,12 +3,25 @@ import Foundation
 struct RecordingDrafts {
     let root: URL
     private let files = FileManager.default
-    private let filename = "Naveway Recording.mp4"
+    private let filename: String
+
+    init(root: URL, filename: String = "Naveway Recording.mp4") {
+        self.root = root
+        self.filename = filename
+    }
 
     static func applicationStorage() throws -> Self {
+        try applicationStorage(folder: "Recording Drafts", filename: "Naveway Recording.mp4")
+    }
+
+    static func microphoneStorage() throws -> Self {
+        try applicationStorage(folder: "Microphone Drafts", filename: "Naveway Audio.m4a")
+    }
+
+    private static func applicationStorage(folder: String, filename: String) throws -> Self {
         let base = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                appropriateFor: nil, create: true)
-        return Self(root: base.appendingPathComponent("Naveway/Recording Drafts", isDirectory: true))
+        return Self(root: base.appendingPathComponent("Naveway/\(folder)", isDirectory: true), filename: filename)
     }
 
     func create() throws -> URL {

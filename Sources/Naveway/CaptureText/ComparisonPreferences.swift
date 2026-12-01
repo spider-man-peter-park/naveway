@@ -16,12 +16,14 @@ struct ComparisonPreferences: Codable, Equatable {
         return ids.filter(valid.contains)
     }
 
-    mutating func set(_ id: String, enabled: Bool, available: [String]) {
+    mutating func set(_ id: String, enabled: Bool, available: [String]?) {
+        guard let available else { return }
         ids = selected(available: available).filter { $0 != id }
         if enabled, ids.count < TranslationComparisonSelection.limit, available.contains(id) { ids.append(id) }
     }
 
-    mutating func move(_ id: String, by distance: Int, available: [String]) {
+    mutating func move(_ id: String, by distance: Int, available: [String]?) {
+        guard let available else { return }
         let current = selected(available: available)
         guard let index = current.firstIndex(of: id), current.indices.contains(index + distance) else { return }
         ids = current

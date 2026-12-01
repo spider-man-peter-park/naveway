@@ -143,6 +143,31 @@ struct BobPluginTests {
         await #expect(throws: BobPluginFailure.self) { try await adapters[0].translate(request) }
     }
 
+    @Test func cachedTranslationAdapterCannotRunAnUpdatedPackage() async throws {
+        let old = try Fixture(kind: .translate, script: """
+            function supportLanguages(){return ['en','fr']}
+            function translate(q,done){done({result:{toParagraphs:['old']}})}
+            """, version: "1.0")
+        defer { old.close() }
+        let new = try Fixture(kind: .translate, script: """
+            function supportLanguages(){return ['en','fr']}
+            function translate(q,done){done({result:{toParagraphs:['new']}})}
+            """, version: "2.0")
+        defer { new.close() }
+        let store = BobPluginStore(file: old.root.appendingPathComponent("state.json"), vault: FixtureVault())
+        let original = try old.service()
+        try await store.install(original.package)
+        try await store.configure(id: original.id, version: "1.0", enabled: true, options: [:], hosts: [])
+        let cached = try #require(try await BobWorkflowServices.translationAdapters(store: store, executable: old.executable).first)
+        try await store.install(new.service().package)
+        try await store.configure(id: original.id, version: "2.0", enabled: true, options: [:], hosts: [])
+
+        let request = TranslationComparisonRequest(text: "hello", sourceLanguage: "en", targetLanguage: "fr")
+        await #expect(throws: BobPluginFailure.self) { try await cached.translate(request) }
+        let current = try #require(try await BobWorkflowServices.translationAdapters(store: store, executable: new.executable).first)
+        #expect(try await current.translate(request).text == "new")
+    }
+
     @Test func standardOCRAndSpeechInvokeTheirSelectedPackages() async throws {
         let ocr = try Fixture(kind: .ocr, script: """
             function supportLanguages(){return ['en']}

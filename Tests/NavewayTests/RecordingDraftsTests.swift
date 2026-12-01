@@ -57,4 +57,25 @@ struct RecordingDraftsTests {
         try drafts.discard(recovered)
         #expect(drafts.first() == nil)
     }
+
+    @Test func audioDraftsRetainFormatAndRemainSeparateFromVideo() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let audioRoot = directory.appendingPathComponent("audio")
+        let audio = RecordingDrafts(root: audioRoot, filename: "Naveway Audio.m4a")
+        let video = RecordingDrafts(root: directory.appendingPathComponent("video"))
+        let audioFile = try audio.create()
+        let videoFile = try video.create()
+        #expect(audioFile.pathExtension == "m4a")
+        #expect(videoFile.pathExtension == "mp4")
+        try Data([9, 3, 7]).write(to: audioFile)
+        try Data([4, 2]).write(to: videoFile)
+
+        let relaunchedAudio = RecordingDrafts(root: audioRoot, filename: "Naveway Audio.m4a")
+        #expect(relaunchedAudio.first()?.path == audioFile.path)
+        #expect(!relaunchedAudio.containsData(videoFile))
+        #expect(throws: CocoaError.self) { try relaunchedAudio.discard(videoFile) }
+        try relaunchedAudio.discard(audioFile)
+        #expect(video.first()?.path == videoFile.path)
+    }
 }

@@ -147,9 +147,12 @@ actor BobPluginStore {
         return session[id] ?? [:]
     }
 
-    func runnable(id: String, kind: BobPluginKind) throws -> BobJob {
+    func runnable(id: String, kind: BobPluginKind, version: String? = nil) throws -> BobJob {
         guard let service = try list().first(where: { $0.id == id && $0.enabled && $0.package.info.category == kind }) else {
             throw BobPluginFailure("The selected plugin is disabled or was removed.")
+        }
+        if let version, version != service.package.info.version {
+            throw BobPluginFailure("The selected plugin changed. Reload the available services.")
         }
         var job = BobJob(service: service, inspect: false)
         if let account = service.credentialsAccount { job.sessionOptions = try vault.load(account: account) }
