@@ -14,6 +14,7 @@ struct CaptureView: View {
     @ViewState private var delay = 0
     @ViewState private var pin = ScreenshotPin()
     @ViewState private var annotation: AnnotationSource?
+    @ViewState private var liveRegion: AnnotationSource?
     @ViewState private var previousFrame: CGImage?
     @ViewState private var scrollDirection: ScrollDirection = .down
     @ViewState private var stitched = false
@@ -101,6 +102,8 @@ struct CaptureView: View {
                 .disabled(busy)
                 Button("Pick Screen Color", systemImage: "eyedropper", action: pickColor)
                     .disabled(busy)
+                Button("Live Scroll…", systemImage: "rectangle.stack") { capture(prepareLive: true) }
+                    .disabled(busy)
                 if #available(macOS 15.0, *) {
                     Button("Screen Recording…", systemImage: "record.circle") { openWindow(id: "recorder") }
                 }
@@ -134,6 +137,12 @@ struct CaptureView: View {
             }
             if !message.isEmpty { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
         }
+        .sheet(item: $liveRegion) { source in
+            ScrollRegionPicker(image: source.image) { region, direction in
+                liveRegion = nil
+                startLiveScroll(region, direction: direction)
+            }
+        }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
@@ -160,7 +169,7 @@ struct CaptureView: View {
         }
     }
 
-    private func capture(append: Bool = false) {
+    private func capture(append: Bool = false, prepareLive: Bool = false) {
         guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
             message = "Allow screen recording for Naveway in System Settings → Privacy & Security, then reopen the app."
             return
@@ -177,7 +186,15 @@ struct CaptureView: View {
             do {
                 try await Task.sleep(for: .milliseconds(200))
                 if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
-                guard let data = try await ScreenCapture.capture(append ? .region : mode) else { return }
+                let captureMode: ScreenCapture.Mode = prepareLive ? .screen : (append ? .region : mode)
+                guard let data = try await ScreenCapture.capture(captureMode) else { return }
+                if prepareLive {
+                    guard let frame = NSBitmapImageRep(data: data)?.cgImage else {
+                        throw ScrollStitch.StitchError.render
+                    }
+                    liveRegion = AnnotationSource(image: frame)
+                    return
+                }
                 guard let image = NSImage(data: data) else {
                     message = "The screenshot could not be decoded."
                     return
@@ -217,6 +234,25 @@ struct CaptureView: View {
             } catch {
                 message = error.localizedDescription
             }
+        }
+    }
+
+    private func startLiveScroll(_ region: CGRect, direction: ScrollDirection) {
+        busy = true
+        message = ""
+        Task {
+            defer { busy = false }
+            do {
+                try await Task.sleep(for: .milliseconds(260))
+                guard let (data, frames) = try await LiveScrollCapture.record(region: region, direction: direction),
+                      let image = NSImage(data: data) else { return }
+                screenshot = data
+                preview = image
+                previousFrame = nil
+                recognized = ""
+                message = frames == 1 ? "Captured one frame. No additional overlap was detected."
+                    : "Combined \(frames) scroll frames."
+            } catch { message = error.localizedDescription }
         }
     }
 
