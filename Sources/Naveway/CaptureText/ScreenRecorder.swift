@@ -18,6 +18,7 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
     private let drafts = try? RecordingDrafts.applicationStorage()
     private var movie: URL?
     private var stopWhenStarted = false
+    private var interruption: String?
     private var reviewing = false
     private var countdown: Task<Void, Error>?
 
@@ -85,6 +86,7 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
                  format: VideoRecordingFormat, frameRate: RecordingFrameRate) async {
         guard phase == .idle else { return }
         stopWhenStarted = false
+        interruption = nil
         phase = .starting
         if microphone, AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
             phase = .starting
@@ -216,7 +218,13 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
 
     nonisolated func stream(_ stream: SCStream, didStopWithError error: any Error) {
         Task { @MainActor in
-            guard self.stream === stream else { return }
+            guard self.stream === stream, let recording = self.output else { return }
+            self.interruption = error.localizedDescription
+            self.phase = .finishing
+            self.message = error.localizedDescription + " Finalizing recorded frames."
+            // A display can disappear before the writer has flushed its final container metadata.
+            try? await Task.sleep(for: .seconds(12))
+            guard self.stream === stream, self.output === recording else { return }
             self.fail(error)
         }
     }
@@ -242,7 +250,7 @@ final class ScreenRecorder: NSObject, ObservableObject, SCRecordingOutputDelegat
                 return
             }
             self.phase = .ready
-            self.message = "Recording ready to save."
+            self.message = self.interruption.map { $0 + " The recording draft was kept." } ?? "Recording ready to save."
         }
     }
 
