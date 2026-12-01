@@ -205,6 +205,7 @@ struct StorageView: View {
 }
 
 struct AppsView: View {
+    @ViewState private var showingClassifiedJunk = false
     @ViewState private var apps: [InstalledApp] = []
     @ViewState private var cleanup: CleanupPreview.Scope?
     @ViewState private var loaded = false
@@ -237,6 +238,7 @@ struct AppsView: View {
                 TextField("Find an application", text: $query).textFieldStyle(.roundedBorder)
                 Button("Refresh", systemImage: "arrow.clockwise") { refreshID += 1 }
                 Menu("Review") {
+                    Button("Classified Junk…") { showingClassifiedJunk = true }
                     Button("Choose App Bundle…", action: chooseBundle)
                     Button("App Data by Bundle Identifier…") {
                         enteredBundleID = ""
@@ -285,6 +287,7 @@ struct AppsView: View {
         } message: {
             Text("Use a bundle with a valid identifier other than Naveway’s.")
         }
+        .sheet(isPresented: $showingClassifiedJunk) { ClassifiedJunkView() }
         .sheet(item: $cleanup) { scope in
             if case .launchAgents = scope {
                 LaunchAgentsManagement()

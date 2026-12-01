@@ -50,6 +50,7 @@ The menu-bar mark opens any tool directly. The app requests screen-recording acc
 | --- | --- |
 | Capture | Capture a region, window or main display. Annotate and measure pixels, copy or export PNG/JPEG, and manage image, text and video pins and optional screenshot history in Capture Library. |
 | OCR & Translate | Recognize text in an image on device using Apple Vision. Translate typed, pasted or selected text with macOS, read text aloud and append OCR results. |
+| Service Plugins | Import external Bob translation, OCR and speech plugins, configure options and run enabled services. |
 | Apps | Search the applications in the top level of the standard Applications folders, check versions, and reveal bundles in Finder. Eligible applications can be moved to Trash after confirmation. |
 | Storage | Choose a folder, see its total logical file size, and inspect up to 100 of its largest visible files or group exact duplicates. Reveal a result in Finder or confirm a move to Trash. |
 | Usage | Inspect Codex local token estimates, response speed and recorded limits, DeepSeek Harness local session totals, or explicitly request Codex or Cursor account usage. |

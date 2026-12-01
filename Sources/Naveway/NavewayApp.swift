@@ -21,6 +21,7 @@ enum Entry {
 enum ToolPage: String, CaseIterable, Identifiable {
     case capture = "Capture"
     case text = "OCR & Translate"
+    case plugins = "Service Plugins"
     case apps = "Apps"
     case storage = "Storage"
     case usage = "Usage"
@@ -30,6 +31,7 @@ enum ToolPage: String, CaseIterable, Identifiable {
         switch self {
         case .capture: "viewfinder"
         case .text: "text.viewfinder"
+        case .plugins: "puzzlepiece.extension"
         case .apps: "square.grid.2x2"
         case .storage: "internaldrive"
         case .usage: "chart.bar"
@@ -55,7 +57,7 @@ struct NavewayApplication: App {
         Window(Brand.name, id: "workspace") {
             NavigationSplitView {
                 List(selection: $selection) {
-                    Section("Tools") { rows([.capture, .text]) }
+                    Section("Tools") { rows([.capture, .text, .plugins]) }
                     Section("This Mac") { rows([.apps, .storage]) }
                     Section("Activity") { rows([.usage, .monitor]) }
                 }
@@ -73,6 +75,7 @@ struct NavewayApplication: App {
                 switch selection {
                 case .capture: CaptureView()
                 case .text: TextToolsView(inbox: $selectionInbox, selectionMessage: selectionMessage)
+                case .plugins: BobPluginsWorkspace()
                 case .apps: AppsView()
                 case .storage: StorageView()
                 case .usage: UsageView(reminders: reminders)
