@@ -7,6 +7,7 @@ struct InventoryItem: Identifiable, Equatable, Sendable {
     let inode: ino_t
     let bytes: Int64
     let modifiedSeconds: Int
+    let lastAccessSeconds: Int
     let modifiedNanoseconds: Int
     struct Identity: Hashable {
         let device: dev_t
@@ -23,6 +24,7 @@ struct InventoryItem: Identifiable, Equatable, Sendable {
         device = info.st_dev
         inode = info.st_ino
         bytes = info.st_size
+        lastAccessSeconds = info.st_atimespec.tv_sec
         modifiedSeconds = info.st_mtimespec.tv_sec
         modifiedNanoseconds = info.st_mtimespec.tv_nsec
     }

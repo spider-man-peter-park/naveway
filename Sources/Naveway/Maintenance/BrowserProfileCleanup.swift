@@ -44,7 +44,10 @@ enum BrowserProfileCleanup {
                     }
                 }
                 return [
-                    candidate(at: profileSupport, name: "History", title: "\(name) Local History", browserIDs: browserIDs),
+                    candidate(at: profileSupport, name: "History", title: "\(name) Browsing and Download History", browserIDs: browserIDs),
+                    candidate(at: profileSupport, name: "Sessions", title: "\(name) Open Tabs and Sessions", browserIDs: browserIDs, directory: true),
+                    candidate(at: profileSupport, name: "Local Storage", title: "\(name) Site Local Storage", browserIDs: browserIDs, directory: true),
+                    candidate(at: profileSupport, name: "Session Storage", title: "\(name) Site Session Storage", browserIDs: browserIDs, directory: true),
                     candidate(at: profileSupport, name: "Cookies", title: "\(name) Cookies", browserIDs: browserIDs),
                     candidate(at: profileSupport.appendingPathComponent("Network"), name: "Cookies",
                               title: "\(name) Network Cookies", browserIDs: browserIDs)

@@ -171,7 +171,7 @@ struct CleanupPreview: View {
             case .browser:
                 Text("Review browser caches by profile. Quit each browser whose files you select.")
             case .browserPrivacy:
-                Text("Review local history and cookies by browser profile. Quit each browser whose files you select. Websites may ask you to sign in again.")
+                Text("Review history, cookies, saved tabs and site storage by profile. Removing site storage can erase offline work. Quit each selected browser before moving its data.")
             case .launchAgents:
                 Text("Preview per-user LaunchAgent files. Use System Settings to manage login items.")
                 Button("Open Login Items Settings") {

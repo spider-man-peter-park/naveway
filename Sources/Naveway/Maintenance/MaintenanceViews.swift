@@ -90,6 +90,8 @@ struct StorageView: View {
     @ViewState private var showingDiskMap = false
     @ViewState private var showingMediaMigration = false
     @ViewState private var similarPhotos = false
+    @ViewState private var largeFileBand = LargeFileBand.all
+    @ViewState private var lastAccessAge = LargeFileAge.any
     @ViewState private var largeFileMode = false
     @ViewState private var duplicateMode = false
     @ViewState private var duplicates: DuplicateReport?
@@ -125,8 +127,18 @@ struct StorageView: View {
                 }.pickerStyle(.segmented)
                 .onChange(of: duplicateMode) { scanID += 1 }
                 if !duplicateMode {
-                    Toggle("Show every file larger than 50 MB", isOn: $largeFileMode)
-                        .onChange(of: largeFileMode) { scanID += 1 }
+                    HStack {
+                        Toggle("Files over 50 MB", isOn: $largeFileMode)
+                            .onChange(of: largeFileMode) { scanID += 1 }
+                        if largeFileMode {
+                            Picker("Size", selection: $largeFileBand) {
+                                ForEach(LargeFileBand.allCases) { Text($0.rawValue).tag($0) }
+                            }
+                            Picker("Last accessed", selection: $lastAccessAge) {
+                                ForEach(LargeFileAge.allCases) { Text($0.rawValue).tag($0) }
+                            }
+                        }
+                    }
                 }
                 Text(root.path).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                 if let error { Text(error) }
@@ -164,14 +176,19 @@ struct StorageView: View {
                 }
                 else if let report {
                     Text("\(sizeLabel(report.bytes)) across \(report.count.formatted()) files").font(.headline)
-                    Text(largeFileMode ? "\(report.largest.count) files larger than 50 MB. Hidden items and package contents are skipped."
+                    let visible = largeFileMode ? report.filtered(band: largeFileBand, age: lastAccessAge) : report.largest
+                    Text(largeFileMode ? "\(visible.count) matching files larger than 50 MB. Hidden items and package contents are skipped."
                          : "Largest files by logical size · up to 100 results. Hidden items and package contents are skipped.")
                         .font(.callout).foregroundStyle(.secondary)
                     if report.unreadable > 0 { Text("\(report.unreadable) unreadable items skipped.") }
-                    List(report.largest) { item in
+                    List(visible) { item in
                         HStack {
                             VStack(alignment: .leading) {
                                 Text(item.url.lastPathComponent).lineLimit(1)
+                                if largeFileMode {
+                                    Text("Last accessed \(Date(timeIntervalSince1970: Double(item.lastAccessSeconds)).formatted(date: .abbreviated, time: .omitted))")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
                                 Text(item.url.deletingLastPathComponent().path).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
                             Spacer()
@@ -267,7 +284,7 @@ struct AppsView: View {
                         identifierPrompt = true
                     }
                     Button("Browser Caches") { cleanup = .browser }
-                    Button("Browser History and Cookies") { cleanup = .browserPrivacy }
+                    Button("Browser Privacy Data") { cleanup = .browserPrivacy }
                     Button("Startup Items…") { cleanup = .launchAgents }
                 }.fixedSize()
             }
