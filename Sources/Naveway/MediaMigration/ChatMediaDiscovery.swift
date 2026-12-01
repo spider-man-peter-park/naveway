@@ -40,13 +40,16 @@ struct ChatMediaDiscovery {
         guard let scan = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys),
                 options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _,_ in unreadable += 1; return true })
         else { throw CocoaError(.fileReadNoPermission) }
+        let rootComponents = root.standardizedFileURL.pathComponents
         while let url = scan.nextObject() as? URL {
             try Task.checkCancellation()
             count += 1
             if count > budget { truncated = true; break }
             guard let info = try? url.resourceValues(forKeys: keys) else { unreadable += 1; scan.skipDescendants(); continue }
             guard info.isDirectory == true else { continue }
-            let parts = Array(url.pathComponents.dropFirst(root.pathComponents.count))
+            let components = url.standardizedFileURL.pathComponents
+            guard components.starts(with: rootComponents) else { scan.skipDescendants(); continue }
+            let parts = Array(components.dropFirst(rootComponents.count))
             guard info.isSymbolicLink != true, info.isPackage != true, !parts.isEmpty, parts.count <= 9 else { scan.skipDescendants(); continue }
             let name = parts.last!
             let category: ChatMediaCategory?

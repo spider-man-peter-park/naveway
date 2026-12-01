@@ -88,7 +88,8 @@ struct AppInspectionTests {
     }
 
     @Test func discoversAccountLayoutsAndLimitsMigrationToChosenCategory() throws {
-        let root = try fixtureRoot(), fm = FileManager.default
+        let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true).appendingPathComponent(UUID().uuidString)
+        let fm = FileManager.default
         defer { try? fm.removeItem(at: root) }
         let containers = root.appendingPathComponent("Library/Containers")
         let destination = root.appendingPathComponent("dest")

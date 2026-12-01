@@ -135,22 +135,24 @@ enum ChatMediaMigration {
                 return true
             }) else { throw MediaMigrationError("The source folder could not be read.") }
         var files: [MigrationMediaFile] = []
+        let rootComponents = source.standardizedFileURL.pathComponents
         for case let url as URL in walk {
             try Task.checkCancellation()
             do {
                 let values = try url.resourceValues(forKeys: Set(keys))
                 // FileManager already skips package descendants and does not descend through symlinks.
                 // Calling skipDescendants() on a leaf can suppress an unrelated following directory.
+                let components = url.standardizedFileURL.pathComponents
+                guard components.starts(with: rootComponents) else { continue }
+                let names = Array(components.dropFirst(rootComponents.count))
                 if let choice {
-                    let parts = Array(url.pathComponents.dropFirst(source.pathComponents.count))
                     if values.isDirectory == true {
-                        if !choice.traverses(parts) { walk.skipDescendants() }
+                        if !choice.traverses(names) { walk.skipDescendants() }
                         continue
                     }
-                    if !choice.contains(parts) { continue }
+                    if !choice.contains(names) { continue }
                 }
                 guard values.isSymbolicLink != true, values.isPackage != true, values.isDirectory != true else { continue }
-                let names = Array(url.pathComponents.dropFirst(source.pathComponents.count))
                 guard names.allSatisfy(safeName), !names.isEmpty else { continue }
                 let ext = url.pathExtension.lowercased()
                 let media = UTType(filenameExtension: ext).map { $0.conforms(to: .image) || $0.conforms(to: .audio) || $0.conforms(to: .movie) } ?? false
