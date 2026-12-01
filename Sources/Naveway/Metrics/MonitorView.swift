@@ -29,6 +29,24 @@ struct MonitorDemand {
     var samples: Bool { !paused && (page || hud || menu || alerts) }
 }
 
+enum MonitorReadout: String, CaseIterable, Identifiable {
+    case cpu = "CPU"
+    case gpu = "GPU"
+    case memory = "Memory"
+    case network = "Network"
+
+    var id: Self { self }
+
+    var preferenceKey: String {
+        switch self {
+        case .cpu: "monitor.menuCPU"
+        case .gpu: "monitor.menuGPU"
+        case .memory: "monitor.menuMemory"
+        case .network: "monitor.menuNetwork"
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class MonitorModel: NSObject, NSWindowDelegate {
@@ -40,14 +58,30 @@ final class MonitorModel: NSObject, NSWindowDelegate {
         get { demand.paused }
         set { demand.paused = newValue; reconcile() }
     }
-    var menuCPU: Bool {
-        get { demand.menu }
-        set {
-            demand.menu = newValue
-            UserDefaults.standard.set(newValue, forKey: "monitor.menuCPU")
-            reconcile()
+    private var enabledReadouts: Set<MonitorReadout> = []
+
+    func readoutEnabled(_ readout: MonitorReadout) -> Bool { enabledReadouts.contains(readout) }
+
+    func setReadout(_ readout: MonitorReadout, enabled: Bool) {
+        if enabled { enabledReadouts.insert(readout) }
+        else { enabledReadouts.remove(readout) }
+        demand.menu = !enabledReadouts.isEmpty
+        UserDefaults.standard.set(enabled, forKey: readout.preferenceKey)
+        reconcile()
+    }
+
+    func menuTitle(_ readout: MonitorReadout) -> String {
+        if paused { return "\(readout.rawValue) paused" }
+        switch readout {
+        case .cpu: return "CPU " + SystemMetricsFormatter.percent(snapshot?.cpuUsagePercent)
+        case .gpu: return "GPU " + SystemMetricsFormatter.percent(snapshot?.gpuUsagePercent)
+        case .memory: return "RAM " + SystemMetricsFormatter.percent(snapshot?.memoryUsagePercent)
+        case .network:
+            return "↑ " + SystemMetricsFormatter.rate(snapshot?.networkUploadBytesPerSecond)
+                + " ↓ " + SystemMetricsFormatter.rate(snapshot?.networkDownloadBytesPerSecond)
         }
     }
+
     var cpuAlerts: Bool {
         get { demand.alerts }
         set {
@@ -72,7 +106,8 @@ final class MonitorModel: NSObject, NSWindowDelegate {
         let defaults = UserDefaults.standard
         cpuLimit = min(100, max(5, defaults.object(forKey: "monitor.cpuLimit") as? Int ?? 85))
         super.init()
-        demand.menu = defaults.bool(forKey: "monitor.menuCPU")
+        enabledReadouts = Set(MonitorReadout.allCases.filter { defaults.bool(forKey: $0.preferenceKey) })
+        demand.menu = !enabledReadouts.isEmpty
         demand.alerts = defaults.bool(forKey: "monitor.cpuAlerts")
     }
 
@@ -261,7 +296,12 @@ struct MonitorView: View {
                 .onChange(of: details) { model.setDetailsVisible(details) }
             }
             Section("Displays and Alerts") {
-                Toggle("Show CPU in the menu bar", isOn: $model.menuCPU)
+                ForEach(MonitorReadout.allCases) { readout in
+                    Toggle("Show \(readout.rawValue) in the menu bar", isOn: Binding(
+                        get: { model.readoutEnabled(readout) },
+                        set: { model.setReadout(readout, enabled: $0) }
+                    ))
+                }
                 Toggle("Notify on high CPU usage", isOn: Binding(
                     get: { model.cpuAlerts },
                     set: { enabled in

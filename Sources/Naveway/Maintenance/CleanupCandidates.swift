@@ -77,6 +77,11 @@ struct CleanupPreview: View {
     let scope: Scope
     @Environment(\.dismiss) private var dismiss
     @ViewState private var candidates: [CleanupCandidate] = []
+    @ViewState private var selected: Set<URL> = []
+    @ViewState private var confirming = false
+    @ViewState private var summary: String?
+
+    private var selectedItems: [CleanupCandidate] { candidates.filter { selected.contains($0.id) } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -99,6 +104,17 @@ struct CleanupPreview: View {
             } else {
                 List(candidates) { candidate in
                     HStack {
+                        if canTrash {
+                            Toggle("Select \(candidate.category)", isOn: Binding(
+                                get: { selected.contains(candidate.id) },
+                                set: { enabled in
+                                    if enabled { selected.insert(candidate.id) }
+                                    else { selected.remove(candidate.id) }
+                                }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.checkbox)
+                        }
                         VStack(alignment: .leading) {
                             Text(candidate.category)
                             Text(candidate.item.url.path).font(.caption).textSelection(.enabled)
@@ -110,15 +126,26 @@ struct CleanupPreview: View {
                     }
                 }
             }
+            if let summary { Text(summary).textSelection(.enabled).foregroundStyle(.secondary) }
             HStack {
                 Button("Refresh", action: load)
                 Spacer()
+                if canTrash {
+                    Button("Review Selected…") { confirming = true }.disabled(selected.isEmpty)
+                }
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
         }
         .padding(24)
         .frame(minWidth: 610, minHeight: 350)
         .onAppear(perform: load)
+        .confirmationDialog("Move \(selectedItems.count) selected items to Trash?", isPresented: $confirming) {
+            Button("Move Selected to Trash", role: .destructive, action: trashSelection)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(selectedItems.map { $0.item.url.path }.joined(separator: "\n")
+                 + "\n\nRestore items from Trash in Finder.")
+        }
     }
 
     private var canTrash: Bool {
@@ -142,7 +169,36 @@ struct CleanupPreview: View {
         }
     }
 
+    private func trashSelection() {
+        let items = selectedItems
+        do {
+            try requireClosed()
+            for candidate in items {
+                try candidate.item.verify(in: candidate.root, directory: candidate.isDirectory, unchanged: true)
+            }
+        } catch {
+            summary = error.localizedDescription
+            load()
+            return
+        }
+
+        var moved = 0
+        var failures: [String] = []
+        for candidate in items {
+            do {
+                try candidate.item.verify(in: candidate.root, directory: candidate.isDirectory, unchanged: true)
+                try FileManager.default.trashItem(at: candidate.item.url, resultingItemURL: nil)
+                moved += 1
+            } catch {
+                failures.append("\(candidate.category): \(error.localizedDescription)")
+            }
+        }
+        summary = (["Moved \(moved) of \(items.count) selected items to Trash."] + failures).joined(separator: "\n")
+        load()
+    }
+
     private func load() {
+        selected = []
         let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().standardizedFileURL
         switch scope {
         case let .app(_, bundleID): candidates = CleanupCandidate.appData(bundleID: bundleID, home: home)

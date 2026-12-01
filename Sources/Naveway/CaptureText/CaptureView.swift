@@ -7,6 +7,7 @@ struct CaptureView: View {
     @ViewState private var preview: NSImage?
     @ViewState private var recognized = ""
     @ViewState private var busy = false
+    @AppStorage("capture.quickAction") private var quickAction: QuickAction = .preview
     @ViewState private var message = ""
 
     @ViewState private var mode: ScreenCapture.Mode = .region
@@ -17,6 +18,14 @@ struct CaptureView: View {
     @ViewState private var scrollDirection: ScrollDirection = .down
     @ViewState private var stitched = false
     @ViewState private var colorSampler = NSColorSampler()
+
+    private enum QuickAction: String, CaseIterable, Identifiable {
+        case preview = "Preview"
+        case copy = "Copy PNG"
+        case recognize = "OCR and Copy Text"
+
+        var id: Self { self }
+    }
 
     private struct AnnotationSource: Identifiable {
         let id = UUID()
@@ -48,9 +57,7 @@ struct CaptureView: View {
             if let screenshot, let preview {
                 HStack {
                     Button("Copy Image", systemImage: "doc.on.doc") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setData(screenshot, forType: .png)
-                        message = "Image copied."
+                        copyImage(screenshot)
                     }
                     Button("Pin Image", systemImage: "pin") { pin.show(preview) }
                     Button("Annotate", systemImage: "pencil") {
@@ -87,6 +94,11 @@ struct CaptureView: View {
                 .disabled(busy)
             }
             HStack {
+                Picker("After Capture", selection: $quickAction) {
+                    ForEach(QuickAction.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .fixedSize()
+                .disabled(busy)
                 Button("Pick Screen Color", systemImage: "eyedropper", action: pickColor)
                     .disabled(busy)
                 if #available(macOS 15.0, *) {
@@ -124,6 +136,12 @@ struct CaptureView: View {
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func copyImage(_ data: Data) {
+        NSPasteboard.general.clearContents()
+        if NSPasteboard.general.setData(data, forType: .png) { message = "Image copied." }
+        else { message = "The image could not be copied." }
     }
 
     private func pickColor() {
@@ -186,6 +204,16 @@ struct CaptureView: View {
                 }
                 previousFrame = frame
                 recognized = ""
+                if !append {
+                    switch quickAction {
+                    case .preview: break
+                    case .copy: copyImage(data)
+                    case .recognize:
+                        recognized = try await ImageTextRecognition.recognize(data)
+                        copyToClipboard(recognized)
+                        message = "OCR result copied."
+                    }
+                }
             } catch {
                 message = error.localizedDescription
             }

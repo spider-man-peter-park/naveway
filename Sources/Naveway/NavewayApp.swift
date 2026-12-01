@@ -1,5 +1,4 @@
 import ApplicationServices
-import CodexMeterCore
 import SwiftUI
 
 @main
@@ -115,14 +114,25 @@ struct NavewayApplication: App {
             Button("About Naveway") { show("about") }
             Button("Quit Naveway") { NSApplication.shared.terminate(nil) }.keyboardShortcut("q")
         } label: {
-            HStack(spacing: 4) {
-                Image(nsImage: Brand.template("MenuBarTemplate", points: 18)).accessibilityLabel(Brand.name)
-                if monitor.menuCPU {
-                    Text(monitor.paused ? "CPU paused" : "CPU " + SystemMetricsFormatter.percent(monitor.snapshot?.cpuUsagePercent))
-                        .monospacedDigit()
-                }
-            }
+            Image(nsImage: Brand.template("MenuBarTemplate", points: 18))
+                .accessibilityLabel(Brand.name)
+        }
 
+        menuReadout(.cpu)
+        menuReadout(.gpu)
+        menuReadout(.memory)
+        menuReadout(.network)
+    }
+
+    private func menuReadout(_ readout: MonitorReadout) -> some Scene {
+        MenuBarExtra(isInserted: Binding(
+            get: { monitor.readoutEnabled(readout) },
+            set: { monitor.setReadout(readout, enabled: $0) }
+        )) {
+            Button("Open Monitor") { selection = .monitor; show("workspace") }
+            Button("Show Floating Monitor") { monitor.showHUD() }
+        } label: {
+            Text(monitor.menuTitle(readout)).monospacedDigit()
         }
     }
 
