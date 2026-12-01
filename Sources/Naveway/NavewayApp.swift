@@ -5,6 +5,7 @@ import SwiftUI
 @main
 enum Entry {
     @MainActor static func main() {
+        if CommandLine.arguments.dropFirst().first == "--bob-plugin-worker" { BobPluginWorker.run(); return }
         if CommandLine.arguments.contains("--verify-resources") {
             guard Brand.verifyResources() else {
                 FileHandle.standardError.write(Data("Incomplete Naveway app resources\n".utf8))

@@ -1,0 +1,117 @@
+enum BobPluginBridge {
+    static let source = #"""
+    (() => {
+      "use strict";
+      const job = JSON.parse(globalThis.__bobInput);
+      const finish = globalThis.__bobDone, send = globalThis.__bobHTTP;
+      const encode = globalThis.__bobEncode, decode = globalThis.__bobDecode;
+      delete globalThis.__bobInput;
+      delete globalThis.__bobDone;
+      delete globalThis.__bobHTTP;
+      const service = job.service, info = service.package.info, scripts = service.package.scripts;
+      const options = Object.create(null);
+      for (const field of info.options || []) options[field.identifier] = field.defaultValue || "";
+      Object.assign(options, service.options, job.sessionOptions);
+      globalThis.$option = Object.freeze(options);
+      globalThis.$info = Object.freeze(info);
+      globalThis.$log = Object.freeze({info() {}, warn() {}, error() {}});
+      const blob = value => Object.freeze({toBase64: () => value, toUTF8: () => decode(value)});
+      globalThis.$data = Object.freeze({fromBase64: value => blob(String(value)), fromUTF8: value => blob(encode(String(value)))});
+      function request(params) {
+        if (!params || typeof params.url !== "string") throw Error("A URL is required.");
+        const spec = {method: params.method, url: params.url, header: params.header, body: params.body};
+        if (spec.body && typeof spec.body.toBase64 === "function") {
+          spec.bodyBase64 = spec.body.toBase64(); delete spec.body;
+        }
+        const response = JSON.parse(send(JSON.stringify(spec)));
+        if (response.base64 !== undefined) {
+          response.rawData = blob(response.base64);
+          const string = response.rawData.toUTF8();
+          try { response.data = string === null ? response.rawData : JSON.parse(string); }
+          catch (_) { response.data = string === null ? response.rawData : string; }
+          delete response.base64;
+        }
+        if (typeof params.handler === "function") { params.handler(response); return; }
+        return response.error ? Promise.reject(Error(response.error.message)) : Promise.resolve(response);
+      }
+      globalThis.$http = Object.freeze({request, get: p => request({...p, method: "GET"}), post: p => request({...p, method: "POST"})});
+      const cache = Object.create(null);
+      const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+      function resolve(path, parent) {
+        if (typeof path !== "string" || path.startsWith("/") || path.includes("\\")) throw Error("Unsupported module path.");
+        const parts = path.startsWith(".") ? parent.split("/").slice(0,-1) : [];
+        for (const part of path.split("/")) {
+          if (!part || part === ".") continue;
+          if (part === "..") { if (!parts.length) throw Error("Module is outside the plugin."); parts.pop(); }
+          else parts.push(part);
+        }
+        const key = parts.join("/");
+        for (const candidate of [key, key+".js", key+"/index.js"]) if (own(scripts,candidate)) return candidate;
+        throw Error("Module unavailable: "+path);
+      }
+      function load(name) {
+        if (own(cache,name)) return cache[name].exports;
+        const mod = {exports: {}}; cache[name] = mod;
+        const entries = ["supportLanguages", "translate", "ocr", "tts"];
+        const capture = entries.map(k => k+":(typeof "+k+"==='function'?"+k+":undefined)").join(",");
+        const entry = new Function("module","exports","require", scripts[name]+"\n;return {"+capture+"};");
+        const declared = entry(mod,mod.exports,path => load(resolve(path,name)));
+        if (name === "main.js") for (const key of entries) {
+          if (typeof mod.exports[key] !== "function" && typeof declared[key] === "function") mod.exports[key] = declared[key];
+        }
+        return mod.exports;
+      }
+      let completed = false;
+      const reply = object => {
+        if (completed) return;
+        completed = true;
+        finish(JSON.stringify(object));
+      };
+      const fail = error => reply({error: String(error && error.message || error || "Plugin error.").slice(0,1200)});
+      try {
+        const api = load("main.js"), kind = info.category;
+        if (typeof api.supportLanguages !== "function" || typeof api[kind] !== "function")
+          throw Error("Missing supportLanguages() or "+kind+"() in main.js.");
+        const languages = api.supportLanguages();
+        if (!Array.isArray(languages) || !languages.length || !languages.every(x => typeof x === "string" && x.length <= 32))
+          throw Error("Invalid supported language list.");
+        if (job.inspect) { reply({languages}); return; }
+        const known = code => code === "auto" || languages.includes(code);
+        const expected = kind === "translate" ? [job.from,job.to] : [kind === "tts" ? job.detectFrom : job.from];
+        if (!expected.every(known)) throw Error("Unsupported input or output language.");
+        const collect = envelope => {
+          try {
+            if (!envelope || envelope.error) { fail(envelope && envelope.error); return; }
+            const result = envelope.result;
+            if (!result || typeof result !== "object") throw Error("Missing plugin result.");
+            if (kind === "translate") {
+              const value = result.content ? result.content.text : (Array.isArray(result.toParagraphs) ? result.toParagraphs.join("\n") : null);
+              if (typeof value !== "string" || !value.length) throw Error("Missing translated text.");
+              reply({text: value});
+            } else if (kind === "ocr") {
+              const blocks = result.texts || (result.regionInfos || []).flatMap(r => (r.paragraphInfos || []).flatMap(p => p.texts || []));
+              if (!Array.isArray(blocks) || !blocks.length || !blocks.every(x => x && typeof x.text === "string")) throw Error("Missing OCR lines.");
+              reply({text: blocks.map(x => x.text).join("\n")});
+            } else {
+              if (typeof result.value !== "string" || !result.value.length) throw Error("Missing audio.");
+              if (result.type === "base64") reply({audio: result.value});
+              else if (result.type === "url") {
+                const response = JSON.parse(send(JSON.stringify({method:"GET",url:result.value})));
+                if (!response.base64 || response.response.statusCode < 200 || response.response.statusCode >= 300) throw Error(response.error?.message || "Audio download failed.");
+                reply({audio: response.base64});
+              } else throw Error("Unsupported audio result.");
+            }
+          } catch (error) { fail(error); }
+        };
+        let query;
+        if (kind === "translate") query = {text:job.text, originalText:job.text, from:job.from, to:job.to,
+          detectFrom:job.detectFrom, detectTo:job.to, onCompletion:collect, onStream() {}};
+        if (kind === "ocr") query = {image:blob(job.image),from:job.from,detectFrom:job.detectFrom,
+          pixelWidth:job.pixelWidth,pixelHeight:job.pixelHeight};
+        if (kind === "tts") query = {text:job.text, lang:job.detectFrom};
+        const promise = api[kind](query,collect);
+        if (promise && typeof promise.catch === "function") promise.catch(fail);
+      } catch (error) { fail(error); }
+    })()
+    """#
+}
