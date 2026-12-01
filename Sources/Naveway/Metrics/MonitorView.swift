@@ -2,6 +2,7 @@ import AppKit
 import Charts
 import CodexMeterCore
 import SwiftUI
+import UserNotifications
 
 struct CPUThreshold {
     private(set) var exceeded = false
@@ -18,33 +19,96 @@ struct CPUThreshold {
     }
 }
 
+struct MonitorDemand {
+    var page = false
+    var hud = false
+    var menu = false
+    var alerts = false
+    var paused = false
+
+    var samples: Bool { !paused && (page || hud || menu || alerts) }
+}
+
 @MainActor
 @Observable
-final class MonitorModel {
+final class MonitorModel: NSObject, NSWindowDelegate {
     private(set) var snapshot: SystemMetricsSnapshot?
     private(set) var history: [Point] = []
     private(set) var alert: String?
-    var paused = false
+    private var demand = MonitorDemand()
+    var paused: Bool {
+        get { demand.paused }
+        set { demand.paused = newValue; reconcile() }
+    }
+    var menuCPU: Bool {
+        get { demand.menu }
+        set {
+            demand.menu = newValue
+            UserDefaults.standard.set(newValue, forKey: "monitor.menuCPU")
+            reconcile()
+        }
+    }
+    var cpuAlerts: Bool {
+        get { demand.alerts }
+        set {
+            demand.alerts = newValue
+            UserDefaults.standard.set(newValue, forKey: "monitor.cpuAlerts")
+            if !newValue { clearAlert() }
+            reconcile()
+        }
+    }
+    var cpuLimit: Int {
+        didSet {
+            UserDefaults.standard.set(cpuLimit, forKey: "monitor.cpuLimit")
+            clearAlert()
+        }
+    }
     private var threshold = CPUThreshold()
-    private var currentLimit: Int?
     private var hud: NSPanel?
+    @ObservationIgnored private var sampling: Task<Void, Never>?
+
+    override init() {
+        let defaults = UserDefaults.standard
+        cpuLimit = min(100, max(5, defaults.object(forKey: "monitor.cpuLimit") as? Int ?? 85))
+        super.init()
+        demand.menu = defaults.bool(forKey: "monitor.menuCPU")
+        demand.alerts = defaults.bool(forKey: "monitor.cpuAlerts")
+    }
+
+    func setPageVisible(_ visible: Bool) {
+        demand.page = visible
+        reconcile()
+    }
+
+    func reconcile() {
+        guard demand.samples else {
+            sampling?.cancel()
+            sampling = nil
+            return
+        }
+        guard sampling == nil else { return }
+        if demand.alerts { UNUserNotificationCenter.current().delegate = NavewayNotifications.shared }
+        sampling = Task { [weak self] in
+            let monitor = SystemMetricsMonitor()
+            while !Task.isCancelled, self != nil {
+                let next = await monitor.sample(demand: SystemMetricsDetailDemand())
+                guard !Task.isCancelled else { return }
+                self?.accept(next)
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    private func clearAlert() {
+        alert = nil
+        threshold = CPUThreshold()
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["naveway.cpu"])
+    }
 
     struct Point: Identifiable {
         let date: Date
         let cpu: Double
         var id: Date { date }
-    }
-
-    func run() async {
-        let monitor = SystemMetricsMonitor()
-        while !Task.isCancelled {
-            if !paused {
-                let next = await monitor.sample(demand: SystemMetricsDetailDemand())
-                guard !Task.isCancelled else { return }
-                if !paused { accept(next) }
-            }
-            try? await Task.sleep(for: .seconds(2))
-        }
     }
 
     private func accept(_ next: SystemMetricsSnapshot) {
@@ -54,22 +118,18 @@ final class MonitorModel {
             history.append(Point(date: next.sampledAt, cpu: cpu))
         }
 
-        let defaults = UserDefaults.standard
-        let savedLimit = defaults.object(forKey: "monitor.cpuLimit") as? Int ?? 85
-        let limit = min(100, max(5, savedLimit))
-        guard defaults.bool(forKey: "monitor.cpuAlerts") else {
-            currentLimit = nil
-            alert = nil
-            return
-        }
-        if currentLimit != limit {
-            threshold = CPUThreshold()
-            currentLimit = limit
-            alert = nil
-        }
-        if threshold.update(next.cpuUsagePercent, limit: limit) {
-            alert = "CPU reached \(SystemMetricsFormatter.percent(next.cpuUsagePercent)) (threshold \(limit)%)."
-            NSSound.beep()
+        guard demand.alerts else { return }
+        if threshold.update(next.cpuUsagePercent, limit: cpuLimit) {
+            let detail = "CPU reached \(SystemMetricsFormatter.percent(next.cpuUsagePercent)) (threshold \(cpuLimit)%)."
+            alert = detail
+            let content = UNMutableNotificationContent()
+            content.title = "Naveway CPU Alert"
+            content.body = detail
+            content.sound = .default
+            UNUserNotificationCenter.current().add(
+                UNNotificationRequest(identifier: "naveway.cpu", content: content, trigger: nil),
+                withCompletionHandler: nil
+            )
         }
         if !threshold.exceeded { alert = nil }
     }
@@ -79,17 +139,27 @@ final class MonitorModel {
             hud.orderFrontRegardless()
             return
         }
+        demand.hud = true
+        reconcile()
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 310, height: 145),
                             styleMask: [.titled, .closable, .utilityWindow], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
         panel.level = .floating
         panel.title = "Naveway Monitor"
+        panel.delegate = self
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.contentView = NSHostingView(rootView: MonitorHUD(model: self))
         panel.center()
         panel.orderFrontRegardless()
         hud = panel
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        hud?.contentView = nil
+        hud = nil
+        demand.hud = false
+        reconcile()
     }
 }
 
@@ -111,9 +181,8 @@ private struct MonitorHUD: View {
 
 struct MonitorView: View {
     @Bindable var model: MonitorModel
-    @AppStorage("monitor.cpuAlerts") private var alertsEnabled = false
-    @AppStorage("monitor.cpuLimit") private var cpuLimit = 85
-    @AppStorage("monitor.menuCPU") private var menuCPU = false
+    @ViewState private var requesting = false
+    @ViewState private var notificationMessage: String?
 
     var body: some View {
         Form {
@@ -140,11 +209,26 @@ struct MonitorView: View {
                 LabeledContent("Download", value: SystemMetricsFormatter.rate(model.snapshot?.networkDownloadBytesPerSecond))
             }
             Section("Displays and Alerts") {
-                Toggle("Show CPU in the menu bar", isOn: $menuCPU)
-                Toggle("Sound on high CPU usage", isOn: $alertsEnabled)
-                Stepper("CPU threshold: \(cpuLimit)%", value: $cpuLimit, in: 5...100)
-                    .disabled(!alertsEnabled)
-                if let alert = model.alert, alertsEnabled { Text(alert).foregroundStyle(.orange) }
+                Toggle("Show CPU in the menu bar", isOn: $model.menuCPU)
+                Toggle("Notify on high CPU usage", isOn: Binding(
+                    get: { model.cpuAlerts },
+                    set: { enabled in
+                        if !enabled { model.cpuAlerts = false; notificationMessage = nil; return }
+                        requesting = true
+                        Task {
+                            defer { requesting = false }
+                            do {
+                                model.cpuAlerts = try await NavewayNotifications.shared.authorize()
+                                notificationMessage = model.cpuAlerts ? nil : "Allow notifications for Naveway in System Settings."
+                            } catch { notificationMessage = error.localizedDescription }
+                        }
+                    }
+                ))
+                .disabled(requesting)
+                Stepper("CPU threshold: \(model.cpuLimit)%", value: $model.cpuLimit, in: 5...100)
+                    .disabled(!model.cpuAlerts)
+                if let alert = model.alert { Text(alert).foregroundStyle(.orange) }
+                if let notificationMessage { Text(notificationMessage).foregroundStyle(.secondary) }
                 Button("Show Floating Monitor", systemImage: "macwindow") { model.showHUD() }
             }
             Section {
@@ -156,6 +240,8 @@ struct MonitorView: View {
                 Text("Samples every two seconds. A dash indicates that a reading is unavailable.")
             }
         }
+        .onAppear { model.setPageVisible(true) }
+        .onDisappear { model.setPageVisible(false) }
         .formStyle(.grouped)
         .monospacedDigit()
     }

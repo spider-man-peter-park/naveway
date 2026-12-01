@@ -18,10 +18,15 @@ enum ImageTextRecognition {
             request.automaticallyDetectsLanguage = true
             request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
             let handler = VNImageRequestHandler(cgImage: image, orientation: orientation)
-            try handler.perform([request])
+            let barcodes = VNDetectBarcodesRequest()
+            barcodes.symbologies = [.qr]
+            try handler.perform([request, barcodes])
 
-            let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
-                .joined(separator: "\n")
+            let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+            var seen = Set(lines)
+            let codes = (barcodes.results ?? []).compactMap(\.payloadStringValue)
+                .filter { !$0.isEmpty && seen.insert($0).inserted }
+            let text = (lines + codes).joined(separator: "\n")
             guard !text.isEmpty else { throw RecognitionError.emptyImage }
             return text
         }.value
@@ -33,7 +38,7 @@ enum ImageTextRecognition {
         var errorDescription: String? {
             switch self {
             case .unreadableImage: "This image could not be read. Choose another image."
-            case .emptyImage: "No text was found. Try an image with clearer text."
+            case .emptyImage: "No text or QR content was found. Try a clearer image."
             }
         }
     }

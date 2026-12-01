@@ -3,19 +3,16 @@ import Translation
 
 struct TranslationAction: View {
     let text: String
-    var presentAutomatically = false
-    @State private var isPresented = false
+    var presentationID = 0
+    @ViewState private var isPresented = false
 
     var body: some View {
         if #available(macOS 14.4, *) {
             Button("Translate", systemImage: "translate") { isPresented = true }
                 .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .translationPresentation(isPresented: $isPresented, text: text)
-                .task(id: presentAutomatically) {
-                    if presentAutomatically {
-                        try? await Task.sleep(for: .milliseconds(150))
-                        if !Task.isCancelled { isPresented = true }
-                    }
+                .onChange(of: presentationID) {
+                    if presentationID > 0 { isPresented = true }
                 }
         } else {
             Text("System translation requires macOS 14.4 or later.")

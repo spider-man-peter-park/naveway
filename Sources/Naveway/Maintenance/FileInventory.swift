@@ -6,6 +6,13 @@ struct InventoryItem: Identifiable, Equatable, Sendable {
     let device: dev_t
     let inode: ino_t
     let bytes: Int64
+    let modifiedSeconds: Int
+    let modifiedNanoseconds: Int
+    struct Identity: Hashable {
+        let device: dev_t
+        let inode: ino_t
+    }
+    var identity: Identity { Identity(device: device, inode: inode) }
     var id: URL { url }
 
     init?(url: URL, directory: Bool = false) {
@@ -16,16 +23,21 @@ struct InventoryItem: Identifiable, Equatable, Sendable {
         device = info.st_dev
         inode = info.st_ino
         bytes = info.st_size
+        modifiedSeconds = info.st_mtimespec.tv_sec
+        modifiedNanoseconds = info.st_mtimespec.tv_nsec
     }
 
-    func verify(in root: URL, directory: Bool) throws {
+    func verify(in root: URL, directory: Bool, unchanged: Bool = false) throws {
         let canonical = url.resolvingSymlinksInPath().standardizedFileURL
         let parent = root.standardizedFileURL
         guard canonical.path == url.standardizedFileURL.path,
               canonical.pathComponents.starts(with: parent.pathComponents),
               canonical.pathComponents.count > parent.pathComponents.count,
               let current = InventoryItem(url: canonical, directory: directory),
-              current.device == device, current.inode == inode else {
+              current.identity == identity,
+              !unchanged || current.bytes == bytes
+                && current.modifiedSeconds == modifiedSeconds
+                && current.modifiedNanoseconds == modifiedNanoseconds else {
             throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey:
                 "The item or its location changed. Refresh the list before moving it to Trash."])
         }

@@ -49,14 +49,21 @@ enum ScreenCapture {
         if status != 0 && !CGPreflightScreenCaptureAccess() {
             throw CaptureError.permission
         }
+        if mode == .screen { throw CaptureError.noImage(status) }
         return nil
     }
 
     private enum CaptureError: LocalizedError {
         case permission
+        case noImage(Int32)
 
         var errorDescription: String? {
-            "Allow screen recording for Naveway in System Settings → Privacy & Security, then reopen the app."
+            switch self {
+            case .permission:
+                "Allow screen recording for Naveway in System Settings → Privacy & Security, then reopen the app."
+            case .noImage(let status):
+                "The main display capture produced no image (exit status \(status))."
+            }
         }
     }
 }

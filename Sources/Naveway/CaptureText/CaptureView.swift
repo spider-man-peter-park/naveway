@@ -2,16 +2,23 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct CaptureView: View {
+    @Environment(\.openWindow) private var openWindow
     @ViewState private var screenshot: Data?
     @ViewState private var preview: NSImage?
     @ViewState private var recognized = ""
     @ViewState private var busy = false
     @ViewState private var message = ""
 
-    @State private var mode: ScreenCapture.Mode = .region
-    @State private var delay = 0
-    @State private var pin = ScreenshotPin()
-    @State private var editing = false
+    @ViewState private var mode: ScreenCapture.Mode = .region
+    @ViewState private var delay = 0
+    @ViewState private var pin = ScreenshotPin()
+    @ViewState private var annotation: AnnotationSource?
+    @ViewState private var colorSampler = NSColorSampler()
+
+    private struct AnnotationSource: Identifiable {
+        let id = UUID()
+        let image: CGImage
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -43,19 +50,33 @@ struct CaptureView: View {
                         message = "Image copied."
                     }
                     Button("Pin Image", systemImage: "pin") { pin.show(preview) }
-                    Button("Annotate", systemImage: "pencil") { editing = true }
+                    Button("Annotate", systemImage: "pencil") {
+                        if let image = NSBitmapImageRep(data: screenshot)?.cgImage {
+                            annotation = AnnotationSource(image: image)
+                        } else { message = "This image could not be loaded." }
+                    }
+                    if let pixels = NSBitmapImageRep(data: screenshot) {
+                        Text("\(pixels.pixelsWide) × \(pixels.pixelsHigh) px").monospacedDigit()
+                    }
                 }
                 .disabled(busy)
-                .sheet(isPresented: $editing) {
-                    CaptureAnnotationView(data: screenshot) { imageData in
+                .sheet(item: $annotation) { source in
+                    CaptureAnnotationView(image: source.image) { imageData in
                         self.screenshot = imageData
                         self.preview = NSImage(data: imageData)
                         recognized = ""
-                        editing = false
+                        annotation = nil
                     }
                 }
             }
 
+            HStack {
+                Button("Pick Screen Color", systemImage: "eyedropper", action: pickColor)
+                    .disabled(busy)
+                if #available(macOS 15.0, *) {
+                    Button("Screen Recording…", systemImage: "record.circle") { openWindow(id: "recorder") }
+                }
+            }
             if let preview {
                 Image(nsImage: preview)
                     .resizable().scaledToFit()
@@ -89,6 +110,22 @@ struct CaptureView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
+    private func pickColor() {
+        busy = true
+        colorSampler.show { chosen in
+            Task { @MainActor in
+                busy = false
+                guard let color = chosen?.usingColorSpace(.sRGB) else { return }
+                let hex = String(format: "#%02X%02X%02X",
+                                 Int((color.redComponent * 255).rounded()),
+                                 Int((color.greenComponent * 255).rounded()),
+                                 Int((color.blueComponent * 255).rounded()))
+                copyToClipboard(hex)
+                message = "\(hex) copied."
+            }
+        }
+    }
+
     private func capture() {
         guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
             message = "Allow screen recording for Naveway in System Settings → Privacy & Security, then reopen the app."
@@ -106,11 +143,14 @@ struct CaptureView: View {
             do {
                 try await Task.sleep(for: .milliseconds(200))
                 if delay > 0 { try await Task.sleep(for: .seconds(delay)) }
-                if let data = try await ScreenCapture.capture(mode), let image = NSImage(data: data) {
-                    screenshot = data
-                    preview = image
-                    recognized = ""
+                guard let data = try await ScreenCapture.capture(mode) else { return }
+                guard let image = NSImage(data: data) else {
+                    message = "The screenshot could not be decoded."
+                    return
                 }
+                screenshot = data
+                preview = image
+                recognized = ""
             } catch {
                 message = error.localizedDescription
             }

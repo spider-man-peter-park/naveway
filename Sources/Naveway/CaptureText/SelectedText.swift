@@ -17,14 +17,24 @@ enum SelectedText {
     }
 }
 
-struct SelectionRequest: Identifiable {
-    let id = UUID()
-    let text: String
+struct SelectionInbox {
+    private(set) var revision = 0
+    private var pending: String?
+
+    mutating func submit(_ text: String?) {
+        revision += 1
+        pending = text
+    }
+
+    mutating func consume() -> String? {
+        defer { pending = nil }
+        return pending
+    }
 }
 
 struct SpeechActions: View {
     let text: String
-    @State private var synthesizer = AVSpeechSynthesizer()
+    @ViewState private var synthesizer = AVSpeechSynthesizer()
 
     var body: some View {
         Button("Read Aloud", systemImage: "speaker.wave.2") {

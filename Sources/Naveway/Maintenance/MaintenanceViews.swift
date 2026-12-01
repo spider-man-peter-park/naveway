@@ -5,61 +5,88 @@ private func sizeLabel(_ bytes: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
 }
 
-private struct ItemActions: View {
+struct ItemActions: View {
     let item: InventoryItem
     let root: URL
     let isApp: Bool
     var canTrash = true
     var duplicateOf: InventoryItem? = nil
+    var isDirectory = false
+    var beforeTrash: (() throws -> Void)? = nil
     let onChange: () -> Void
     @ViewState private var confirming = false
     @ViewState private var failure: String?
+    @ViewState private var verification: UUID?
 
     var body: some View {
-        Menu("Actions") {
-            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
-            if canTrash {
-                Button("Move to Trash…", role: .destructive) { confirming = true }
+        Group {
+            if verification != nil {
+                Button("Cancel verification") { verification = nil }
+            } else {
+                Menu("Actions") {
+                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
+                    if canTrash {
+                        Button("Move to Trash…", role: .destructive) { confirming = true }
+                    }
+                }
             }
         }
             .fixedSize()
             .confirmationDialog("Move \(item.url.lastPathComponent) to Trash?", isPresented: $confirming) {
                 Button("Move to Trash", role: .destructive) {
-                    do {
-                        try item.verify(in: root, directory: isApp)
-                        if let duplicateOf {
-                            try duplicateOf.verify(in: root, directory: false)
-                            guard DuplicateReport.sameContents(item, duplicateOf) else {
-                                failure = "The files now differ. Rescan before cleaning up."
-                                return
-                            }
-                        }
-                        if isApp {
-                            let open = NSWorkspace.shared.runningApplications.contains {
-                                $0.bundleURL?.resolvingSymlinksInPath().path == item.url.path
-                            }
-                            guard !open else {
-                                failure = "Quit this application before moving it to Trash."
-                                return
-                            }
-                        }
-                        try FileManager.default.trashItem(at: item.url, resultingItemURL: nil)
-                        onChange()
-                    } catch { failure = error.localizedDescription }
+                    if duplicateOf != nil { verification = UUID() }
+                    else { moveToTrash() }
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("\(item.url.path)\nYou can restore this item from Trash in Finder.")
             }
+            .task(id: verification) {
+                guard let duplicateOf, let request = verification else { return }
+                let work = Task.detached(priority: .utility) {
+                    try DuplicateReport.sameContents(item, duplicateOf, in: root)
+                }
+                defer { if verification == request { verification = nil } }
+                do {
+                    let equal = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+                    guard !Task.isCancelled, verification == request else { return }
+                    guard equal else {
+                        failure = "The files now differ. Rescan before cleaning up."
+                        return
+                    }
+                    moveToTrash()
+                } catch {
+                    if !Task.isCancelled, verification == request { failure = error.localizedDescription }
+                }
+            }
             .alert("Couldn’t move the item", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
                 Button("OK") { failure = nil }
             } message: { Text(failure ?? "") }
     }
+
+    private func moveToTrash() {
+        do {
+            try beforeTrash?()
+            if let duplicateOf {
+                try DuplicateReport.verifyPair(item, duplicateOf, in: root)
+            } else {
+                try item.verify(in: root, directory: isApp || isDirectory)
+            }
+            if isApp, NSWorkspace.shared.runningApplications.contains(where: {
+                $0.bundleURL?.resolvingSymlinksInPath().path == item.url.path
+            }) {
+                failure = "Quit this application before moving it to Trash."
+                return
+            }
+            try FileManager.default.trashItem(at: item.url, resultingItemURL: nil)
+            onChange()
+        } catch { failure = error.localizedDescription }
+    }
 }
 
 struct StorageView: View {
-    @State private var duplicateMode = false
-    @State private var duplicates: DuplicateReport?
+    @ViewState private var duplicateMode = false
+    @ViewState private var duplicates: DuplicateReport?
     @ViewState private var root: URL?
     @ViewState private var scanID = 0
     @ViewState private var report: StorageReport?
@@ -168,6 +195,7 @@ struct StorageView: View {
 
 struct AppsView: View {
     @ViewState private var apps: [InstalledApp] = []
+    @ViewState private var cleanup: CleanupPreview.Scope?
     @ViewState private var loaded = false
     @ViewState private var refreshID = 0
     @ViewState private var query = ""
@@ -177,6 +205,10 @@ struct AppsView: View {
             HStack {
                 TextField("Find an application", text: $query).textFieldStyle(.roundedBorder)
                 Button("Refresh", systemImage: "arrow.clockwise") { refreshID += 1 }
+                Menu("Review") {
+                    Button("Browser Caches") { cleanup = .browser }
+                    Button("User LaunchAgents") { cleanup = .launchAgents }
+                }.fixedSize()
             }
             if loaded {
                 List(apps.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }) { app in
@@ -187,6 +219,10 @@ struct AppsView: View {
                         }
                         Spacer()
                         Text(app.version).foregroundStyle(.secondary)
+                        if !app.systemApp, app.file.url.path != Bundle.main.bundlePath,
+                           let bundleID = Bundle(url: app.file.url)?.bundleIdentifier {
+                            Button("App Data…") { cleanup = .app(name: app.name, bundleID: bundleID) }
+                        }
                         ItemActions(item: app.file, root: app.root, isApp: true,
                                     canTrash: !app.systemApp && app.file.url.path != Bundle.main.bundlePath) {
                             refreshID += 1
@@ -196,6 +232,7 @@ struct AppsView: View {
             } else { ProgressView("Reading applications…") }
         }
         .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .sheet(item: $cleanup) { CleanupPreview(scope: $0) }
         .task(id: refreshID) {
             let result = await Task.detached(priority: .utility) { InstalledApp.discover() }.value
             if !Task.isCancelled { apps = result; loaded = true }

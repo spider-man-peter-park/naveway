@@ -2,6 +2,7 @@ import CodexMeterCore
 import SwiftUI
 
 struct UsageView: View {
+    let reminders: QuotaReminders
     @ViewState private var source = AssistantProvider.codex
 
     var body: some View {
@@ -14,6 +15,7 @@ struct UsageView: View {
             switch source {
             case .codex:
                 CodexUsageSections()
+                QuotaReminderSettings(reminders: reminders)
             case .cursor, .deepseekHarness:
                 ProviderUsageSections(provider: source)
                     .id(source)

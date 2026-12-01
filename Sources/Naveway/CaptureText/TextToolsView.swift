@@ -2,13 +2,14 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct TextToolsView: View {
-    let request: SelectionRequest?
+    @Binding var inbox: SelectionInbox
     let selectionMessage: String?
-    @State private var continuous = false
-    @State private var translateSelection = false
-    @State private var text = ""
-    @State private var message = ""
-    @State private var recognizing = false
+    @ViewState private var continuous = false
+    @ViewState private var presentationID = 0
+    @ViewState private var recognitionTask: Task<Void, Never>?
+    @ViewState private var text = ""
+    @ViewState private var message = ""
+    @ViewState private var recognizing = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -37,8 +38,7 @@ struct TextToolsView: View {
                 .disabled(recognizing)
                 .frame(minHeight: 140)
             HStack {
-                TranslationAction(text: text, presentAutomatically: translateSelection)
-                    .id(request?.id)
+                TranslationAction(text: text, presentationID: presentationID)
                 SpeechActions(text: text)
                     .buttonStyle(.borderedProminent)
                 Button("Copy Text", systemImage: "doc.on.doc") {
@@ -49,13 +49,16 @@ struct TextToolsView: View {
             }
             if !message.isEmpty { Text(message).foregroundStyle(.secondary).textSelection(.enabled) }
         }
-        .onChange(of: request?.id, initial: true) {
-            if let request {
-                text = request.text
-                message = ""
-                translateSelection = true
-            } else { translateSelection = false }
+        .onChange(of: inbox.revision, initial: true) {
+            recognitionTask?.cancel()
+            recognitionTask = nil
+            recognizing = false
+            guard let selected = inbox.consume() else { return }
+            text = selected
+            message = ""
+            presentationID += 1
         }
+        .onDisappear { recognitionTask?.cancel() }
         .onChange(of: selectionMessage, initial: true) {
             if let selectionMessage { message = selectionMessage }
         }
@@ -71,16 +74,20 @@ struct TextToolsView: View {
         guard picker.runModal() == .OK, let url = picker.url else { return }
         recognizing = true
         message = ""
-        Task {
-            defer { recognizing = false }
+        let selectedAtStart = inbox.revision
+        recognitionTask = Task {
+            defer {
+                if !Task.isCancelled, inbox.revision == selectedAtStart { recognizing = false }
+            }
             do {
                 let data = try await Task.detached(priority: .userInitiated) {
                     try Data(contentsOf: url, options: .mappedIfSafe)
                 }.value
                 let result = try await ImageTextRecognition.recognize(data)
+                guard !Task.isCancelled, inbox.revision == selectedAtStart else { return }
                 text = continuous && !text.isEmpty ? text + "\n" + result : result
             } catch {
-                message = error.localizedDescription
+                if !Task.isCancelled, inbox.revision == selectedAtStart { message = error.localizedDescription }
             }
         }
     }

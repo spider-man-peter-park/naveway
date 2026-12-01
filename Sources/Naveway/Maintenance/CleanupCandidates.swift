@@ -1,0 +1,153 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+struct CleanupCandidate: Identifiable {
+    let item: InventoryItem
+    let root: URL
+    let isDirectory: Bool
+    let category: String
+    var id: URL { item.id }
+
+    static func appData(bundleID: String, home: URL) -> [Self] {
+        let valid = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
+        guard bundleID.contains("."), bundleID != "..", !bundleID.hasPrefix("."),
+              bundleID.unicodeScalars.allSatisfy({ valid.contains($0) }) else { return [] }
+        return candidates(in: home, specs: [
+            ("Library/Caches", bundleID, "Caches", true),
+            ("Library/Application Support", bundleID, "Application Support", true),
+            ("Library/Preferences", bundleID + ".plist", "Preferences", false),
+            ("Library/Saved Application State", bundleID + ".savedState", "Saved State", true)
+        ])
+    }
+
+    static func browserCaches(home: URL) -> [Self] {
+        candidates(in: home, specs: [
+            ("Library/Caches", "com.apple.Safari", "Safari Cache", true),
+            ("Library/Caches/Google/Chrome/Default", "Cache", "Chrome Default Cache", true),
+            ("Library/Caches/Google/Chrome/Default", "Code Cache", "Chrome Default Code Cache", true)
+        ])
+    }
+
+    static func launchAgents(home: URL) -> [Self] {
+        let root = home.appendingPathComponent("Library/LaunchAgents").standardizedFileURL
+        guard root.resolvingSymlinksInPath().path == root.path else { return [] }
+        let children = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil,
+                                                                     options: .skipsHiddenFiles)) ?? []
+        return children.sorted { $0.path < $1.path }.compactMap { url in
+            guard url.pathExtension == "plist", let item = InventoryItem(url: url) else { return nil }
+            return Self(item: item, root: root, isDirectory: false, category: "User LaunchAgent")
+        }
+    }
+
+    private static func candidates(in home: URL, specs: [(String, String, String, Bool)]) -> [Self] {
+        specs.compactMap { folder, name, category, directory in
+            let root = home.appendingPathComponent(folder).standardizedFileURL
+            guard root.resolvingSymlinksInPath().path == root.path else { return nil }
+            let url = root.appendingPathComponent(name)
+            guard let item = InventoryItem(url: url, directory: directory) else { return nil }
+            return Self(item: item, root: root, isDirectory: directory, category: category)
+        }
+    }
+}
+
+struct CleanupPreview: View {
+    enum Scope: Identifiable {
+        case app(name: String, bundleID: String)
+        case browser
+        case launchAgents
+
+        var id: String {
+            switch self {
+            case let .app(_, bundleID): "app:" + bundleID
+            case .browser: "browser"
+            case .launchAgents: "launchAgents"
+            }
+        }
+
+        var title: String {
+            switch self {
+            case let .app(name, _): "\(name) App Data"
+            case .browser: "Browser Cache Preview"
+            case .launchAgents: "User LaunchAgents"
+            }
+        }
+    }
+
+    let scope: Scope
+    @Environment(\.dismiss) private var dismiss
+    @ViewState private var candidates: [CleanupCandidate] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(scope.title).font(.title2.bold())
+            switch scope {
+            case .app:
+                Text("Review separately from the application. Application Support and preferences may contain your data.")
+            case .browser:
+                Text("Caches for Safari and Chrome’s default profile. Quit both browsers before cleanup.")
+            case .launchAgents:
+                Text("Preview per-user LaunchAgent files. Use System Settings to manage login items.")
+                Button("Open Login Items Settings") {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+            }
+            if candidates.isEmpty {
+                ContentUnavailableView("No accessible matching paths", systemImage: "folder")
+            } else {
+                List(candidates) { candidate in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(candidate.category)
+                            Text(candidate.item.url.path).font(.caption).textSelection(.enabled)
+                        }
+                        Spacer()
+                        ItemActions(item: candidate.item, root: candidate.root, isApp: false,
+                                    canTrash: canTrash, isDirectory: candidate.isDirectory,
+                                    beforeTrash: requireClosed, onChange: load)
+                    }
+                }
+            }
+            HStack {
+                Button("Refresh", action: load)
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(24)
+        .frame(minWidth: 610, minHeight: 350)
+        .onAppear(perform: load)
+    }
+
+    private var canTrash: Bool {
+        if case .launchAgents = scope { return false }
+        return true
+    }
+
+    private func requireClosed() throws {
+        let bundleIDs: Set<String>
+        switch scope {
+        case let .app(_, bundleID): bundleIDs = [bundleID]
+        case .browser: bundleIDs = ["com.apple.Safari", "com.google.Chrome"]
+        case .launchAgents: bundleIDs = []
+        }
+        guard !NSWorkspace.shared.runningApplications.contains(where: {
+            $0.bundleIdentifier.map(bundleIDs.contains) == true
+        }) else {
+            throw CocoaError(.fileWriteNoPermission, userInfo: [
+                NSLocalizedDescriptionKey: "Quit the associated applications before moving their data to Trash."
+            ])
+        }
+    }
+
+    private func load() {
+        let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().standardizedFileURL
+        switch scope {
+        case let .app(_, bundleID): candidates = CleanupCandidate.appData(bundleID: bundleID, home: home)
+        case .browser: candidates = CleanupCandidate.browserCaches(home: home)
+        case .launchAgents: candidates = CleanupCandidate.launchAgents(home: home)
+        }
+    }
+}

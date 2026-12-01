@@ -27,16 +27,16 @@ final class ScreenshotPin {
 }
 
 struct CaptureAnnotationView: View {
-    let data: Data
+    let image: CGImage
     let onApply: (Data) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var marks: [CGRect] = []
-    @State private var pending: CGRect?
-    @State private var message: String?
+    @ViewState private var marks: [CGRect] = []
+    @ViewState private var pending: CGRect?
+    @ViewState private var message: String?
 
     var body: some View {
         VStack {
-            if let bitmap = NSBitmapImageRep(data: data), let image = bitmap.cgImage {
+            Group {
                 GeometryReader { geometry in
                     let scale = min(geometry.size.width / CGFloat(image.width),
                                     geometry.size.height / CGFloat(image.height))
@@ -73,9 +73,6 @@ struct CaptureAnnotationView: View {
                         else { message = "The annotated image could not be rendered." }
                     }.keyboardShortcut(.defaultAction).disabled(marks.isEmpty)
                 }
-            } else {
-                Text("This image could not be loaded.")
-                Button("Close") { dismiss() }
             }
             if let message { Text(message).foregroundStyle(.secondary) }
         }

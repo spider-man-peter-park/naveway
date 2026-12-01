@@ -37,12 +37,13 @@ enum ToolPage: String, CaseIterable, Identifiable {
     }
 }
 
+@MainActor
 struct NavewayApplication: App {
     @ViewState private var selection: ToolPage? = .capture
-    @State private var monitor = MonitorModel()
-    @AppStorage("monitor.menuCPU") private var menuCPU = false
-    @State private var selectionRequest: SelectionRequest?
-    @State private var selectionMessage: String?
+    @ViewState private var monitor = MonitorModel()
+    @ViewState private var reminders = QuotaReminders()
+    @ViewState private var selectionInbox = SelectionInbox()
+    @ViewState private var selectionMessage: String?
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
@@ -66,20 +67,28 @@ struct NavewayApplication: App {
             } detail: {
                 switch selection {
                 case .capture: CaptureView()
-                case .text: TextToolsView(request: selectionRequest, selectionMessage: selectionMessage)
+                case .text: TextToolsView(inbox: $selectionInbox, selectionMessage: selectionMessage)
                 case .apps: AppsView()
                 case .storage: StorageView()
-                case .usage: UsageView()
+                case .usage: UsageView(reminders: reminders)
                 case .monitor: MonitorView(model: monitor)
                 case nil: ContentUnavailableView("Choose a tool", systemImage: "sidebar.left")
                 }
             }
             .navigationTitle(selection?.rawValue ?? Brand.name)
             .frame(minWidth: 680, minHeight: 430)
+            .onAppear { monitor.reconcile(); reminders.start() }
         }
         .defaultSize(width: 860, height: 540)
         .commands {
             CommandGroup(replacing: .appInfo) { Button("About Naveway") { show("about") } }
+        }
+
+        if #available(macOS 15.0, *) {
+            Window("Naveway Screen Recording", id: "recorder") {
+                RecordingWindow()
+            }
+            .windowResizability(.contentSize)
         }
 
         Window("About Naveway", id: "about") { AboutView() }
@@ -92,18 +101,21 @@ struct NavewayApplication: App {
                 Button { selection = page; show("workspace") } label: { Label(page.rawValue, systemImage: page.icon) }
             }
             Divider()
+            if #available(macOS 15.0, *) {
+                Button("Screen Recording…") { show("recorder") }
+            }
             Button("Show Floating Monitor") { monitor.showHUD() }
             Button("About Naveway") { show("about") }
             Button("Quit Naveway") { NSApplication.shared.terminate(nil) }.keyboardShortcut("q")
         } label: {
             HStack(spacing: 4) {
                 Image(nsImage: Brand.template("MenuBarTemplate", points: 18)).accessibilityLabel(Brand.name)
-                if menuCPU {
+                if monitor.menuCPU {
                     Text(monitor.paused ? "CPU paused" : "CPU " + SystemMetricsFormatter.percent(monitor.snapshot?.cpuUsagePercent))
                         .monospacedDigit()
                 }
             }
-            .task { await monitor.run() }
+
         }
     }
 
@@ -113,8 +125,9 @@ struct NavewayApplication: App {
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
             _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
         }
-        selectionRequest = SelectedText.read().map { SelectionRequest(text: $0) }
-        selectionMessage = selectionRequest == nil
+        let selected = trusted ? SelectedText.read() : nil
+        selectionInbox.submit(selected)
+        selectionMessage = selected == nil
             ? (trusted ? "Select text in an app that exposes its selection to Accessibility."
                        : "Allow Naveway in System Settings → Privacy & Security → Accessibility, then try again.")
             : nil
@@ -145,5 +158,18 @@ private struct AboutView: View {
             Link("Project on GitHub", destination: Brand.repository)
         }
         .padding(36).frame(width: 390)
+    }
+}
+
+
+@available(macOS 15.0, *)
+private struct RecordingWindow: View {
+    @StateObject private var recorder = ScreenRecorder()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            RecordingView(recorder: recorder)
+        }
+        .padding(24)
     }
 }

@@ -8,7 +8,7 @@ struct CodexUsageSections: View {
     @ViewState private var quotaLoading = false
     @ViewState private var quotaError: String?
 
-    private var codexHome: URL {
+    nonisolated static var codexHome: URL {
         if let path = ProcessInfo.processInfo.environment["CODEX_HOME"], !path.isEmpty {
             return URL(fileURLWithPath: NSString(string: path).expandingTildeInPath, isDirectory: true)
         }
@@ -39,7 +39,7 @@ struct CodexUsageSections: View {
             }
         }
         .task {
-            let monitor = LogMonitor(home: codexHome, persist: false)
+            let monitor = LogMonitor(home: Self.codexHome, persist: false)
             while !Task.isCancelled {
                 let next = await monitor.poll()
                 guard !Task.isCancelled else { return }
@@ -88,7 +88,7 @@ struct CodexUsageSections: View {
             quotaError = nil
             defer { if !Task.isCancelled { quotaLoading = false } }
             do {
-                let result = try await AppServerClient().readQuota(codexHome: codexHome)
+                let result = try await AppServerClient().readQuota(codexHome: Self.codexHome)
                 guard !Task.isCancelled else { return }
                 accountQuota = result
             } catch {
