@@ -25,7 +25,7 @@ enum NavewayReleaseCheck {
         return candidate > version ? .available(candidate.description) : .current(candidate.description)
     }
 
-    static func check(installed: String?, fetch: @Sendable (URL) async throws -> (Data, Int) = request) async throws -> NavewayReleaseStatus {
+    static func check(installed: String?, fetch: @Sendable (URL) async throws -> (Data, Int) = { try await request($0) }) async throws -> NavewayReleaseStatus {
         let (data, status) = try await fetch(endpoint)
         if status == 404 {
             // GitHub also returns 404 for inaccessible repositories; confirm that the public releases list exists.
