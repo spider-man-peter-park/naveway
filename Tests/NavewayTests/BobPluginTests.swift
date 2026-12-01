@@ -72,6 +72,8 @@ struct BobPluginTests {
         var legacy = BobJob(service: try #require(try await reopened.list().first), inspect: false)
         legacy.text = "legacy result"
         #expect(try await BobPluginRunner.invoke(legacy, executable: update.executable).text == "legacy result")
+        await #expect(throws: BobPluginFailure.self) { try await reopened.install(package) }
+        #expect(try await reopened.list().first?.enabled == true)
         try await reopened.remove(id: package.id)
         #expect(try await store.list().isEmpty)
     }
@@ -102,6 +104,15 @@ struct BobPluginTests {
         speech.text = "speak"
         let sound = try await BobPluginRunner.invoke(speech, executable: tts.executable)
         #expect(sound.audio == audio)
+    }
+
+    @Test func packageValidationRejectsUnsupportedVersionsAndOversizedScripts() throws {
+        let invalidVersion = try Fixture(kind: .translate, script: "function translate() {}", version: "1.0???")
+        defer { invalidVersion.close() }
+        #expect(throws: BobPluginFailure.self) { try BobPluginArchive.read(invalidVersion.file) }
+        let oversized = try Fixture(kind: .translate, script: String(repeating: " ", count: 2 * 1024 * 1024 + 1))
+        defer { oversized.close() }
+        #expect(throws: BobPluginFailure.self) { try BobPluginArchive.read(oversized.file) }
     }
 
     @Test func deniesUnapprovedNetworkAndTerminatesAnUnresponsivePlugin() async throws {
