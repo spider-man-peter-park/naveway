@@ -8,12 +8,12 @@ struct BobPluginTests {
         let file: URL
         let executable: URL
 
-        init(kind: BobPluginKind, script: String, version: String = "1.0", helper: String? = nil) throws {
+        init(kind: BobPluginKind, script: String, version: String = "1.0", helper: String? = nil, id: String? = nil) throws {
             root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             let contents = root.appendingPathComponent("contents")
             try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
             file = root.appendingPathComponent("fixture.bobplugin")
-            let manifest: [String: Any] = ["identifier": "example.naveway." + kind.rawValue, "version": version,
+            let manifest: [String: Any] = ["identifier": id ?? ("example.naveway." + kind.rawValue), "version": version,
                 "category": kind.rawValue, "name": "Fixture", "sampleSource": "original", "options": [
                     ["identifier": "prefix", "type": "text", "title": "Prefix", "defaultValue": "default", "textConfig": ["type": "visible"]],
                     ["identifier": "secret", "type": "text", "title": "Token"]
@@ -106,6 +106,65 @@ struct BobPluginTests {
         #expect(sound.audio == audio)
     }
 
+    @Test func optionalVaultAndSessionFeedNormalWorkflowAdapters() async throws {
+        let package = try Fixture(kind: .translate, script: """
+            function supportLanguages(){return ['en','fr']}
+            function translate(q,done){done({result:{from:'en',toParagraphs:[$option.secret + ':' + q.text]}})}
+            """)
+        defer { package.close() }
+        let failure = try Fixture(kind: .translate, script: """
+            function supportLanguages(){return ['en','fr']}
+            function translate(q,done){done({error:{message:'fixture unavailable'}})}
+            """, id: "example.naveway.failure")
+        defer { failure.close() }
+        let vault = FixtureVault()
+        let file = package.root.appendingPathComponent("state/services.json")
+        let store = BobPluginStore(file: file, vault: vault)
+        let plugin = try package.service()
+        let other = try failure.service()
+        try await store.install(plugin.package)
+        try await store.install(other.package)
+        try await store.configure(id: plugin.id, version: "1.0", enabled: true, options: ["secret": "fixture-private"], hosts: [])
+        try await store.configure(id: other.id, version: "1.0", enabled: true, options: [:], hosts: [])
+        let adapters = try await BobWorkflowServices.translationAdapters(store: store, executable: package.executable)
+        let selected = try TranslationComparisonSelection(Array(adapters.reversed()))
+        let request = TranslationComparisonRequest(text: "hi", sourceLanguage: nil, targetLanguage: "fr")
+        let rows = await TranslationComparison.run(request, using: selected)
+        #expect(rows.map(\.id) == ["bob." + other.id, "bob." + plugin.id])
+        #expect(rows.map(\.outcome) == [.failed("fixture unavailable"), .translated(.init(text: "fixture-private:hi", detectedSourceLanguage: "en"))])
+        let reopened = BobPluginStore(file: file, vault: vault)
+        #expect(try await reopened.runnable(id: plugin.id, kind: .translate).sessionOptions.isEmpty)
+        try await store.configure(id: plugin.id, version: "1.0", enabled: true, options: ["secret": "fixture-private"], hosts: [], rememberSecrets: true)
+        #expect(try await reopened.runnable(id: plugin.id, kind: .translate).sessionOptions["secret"] == "fixture-private")
+        #expect(!String(decoding: try Data(contentsOf: file), as: UTF8.self).contains("fixture-private"))
+        try await store.configure(id: plugin.id, version: "1.0", enabled: false, options: ["secret": "session"], hosts: [])
+        #expect(vault.isEmpty)
+        await #expect(throws: BobPluginFailure.self) { try await adapters[0].translate(request) }
+    }
+
+    @Test func standardOCRAndSpeechInvokeTheirSelectedPackages() async throws {
+        let ocr = try Fixture(kind: .ocr, script: """
+            function supportLanguages(){return ['en']}
+            function ocr(q,done){done({result:{texts:[{text:q.pixelWidth+' by '+q.pixelHeight}]}})}
+            """)
+        defer { ocr.close() }
+        let speech = try Fixture(kind: .tts, script: """
+            function supportLanguages(){return ['en']}
+            function tts(q,done){done({result:{type:'base64',value:$data.fromUTF8(q.lang+':'+q.text).toBase64()}})}
+            """)
+        defer { speech.close() }
+        let store = BobPluginStore(file: ocr.root.appendingPathComponent("state.json"), vault: FixtureVault())
+        for fixture in [ocr, speech] {
+            let s = try fixture.service()
+            try await store.install(s.package)
+            try await store.configure(id: s.id, version: "1.0", enabled: true, options: [:], hosts: [])
+        }
+        let image = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
+        #expect(try await BobWorkflowServices.recognize(image, with: ocr.service().id, store: store, executable: ocr.executable) == "1 by 1")
+        let bytes = try await BobWorkflowServices.speech("ordinary workflow", language: "en", with: speech.service().id, store: store, executable: speech.executable)
+        #expect(String(decoding: bytes, as: UTF8.self) == "en:ordinary workflow")
+    }
+
     @Test func packageValidationRejectsUnsupportedVersionsAndOversizedScripts() throws {
         let invalidVersion = try Fixture(kind: .translate, script: "function translate() {}", version: "1.0???")
         defer { invalidVersion.close() }
@@ -134,4 +193,13 @@ struct BobPluginTests {
             Issue.record("An unresponsive worker must not outlive its deadline")
         } catch { #expect(error.localizedDescription.contains("timed out")) }
     }
+}
+
+private final class FixtureVault: BobSecretVault, @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String: [String: String]] = [:]
+    var isEmpty: Bool { lock.withLock { entries.isEmpty } }
+    func load(account: String) throws -> [String: String] { lock.withLock { entries[account] ?? [:] } }
+    func save(_ secrets: [String: String], account: String) throws { lock.withLock { entries[account] = secrets } }
+    func remove(account: String) throws { lock.withLock { entries[account] = nil } }
 }
