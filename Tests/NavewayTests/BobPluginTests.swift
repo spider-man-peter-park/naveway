@@ -759,8 +759,12 @@ extension BobPluginTests {
         // first deadline check. Only accepting the real declaration lets it reach the next poll.
         let gate = Pipe()
         defer { try? gate.fileHandleForReading.close(); try? gate.fileHandleForWriting.close() }
+        let gatedOutput = folder.appendingPathComponent("gated-output")
+        try Data().write(to: gatedOutput)
+        let gatedResponse = try FileHandle(forWritingTo: gatedOutput)
+        defer { try? gatedResponse.close() }
         let gated = try BobChildProcess.launch(executable: fixture.executable, input: gate.fileHandleForReading.fileDescriptor,
-            output: FileHandle.nullDevice.fileDescriptor)
+            output: gatedResponse.fileDescriptor)
         var polls = 0
         var handoffError: Error?
         let result = try await gated.wait(timeout: 0, declaredTimeout: { declared }, poll: {
@@ -771,6 +775,7 @@ extension BobPluginTests {
         })
         if let handoffError { throw handoffError }
         #expect(result == 0 && polls >= 2)
+        #expect(try JSONDecoder().decode(BobReply.self, from: Data(contentsOf: gatedOutput)).text == "finished")
 
         // An explicit caller deadline still wins over the plugin's 95-second declaration.
         do {
