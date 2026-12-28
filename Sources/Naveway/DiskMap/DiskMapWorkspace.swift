@@ -3,6 +3,9 @@ import SwiftUI
 
 @MainActor
 struct DiskMapWorkspace: View {
+    @Environment(\.locale) private var locale
+    let scope: DiskMapScope
+    private let alerts: TrashReminderControls
     @ViewState private var root: URL?
     @ViewState private var includeMounts = false
     @ViewState private var report: DiskMapReport?
@@ -15,45 +18,70 @@ struct DiskMapWorkspace: View {
     @ViewState private var scanning = false
     @ViewState private var request: UUID?
 
+    init(scope: DiskMapScope = .chosenFolder, alerts: TrashReminderControls? = nil) {
+        self.scope = scope
+        self.alerts = alerts ?? TrashReminderControls(reminders: .shared)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Disk Space Map").font(.title2.bold())
+                Text(scope == .chosenFolder ? "Disk Space Map" : "Trash on This Mac").font(.title2.bold())
                 Spacer()
-                Button("Choose Folder or Volume…") { choose() }
+                if let trash = scope.trashFolder {
+                    if root == nil {
+                        Button("Scan Trash") { root = trash; start() }.buttonStyle(.borderedProminent)
+                    }
+                } else {
+                    Button("Choose Folder or Volume…") { choose() }
+                }
                 if root != nil {
                     if scanning { Button("Cancel scan") { request = nil } }
                     else { Button("Rescan") { start() } }
                 }
             }
-            Toggle("Include other mounted volumes below this folder", isOn: $includeMounts)
-                .onChange(of: includeMounts) { _, _ in if root != nil { start() } }
+            if scope.trashFolder != nil { alerts }
+            if scope == .chosenFolder {
+                Toggle("Include other mounted volumes below this folder", isOn: $includeMounts)
+                    .onChange(of: includeMounts) { _, _ in if root != nil { start() } }
+            } else if report != nil {
+                Text("To restore items, use Put Back in Finder or Review Restore in Storage for moves recorded by Naveway.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if let root { Text(root.path).font(.caption).textSelection(.enabled) }
             if scanning {
                 HStack {
                     ProgressView().controlSize(.small)
-                    Text("\(progress.files) files measured · \(size(progress.allocated)) allocated")
+                    if progress.files == 1 {
+                        Text("1 file measured · \(size(progress.allocated)) allocated")
+                    } else {
+                        Text("\(progress.files) files measured · \(size(progress.allocated)) allocated")
+                    }
                 }
                 Spacer()
             } else if let report {
                 map(report)
+            } else if scope != .chosenFolder {
+                ContentUnavailableView("Review space used by Trash", systemImage: "trash",
+                    description: Text("Scan files and folders in your home folder’s Trash, including hidden items. Other volumes are excluded. This view cannot move or delete files."))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ContentUnavailableView("Choose a folder or volume", systemImage: "internaldrive",
                     description: Text("Inspect directory sizes and open their locations in Finder."))
             }
-            if !status.isEmpty { Text(status).font(.callout).foregroundStyle(.secondary).textSelection(.enabled) }
+            if !status.isEmpty { Text(LocalizedStringKey(status)).font(.callout).foregroundStyle(.secondary).textSelection(.enabled) }
         }
         .padding(18)
-        .frame(minWidth: 520, minHeight: 400)
+        .frame(minWidth: 520, maxWidth: .infinity, minHeight: 400, maxHeight: .infinity, alignment: .topLeading)
         .task(id: request) {
             guard let id = request, let root else {
                 if scanning { scanning = false; status = "Scan cancelled." }
                 return
             }
             guard scanning else { return }
-            let includeMounts = includeMounts
+            let includeMounts = includeMounts, scope = scope
             let task = Task.detached(priority: .utility) {
-                try DiskMapScanner.scan(root, includeMountedVolumes: includeMounts) { next in
+                try scope.scan(root, includeMountedVolumes: includeMounts) { next in
                     Task { @MainActor in if request == id { progress = next } }
                 }
             }
@@ -77,13 +105,14 @@ struct DiskMapWorkspace: View {
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
         panel.directoryURL = root
-        panel.message = "Choose a folder or mounted volume to measure."
+        panel.message = NavewayPreferences.shared.text("Choose a folder or mounted volume to measure.")
         guard panel.runModal() == .OK, let chosen = panel.url else { return }
         root = chosen; report = nil
         start()
     }
 
     private func start() {
+        if scope != .chosenFolder { report = nil }
         progress = DiskScanProgress()
         status = ""
         scanning = true
@@ -105,13 +134,22 @@ struct DiskMapWorkspace: View {
         let listed = children.dropFirst(showingOtherItems ? DiskMapLayout.tileLimit - 1 : 0)
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Button("Up", systemImage: "arrow.up") {
-                    if let parent = node.parent { open(report.nodes[parent]) }
-                }.disabled(node.parent == nil)
-                Text(node.name).font(.headline)
+                if current == 0 && scope != .chosenFolder {
+                    Label("View only", systemImage: "eye").foregroundStyle(.secondary)
+                } else {
+                    Button("Up", systemImage: "arrow.up") {
+                        if let parent = node.parent { open(report.nodes[parent]) }
+                    }.disabled(node.parent == nil)
+                    Text(node.name).font(.headline).lineLimit(1).truncationMode(.middle)
+                }
                 Spacer()
-                Text("\(size(node.allocated)) allocated · \(size(node.logical)) logical · \(node.fileCount) files")
-                    .font(.callout).monospacedDigit()
+                Group {
+                    if node.fileCount == 1 {
+                        Text("\(size(node.allocated)) allocated · \(size(node.logical)) logical · 1 file")
+                    } else {
+                        Text("\(size(node.allocated)) allocated · \(size(node.logical)) logical · \(node.fileCount) files")
+                    }
+                }.font(.callout).monospacedDigit()
             }
             if node.parent != nil { Text(report.url(for: current).path).font(.caption).textSelection(.enabled) }
             if node.allocated > 0 {
@@ -131,11 +169,23 @@ struct DiskMapWorkspace: View {
             if showingOtherItems {
                 HStack { Text("Other items").font(.callout); Button("Show all items") { showingOtherItems = false; rowLimit = 200 } }
             }
-            if children.isEmpty { Text("No accessible contents.").foregroundStyle(.secondary) }
+            if children.isEmpty {
+                if current == 0 && scope != .chosenFolder {
+                    Text("No files or folders to display in Trash.").foregroundStyle(.secondary)
+                } else {
+                    Text("No accessible contents.").foregroundStyle(.secondary)
+                }
+            }
             else {
                 List {
                     ForEach(listed.prefix(rowLimit), id: \.self) { index in
                         let child = report.nodes[index]
+                        let reveal = {
+                            do {
+                                let url = try report.finderSelectionURL(for: index)
+                                NSWorkspace.shared.activateFileViewerSelecting([url])
+                            } catch { status = error.localizedDescription }
+                        }
                         HStack {
                             Button { open(child) } label: {
                                 Label(child.name, systemImage: icon(child)).lineLimit(1).truncationMode(.middle)
@@ -144,9 +194,13 @@ struct DiskMapWorkspace: View {
                             if child.kind == .otherHardLink { Text("Already counted").font(.caption).foregroundStyle(.secondary) }
                             Spacer()
                             Text(size(child.allocated)).monospacedDigit()
-                            Button("Show in Finder", systemImage: "magnifyingglass") {
-                                NSWorkspace.shared.activateFileViewerSelecting([report.url(for: index)])
-                            }.labelStyle(.iconOnly).buttonStyle(.borderless)
+                            Button("Show in Finder", systemImage: "magnifyingglass", action: reveal)
+                                .labelStyle(.iconOnly).buttonStyle(.borderless)
+                                .accessibilityLabel(Text("Show \(child.name) in Finder"))
+                        }
+                        .accessibilityElement(children: .contain)
+                        .contextMenu {
+                            Button(NavewayPreferences.shared.text("Show in Finder"), action: reveal)
                         }
                         .listRowBackground(selected == index ? Color.accentColor.opacity(0.12) : Color.clear)
                     }
@@ -169,7 +223,8 @@ struct DiskMapWorkspace: View {
 
     private func tileView(_ tile: DiskMapTile, report: DiskMapReport) -> some View {
         let colors: [Color] = [.teal, .indigo, .blue, .purple, .brown, .cyan]
-        let label = "\(tile.name), \(size(tile.bytes))"
+        let name = tile.node == nil ? NavewayPreferences.shared.text("Other items") : tile.name
+        let label = "\(name), \(size(tile.bytes))"
         return Button {
             if let id = tile.node { open(report.nodes[id]) }
             else { showingOtherItems = true; selected = nil; rowLimit = 200 }
@@ -178,7 +233,7 @@ struct DiskMapWorkspace: View {
                 Rectangle().fill(tile.node == nil ? Color.secondary.opacity(0.25) : colors[abs(tile.id) % colors.count].opacity(0.32))
                 if tile.frame.width > 54, tile.frame.height > 24 {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(tile.name).lineLimit(1).font(.caption.weight(.semibold))
+                        Text(verbatim: name).lineLimit(1).font(.caption.weight(.semibold))
                         if tile.frame.height > 41 { Text(size(tile.bytes)).font(.caption2).monospacedDigit() }
                     }.padding(5)
                 }
@@ -196,6 +251,6 @@ struct DiskMapWorkspace: View {
     }
 
     private func size(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        bytes.formatted(.byteCount(style: .file, spellsOutZero: false).locale(locale))
     }
 }

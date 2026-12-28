@@ -1,14 +1,73 @@
 import Foundation
 import SwiftUI
 
+struct QuickTranslationAutoCopy {
+    static let key = "translation.quickAutoCopy"
+
+    struct Destination {
+        fileprivate let board: NSPasteboard
+        fileprivate let revision: Int
+        fileprivate let defaults: UserDefaults
+
+        @MainActor init?(board: NSPasteboard? = nil, defaults: UserDefaults = .standard) {
+            guard defaults.bool(forKey: QuickTranslationAutoCopy.key) else { return nil }
+            self.defaults = defaults
+            self.board = board ?? .general
+            revision = self.board.changeCount
+        }
+    }
+
+    enum Outcome {
+        case copied, changed, failed
+
+        var label: LocalizedStringKey {
+            switch self {
+            case .copied: "Translation copied."
+            case .changed: "The clipboard changed. Use Copy Translation to copy this result."
+            case .failed: "The translation could not be copied."
+            }
+        }
+    }
+
+    private var pending: (id: UUID, destination: Destination)?
+    private(set) var feedback: (entry: UUID, outcome: Outcome)?
+
+    mutating func start(_ id: UUID, destination: Destination?) {
+        feedback = nil
+        pending = destination.map { (id, $0) }
+    }
+
+    @MainActor mutating func finish(_ entry: SavedTranslation, for id: UUID) {
+        guard let pending, pending.id == id else { return }
+        self.pending = nil
+        let destination = pending.destination
+        guard destination.defaults.bool(forKey: Self.key),
+              !entry.result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard destination.board.changeCount == destination.revision else {
+            feedback = (entry.id, .changed)
+            return
+        }
+        feedback = (entry.id, copyToClipboard(entry.result, to: destination.board) ? .copied : .failed)
+    }
+}
+
+struct QuickTranslationAutoCopyToggle: View {
+    @AppStorage(QuickTranslationAutoCopy.key) private var enabled = false
+
+    var body: some View {
+        Toggle("Automatically Copy Translation", isOn: $enabled)
+    }
+}
+
 enum TranslationCopyStyle: String, CaseIterable, Identifiable {
     case camel = "camelCase", pascal = "PascalCase", snake = "snake_case"
     case constant = "SCREAMING_SNAKE_CASE", kebab = "kebab-case"
     var id: Self { self }
 
     func format(_ text: String) -> String {
-        let split = text.replacingOccurrences(of: "([A-Z]+)([A-Z][a-z])", with: "$1 $2", options: .regularExpression)
-            .replacingOccurrences(of: "([a-z0-9])([A-Z])", with: "$1 $2", options: .regularExpression)
+        // Split at case transitions without rescanning long uppercase runs.
+        let split = text.precomposedStringWithCanonicalMapping.replacingOccurrences(
+            of: #"(?<=\p{Lu})(?=\p{Lu}\p{Ll})|(?<=[\p{Ll}\p{Nd}])(?=\p{Lu})"#, with: " ", options: .regularExpression)
         let words = split.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.map { $0.lowercased() }
         guard let first = words.first else { return "" }
         let title: (String) -> String = { $0.prefix(1).uppercased() + $0.dropFirst() }
@@ -24,13 +83,45 @@ enum TranslationCopyStyle: String, CaseIterable, Identifiable {
 
 struct TranslationCopyMenu: View {
     let text: String
+    var primaryTitle: LocalizedStringKey?
+    var isCurrent: () -> Bool = { true }
+    var didCopy: () -> Void = {}
+    var pasteboard: NSPasteboard?
+
+    private var canFormat: Bool {
+        text.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains)
+    }
+
     var body: some View {
-        Menu("Copy as…") {
-            ForEach(TranslationCopyStyle.allCases) { style in
-                Button(style.rawValue) { copyToClipboard(style.format(text)) }
+        if let primaryTitle, canFormat {
+            Menu {
+                choices
+            } label: {
+                Text(primaryTitle)
+            } primaryAction: {
+                copy()
             }
+            .help("Click to copy the text as shown. Use the arrow to choose a naming style.")
+        } else if let primaryTitle {
+            Button(primaryTitle) { copy() }
+                .disabled(text.isEmpty)
+        } else {
+            Menu("Copy as…") { choices }
+                .fixedSize()
+                .disabled(!canFormat)
         }
-        .fixedSize()
-        .disabled(!text.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains))
+    }
+
+    private var choices: some View {
+        ForEach(TranslationCopyStyle.allCases) { style in
+            Button(style.rawValue) { copy(style) }
+        }
+    }
+
+    @MainActor func copy(_ style: TranslationCopyStyle? = nil) {
+        guard isCurrent() else { return }
+        let value = style?.format(text) ?? text
+        guard !value.isEmpty, copyToClipboard(value, to: pasteboard ?? .general) else { return }
+        didCopy()
     }
 }

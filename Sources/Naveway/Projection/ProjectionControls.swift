@@ -9,6 +9,7 @@ final class ProjectionPreferences {
     private let sources: ProviderMetricsModel
     private let defaults: UserDefaults
     @ObservationIgnored private var session: ProductionProjection?
+    @ObservationIgnored var openWorkspace: (() -> Void)?
     @ObservationIgnored private var observationID = UUID()
     private var sampling = false
     var enabled: Bool { didSet { defaults.set(enabled, forKey: "projection.enabled"); restore() } }
@@ -52,10 +53,33 @@ final class ProjectionPreferences {
         }
         if session == nil {
             let source = ProjectionMetrics(hardware: hardware, codex: codex, sources: sources)
-            session = ProductionProjection(provider: source, defaults: defaults) { [weak self] active in self?.setDemand(active) }
+            let commands = ProjectionOrbMenu(provider: { [sources] in sources.selected }) { [weak self] in self?.perform($0) }
+            session = ProductionProjection(provider: source, defaults: defaults, commands: commands) { [weak self] active in
+                self?.setDemand(active)
+            }
             configure()
             observeSource(observationID)
             session?.start()
+        }
+    }
+
+    private func perform(_ command: ProjectionOrbMenu.Command) {
+        guard enabled, !clickThrough else { return }
+        switch command {
+        case .workspace:
+            openWorkspace?()
+        case .settings:
+            NavewaySettingsWindow.shared.present()
+        case .refresh(let provider):
+            guard sources.selected == provider else { return }
+            Task { [weak self] in
+                guard let self, enabled, sources.selected == provider else { return }
+                if provider == .codex { await codex.refreshUsage() }
+                else { await sources.refresh(provider) }
+                if sources.selected == provider { session?.refresh() }
+            }
+        case .hide:
+            enabled = false
         }
     }
 
@@ -75,6 +99,7 @@ final class ProjectionPreferences {
 
 struct ProjectionSettings: View {
     @Bindable var settings: ProjectionPreferences
+    @ObservedObject private var preferences = NavewayPreferences.shared
     @ViewState private var sources = ProviderMetricsModel.shared
     @ViewState private var screenRevision = 0
 
@@ -95,11 +120,14 @@ struct ProjectionSettings: View {
             }.disabled(!settings.enabled).id(screenRevision)
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in screenRevision += 1 }
             if sources.selected != .codex {
-                Button(sources.selected == .cursor ? "Check Cursor Account Usage" : "Refresh DeepSeek Local Sessions") {
+                Button(LocalizedStringKey(sources.selected == .cursor ? "Check Cursor Account Usage" : "Refresh DeepSeek Local Sessions")) {
                     let provider = sources.selected
                     Task { await sources.refresh(provider) }
                 }.disabled(sources.readiness[sources.selected]?.status == .loading)
-                if let report = sources.readiness[sources.selected] { Text(report.message).foregroundStyle(.secondary) }
+                if let report = sources.readiness[sources.selected] {
+                    Text(LocalizedStringKey(L10n.lookup(report.message, language: preferences.language.codexMeterLanguage)))
+                        .foregroundStyle(.secondary)
+                }
                 if sources.selected == .cursor {
                     Text("Checking usage contacts Cursor with your existing sign-in.").font(.caption).foregroundStyle(.secondary)
                 }

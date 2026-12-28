@@ -3,7 +3,11 @@ import SwiftUI
 
 extension HardwareReadings {
     var temperatureLabel: String {
-        temperatures.values.max().map { "\(Int($0.rounded())) °C" } ?? "— °C"
+        hottest.map { "\(Int($0.value.rounded())) °C" } ?? "— °C"
+    }
+    var temperatureDetail: String {
+        guard let hottest else { return temperatureLabel }
+        return "\(hottest.key) · \(hottest.value.formatted(.number.precision(.fractionLength(1)))) °C"
     }
     var fanLabel: String {
         fans.values.max().map { "\(Int($0.rounded())) RPM" } ?? "— RPM"
@@ -14,45 +18,62 @@ extension HardwareReadings {
 final class ThermalMenu: ObservableObject {
     static let shared = ThermalMenu()
     @Published private(set) var enabled: Bool
+    @Published private(set) var monitoringEnabled: Bool
     @Published private(set) var readings = HardwareReadings()
     private let defaults: UserDefaults
     private let read: @Sendable () async -> HardwareReadings
     private var sheetVisible = false
     private var polling: Task<Void, Never>?
-    private let key = "naveway.deviceHealth.thermalMenu"
+    static let enabledKey = "naveway.deviceHealth.thermalMenu"
 
     init(defaults: UserDefaults = .standard,
          read: @escaping @Sendable () async -> HardwareReadings = { await HardwareSensors.shared.read() }) {
         self.defaults = defaults
         self.read = read
-        enabled = defaults.bool(forKey: key)
+        enabled = defaults.bool(forKey: Self.enabledKey)
+        monitoringEnabled = MonitorDemand.isEnabled(in: defaults)
         schedule()
     }
 
+    var menuInserted: Bool { enabled && monitoringEnabled }
+
+    func setMenuInserted(_ value: Bool) {
+        guard monitoringEnabled else { return }
+        setEnabled(value)
+    }
+
     func setEnabled(_ value: Bool) {
+        guard value != enabled else { return }
         enabled = value
-        defaults.set(value, forKey: key)
+        defaults.set(value, forKey: Self.enabledKey)
+        schedule()
+    }
+
+    func setMonitoringEnabled(_ value: Bool) {
+        guard monitoringEnabled != value else { return }
+        monitoringEnabled = value
         schedule()
     }
 
     func showSheet(_ value: Bool) { sheetVisible = value; schedule() }
 
     private func schedule() {
-        if !enabled && !sheetVisible {
+        if !monitoringEnabled || (!enabled && !sheetVisible) {
             polling?.cancel()
-            polling = nil
-            readings = HardwareReadings()
+            if !readings.temperatures.isEmpty || !readings.fans.isEmpty { readings = HardwareReadings() }
             return
         }
         guard polling == nil else { return }
         let read = self.read
         polling = Task { [weak self] in
-            while !Task.isCancelled {
+            while !Task.isCancelled, self != nil {
                 let result = await read()
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled else { break }
                 self?.readings = result
-                do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                try? await Task.sleep(for: .seconds(15))
             }
+            self?.polling = nil
+            self?.schedule()
         }
     }
 }

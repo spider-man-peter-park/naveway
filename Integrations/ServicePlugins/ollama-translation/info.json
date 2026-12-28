@@ -1,0 +1,118 @@
+{
+  "identifier": "io.github.naveway.ollama.translation",
+  "version": "1.0.5",
+  "name": "Ollama",
+  "category": "translate",
+  "author": "Naveway contributors",
+  "homepage": "https://docs.ollama.com/api/openai-compatibility#local-server-usage",
+  "summary": "Translate using an installed model on the Ollama server on this Mac.",
+  "minBobVersion": "1.21.0",
+  "navewayHost": "127.0.0.1",
+  "navewayGeneration": "chat",
+  "options": [
+    {
+      "identifier": "model",
+      "type": "text",
+      "title": "Model ID",
+      "textConfig": {
+        "type": "visible"
+      }
+    },
+    {
+      "identifier": "thinkingMode",
+      "type": "menu",
+      "title": "Thinking Mode",
+      "defaultValue": "default",
+      "menuValues": [
+        {
+          "value": "default",
+          "title": "Provider Default"
+        },
+        {
+          "value": "enabled",
+          "title": "Enable Thinking"
+        },
+        {
+          "value": "disabled",
+          "title": "Disable Thinking"
+        },
+        {
+          "value": "low",
+          "title": "Low"
+        },
+        {
+          "value": "medium",
+          "title": "Medium"
+        },
+        {
+          "value": "high",
+          "title": "High"
+        }
+      ],
+      "navewayMenuByModel": [
+        {
+          "models": [
+            "gpt-oss",
+            "gpt-oss:latest",
+            "gpt-oss:20b",
+            "gpt-oss:120b"
+          ],
+          "values": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "models": [
+            "qwen3",
+            "qwen3:latest",
+            "qwen3:0.6b",
+            "qwen3:1.7b",
+            "qwen3:4b",
+            "qwen3:8b",
+            "qwen3:14b",
+            "qwen3:30b",
+            "qwen3:32b"
+          ],
+          "values": [
+            "enabled",
+            "disabled"
+          ]
+        }
+      ]
+    },
+    {
+      "identifier": "port",
+      "type": "text",
+      "title": "Local Server Port",
+      "defaultValue": "11434",
+      "textConfig": {
+        "type": "visible"
+      }
+    },
+    {
+      "identifier": "responseMode",
+      "type": "menu",
+      "title": "Response Delivery",
+      "defaultValue": "complete",
+      "menuValues": [
+        {
+          "title": "Complete Response",
+          "value": "complete"
+        },
+        {
+          "title": "Stream Response",
+          "value": "stream"
+        }
+      ]
+    },
+    {"identifier": "promptMode", "type": "menu", "title": "Prompt Mode", "defaultValue": "translation", "menuValues": [
+      {"title": "Default Translation", "value": "translation"}, {"title": "Custom Prompt", "value": "custom"}
+    ]},
+    {"identifier": "rolePrompt", "type": "text", "title": "Role Instructions", "textConfig": {"type": "visible"}},
+    {"identifier": "userPrompt", "type": "text", "title": "User Instructions", "textConfig": {"type": "visible"}},
+    {"identifier": "maxOutputTokens", "type": "text", "title": "Maximum Output Tokens", "textConfig": {"type": "visible"}},
+    {"identifier": "temperature", "type": "text", "title": "Temperature", "textConfig": {"type": "visible"}}
+  ]
+}

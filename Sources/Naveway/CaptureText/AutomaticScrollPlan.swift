@@ -7,7 +7,6 @@ struct AutomaticScrollPlan {
         let pid: pid_t
     }
 
-    enum Axis { case down, right }
     enum Decision: Equatable {
         case scroll(target: Target, vertical: Int32, horizontal: Int32)
         case waiting
@@ -18,13 +17,13 @@ struct AutomaticScrollPlan {
 
     static let stepLimit = 28
     static let stepInterval = Duration.milliseconds(850)
-    let axis: Axis
+    let axis: ScrollDirection
     let region: CGRect
     private(set) var steps = 0
     private var target: Target?
     private var lastStep: Duration?
 
-    init(axis: Axis, region: CGRect) {
+    init(axis: ScrollDirection, region: CGRect) {
         self.axis = axis
         self.region = region
     }
@@ -39,13 +38,14 @@ struct AutomaticScrollPlan {
             return target == nil ? .waiting : .focusChanged
         }
         if let target, target != candidate { return .focusChanged }
-        let extent = axis == .down ? region.height : region.width
+        let extent = axis.isVertical ? region.height : region.width
         guard extent.isFinite, extent >= 16 else { return .waiting }
-        let distance = -Int32(max(6, min(340, (extent * 0.43).rounded())))
+        let magnitude = Int32(max(6, min(340, (extent * 0.43).rounded())))
+        let distance = axis.prepends ? magnitude : -magnitude
         target = candidate
         lastStep = elapsed
         steps += 1
-        return .scroll(target: candidate, vertical: axis == .down ? distance : 0,
-                       horizontal: axis == .right ? distance : 0)
+        return .scroll(target: candidate, vertical: axis.isVertical ? distance : 0,
+                       horizontal: axis.isVertical ? 0 : distance)
     }
 }

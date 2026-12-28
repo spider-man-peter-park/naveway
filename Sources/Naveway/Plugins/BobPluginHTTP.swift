@@ -4,9 +4,16 @@ import Foundation
 final class BobPluginHTTP {
     private let hosts: Set<String>
     private let protocols: [AnyClass]?
-    init(hosts: [String], protocols: [AnyClass]? = nil) {
+    private let localModel: BobLocalModelAccess?
+    private let serviceProxy: TranslationServiceProxy?
+    private let imageTranslation: Bool
+    init(hosts: [String], protocols: [AnyClass]? = nil, localModel: BobLocalModelAccess? = nil,
+         serviceProxy: TranslationServiceProxy? = nil, imageTranslation: Bool = false) {
         self.hosts = Set(hosts)
         self.protocols = protocols
+        self.localModel = localModel
+        self.serviceProxy = serviceProxy
+        self.imageTranslation = imageTranslation
     }
 
     func request(_ json: String, cancelled: (() -> Bool)? = nil, onChunk: ((Data, String) -> Bool)? = nil) -> String {
@@ -17,12 +24,18 @@ final class BobPluginHTTP {
             }
             if onChunk != nil, spec["files"] != nil { throw BobPluginFailure("Streaming requests cannot upload multipart files.") }
             if cancelled?() == true { throw URLError(.cancelled) }
-            let request = try BobHTTPRequest.make(spec, hosts: hosts)
-            let collector = Collector()
+            let request = try BobHTTPRequest.make(spec, hosts: hosts, localModel: localModel)
+            let collector = Collector(limit: (imageTranslation && onChunk == nil ? 10 : 6) * 1024 * 1024)
             let config = URLSessionConfiguration.ephemeral
             config.httpCookieStorage = nil
             config.urlCredentialStorage = nil
             config.urlCache = nil
+            if localModel != nil {
+                config.connectionProxyDictionary = ["HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0,
+                                                    "ProxyAutoConfigEnable": 0, "ProxyAutoDiscoveryEnable": 0]
+            } else {
+                serviceProxy?.apply(to: config)
+            }
             if let protocols { config.protocolClasses = protocols }
             config.timeoutIntervalForResource = request.timeoutInterval
             let session = URLSession(configuration: config, delegate: collector, delegateQueue: nil)
@@ -48,7 +61,15 @@ final class BobPluginHTTP {
             metadata["textEncodingName"] = response.textEncodingName
             metadata["suggestedFilename"] = response.suggestedFilename
             var result: [String: Any] = ["response": metadata]
-            if onChunk == nil { result["base64"] = body.base64EncodedString() }
+            if onChunk == nil {
+                // Image translation carries the encoded raster inside JSON.
+                if imageTranslation, let payload = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                    result["data"] = payload
+                } else {
+                    guard body.count <= 6 * 1024 * 1024 else { throw BobPluginFailure("The HTTPS response is too large.") }
+                    result["base64"] = body.base64EncodedString()
+                }
+            }
             return encode(result)
         } catch {
             return encode(["error": ["message": error.localizedDescription, "debugMessage": error.localizedDescription,
@@ -90,11 +111,14 @@ final class BobPluginHTTP {
     }
 
     private final class Collector: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let limit: Int
         private let condition = NSCondition()
         private var chunks = [Data]()
         private var received = 0
         private var finished = false
         private var error: Error?
+
+        init(limit: Int) { self.limit = limit }
 
         func next(until deadline: Date, polling: Bool) throws -> [Data]? {
             condition.lock()
@@ -127,7 +151,7 @@ final class BobPluginHTTP {
             guard !bytes.isEmpty else { return }
             condition.lock()
             defer { condition.signal(); condition.unlock() }
-            guard received + bytes.count <= 6 * 1024 * 1024 else {
+            guard received + bytes.count <= limit else {
                 error = BobPluginFailure("The HTTPS response is too large.")
                 dataTask.cancel()
                 return

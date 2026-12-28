@@ -18,27 +18,89 @@ struct PhotoSignature: Sendable {
 }
 
 struct SimilarPhotoReport: Sendable {
+    let folders: ComparisonFolders
+    let skipped: Int
+    let exclusions: FolderScanExclusions
+    let firstDenied: URL?
     let groups: [DuplicateGroup]
     let limited: Bool
+    private let signatures: [InventoryItem.Identity: PhotoSignature]
+
+    private let pixels: [InventoryItem.Identity: Double]
+
+    func suggestedKeeper(in group: DuplicateGroup) -> InventoryItem {
+        // Prefer quality first, then an original name. Remaining ties keep stable path order.
+        group.files.max {
+            let lhs = (pixels[$0.identity, default: 0], $0.bytes)
+            let rhs = (pixels[$1.identity, default: 0], $1.bytes)
+            if lhs != rhs { return lhs < rhs }
+            return DuplicateGroup.hasCopySuffix($0.url) && !DuplicateGroup.hasCopySuffix($1.url)
+        } ?? group.files[0]
+    }
+
+    // Resemblance to the first member does not imply that two variants resemble each other.
+    func directMatches(for item: InventoryItem, in group: DuplicateGroup) -> DuplicateGroup {
+        guard group.files.contains(item), let selected = signatures[item.identity] else { return DuplicateGroup(files: [item]) }
+        return DuplicateGroup(files: group.files.filter { candidate in
+            guard let signature = signatures[candidate.identity] else { return false }
+            return selected.resembles(signature)
+        })
+    }
 
     static func scan(_ root: URL) throws -> Self {
+        try scan(in: ComparisonFolders([root]))
+    }
+
+    static func scan(in folders: ComparisonFolders) throws -> Self {
+        guard !folders.items.isEmpty else { throw ComparisonFolders.Failure.invalid }
         let keys: [URLResourceKey] = [.contentTypeKey]
-        guard let walk = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys,
-                                                         options: [.skipsHiddenFiles, .skipsPackageDescendants]) else {
-            throw CocoaError(.fileReadNoPermission)
-        }
         var signatures: [(item: InventoryItem, signature: PhotoSignature)] = []
+        var pixels: [InventoryItem.Identity: Double] = [:]
         var identities: Set<InventoryItem.Identity> = []
         var limited = false
-        for case let url as URL in walk {
-            try Task.checkCancellation()
-            guard let item = InventoryItem(url: url),
-                  let type = try? url.resourceValues(forKeys: Set(keys)).contentType,
-                  type.conforms(to: .image),
-                  identities.insert(item.identity).inserted else { continue }
-            if signatures.count == 1_500 { limited = true; break }
-            if let signature = signature(url) { signatures.append((item, signature)) }
+        var skipped = 0
+        var exclusions = FolderScanExclusions()
+        var firstDenied: URL?
+        func skip(_ url: URL, _ error: Error) {
+            skipped += 1
+            if firstDenied == nil, SharedStorageReading.failureState(error as NSError) == .permissionDenied {
+                firstDenied = url
+            }
         }
+        search: for folder in folders.items {
+            try Task.checkCancellation()
+            try folders.verifyRoot(folder)
+            guard let walk = FileManager.default.enumerator(at: folder.url, includingPropertiesForKeys: keys,
+                options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { url, error in
+                    skip(url, error)
+                    return !Task.isCancelled
+                }) else {
+                throw CocoaError(.fileReadNoPermission, userInfo: [NSFilePathErrorKey: folder.url.path])
+            }
+            for case let url as URL in walk {
+                try Task.checkCancellation()
+                do {
+                    guard let info = try InventoryItem.attributes(at: url),
+                          let item = InventoryItem(url: url, directory: false, info: info),
+                          let type = try url.resourceValues(forKeys: Set(keys)).contentType,
+                          type.conforms(to: .image) else { continue }
+                    try folders.checks.check(url, under: folder.url, info: info)
+                    guard identities.insert(item.identity).inserted else { continue }
+                    if signatures.count == 1_500 { limited = true; break search }
+                    let signature = try autoreleasepool {
+                        let preview = try SimilarPhotoPreview.load(item, in: folders, maxPixels: 128)
+                        pixels[item.identity] = Double(preview.width) * Double(preview.height)
+                        return PhotoSignature.make(from: preview.image)
+                    }
+                    if let signature { signatures.append((item, signature)) }
+                    else { skipped += 1 }
+                } catch is CancellationError { throw CancellationError() }
+                catch let reason as FolderScanExclusions.Reason { exclusions.record(reason) }
+                catch { skip(url, error) }
+            }
+        }
+        try Task.checkCancellation()
+        for folder in folders.items { try folders.verifyRoot(folder) }
         signatures.sort { $0.item.url.path < $1.item.url.path }
         var indexGroups: [[Int]] = []
         for (index, entry) in signatures.enumerated() {
@@ -53,17 +115,22 @@ struct SimilarPhotoReport: Sendable {
         }
         let groups = indexGroups.filter { $0.count > 1 }
             .map { DuplicateGroup(files: $0.map { signatures[$0].item }) }
-        return Self(groups: groups, limited: limited)
+        return Self(folders: folders, skipped: skipped, exclusions: exclusions, firstDenied: firstDenied, groups: groups, limited: limited,
+                    signatures: Dictionary(uniqueKeysWithValues:
+            signatures.map { ($0.item.identity, $0.signature) }), pixels: pixels)
     }
 
-    private static func signature(_ url: URL) -> PhotoSignature? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: 128
-              ] as CFDictionary) else { return nil }
-        return PhotoSignature.make(from: thumbnail)
+    static func verifyMove(_ item: InventoryItem, from group: DuplicateGroup, in root: URL) throws {
+        try verifyMove(item, from: group, in: ComparisonFolders([root]))
+    }
+
+    static func verifyMove(_ item: InventoryItem, from group: DuplicateGroup, in folders: ComparisonFolders) throws {
+        _ = try SimilarPhotoPreview.checkedURL(item, in: folders)
+        guard group.files.contains(item), group.files.contains(where: { other in
+            other.identity != item.identity && (try? SimilarPhotoPreview.checkedURL(other, in: folders)) != nil
+        }) else {
+            throw SimilarPhotoPreview.Failure.groupChanged
+        }
     }
 }
 
@@ -110,63 +177,103 @@ extension PhotoSignature {
 }
 
 struct SimilarPhotosView: View {
-    let root: URL
+    enum Source: Sendable {
+        case folder(URL)
+        case folders(ComparisonFolders)
+
+        func scan() throws -> SimilarPhotoReport {
+            switch self {
+            case .folder(let root): try SimilarPhotoReport.scan(root)
+            case .folders(let selection): try SimilarPhotoReport.scan(in: selection)
+            }
+        }
+    }
+
+    let source: Source
+    @Binding var trashReceipts: [TrashRecovery.Receipt]
+    let onChange: () -> Void
     @Environment(\.dismiss) private var dismiss
-    @ViewState private var report: SimilarPhotoReport?
+    @ViewState private var initialSelection: SimilarPhotoSelection?
+    @ViewState private var review: SimilarPhotoCleanup?
+    @ViewState private var needsRefresh = false
     @ViewState private var error: String?
+    @ViewState private var denied: URL?
     @ViewState private var revision = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Similar Photos").font(.title2.bold())
-            Text("Matches are approximate. Open each photo before deciding which to keep.")
+            Text("Compare similar photos before moving any to Trash. Photos can differ in important details.")
                 .foregroundStyle(.secondary)
-            if let error {
-                Text(error)
-            } else if let report {
+            if let denied {
+                StorageAccessNotice(folder: denied, excluded: 1, showsPathCount: true)
+            } else if let error {
+                Text(LocalizedStringKey(error))
+            } else if let initialSelection {
+                let report = initialSelection.report
                 if report.limited { Text("The scan stopped after 1,500 readable photos.") }
-                if report.groups.isEmpty {
+                if let folder = report.firstDenied {
+                    StorageAccessNotice(folder: folder, excluded: 1, showsPathCount: true)
+                }
+                FolderScanNotice(exclusions: report.exclusions)
+                if report.skipped > 0 {
+                    Text("\(report.skipped) unreadable items skipped.").font(.callout).foregroundStyle(.secondary)
+                }
+                if report.groups.isEmpty && (report.skipped > 0 || !report.exclusions.isEmpty || report.limited) {
+                    Text("No matches in the photos Naveway could compare.")
+                } else if report.groups.isEmpty {
                     ContentUnavailableView("No similar photos found", systemImage: "photo.on.rectangle")
                 } else {
-                    List {
-                        ForEach(report.groups) { group in
-                            Section("\(group.files.count) similar photos") {
-                                ForEach(group.files) { item in
-                                    HStack {
-                                        VStack(alignment: .leading) {
-                                            Text(item.url.lastPathComponent)
-                                            Text(item.url.path).font(.caption).foregroundStyle(.secondary)
-                                                .lineLimit(1).truncationMode(.middle)
-                                        }
-                                        Spacer()
-                                        Button("Open") { NSWorkspace.shared.open(item.url) }
-                                        ItemActions(item: item, root: root, isApp: false) { revision += 1 }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    SimilarPhotoResults(selection: initialSelection, review: { review = $0 },
+                                        onTrashReceipt: { trashReceipts.append($0) }, onChange: refresh)
+                        .id(initialSelection.id)
                 }
             } else {
                 ProgressView("Comparing photos…")
             }
             HStack {
+                Button("Rescan", systemImage: "arrow.clockwise") { revision += 1 }
+                    .disabled(initialSelection == nil && error == nil && denied == nil)
+                if !trashReceipts.isEmpty {
+                    TrashRecoveryButton(receipts: $trashReceipts) { _ in refresh() }
+                }
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
         }
         .padding(24)
-        .frame(minWidth: 600, minHeight: 410)
-        .task(id: revision) {
-            report = nil
-            error = nil
-            let work = Task.detached(priority: .utility) { try SimilarPhotoReport.scan(root) }
-            do {
-                let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
-                if !Task.isCancelled { report = result }
-            } catch {
-                if !Task.isCancelled { self.error = error.localizedDescription }
+        .frame(minWidth: 640, minHeight: 430)
+        .navewaySheet(item: $review, onDismiss: {
+            if needsRefresh { needsRefresh = false; refresh() }
+        }) { batch in
+            SimilarPhotoConfirmation(review: batch) { receipts in
+                trashReceipts.append(contentsOf: receipts)
+                needsRefresh = true
+            } onRestored: { ids in
+                trashReceipts.removeAll { ids.contains($0.id) }
             }
         }
+        .task(id: revision) {
+            initialSelection = nil
+            error = nil
+            denied = nil
+            let work = Task.detached(priority: .utility) { [source] in SimilarPhotoSelection(try source.scan()) }
+            do {
+                let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+                if !Task.isCancelled { initialSelection = result }
+            } catch {
+                guard !Task.isCancelled else { return }
+                let details = error as NSError
+                if SharedStorageReading.failureState(details) == .permissionDenied,
+                   let path = details.userInfo[NSFilePathErrorKey] as? String {
+                    denied = URL(fileURLWithPath: path)
+                } else { self.error = error.localizedDescription }
+            }
+        }
+    }
+
+    private func refresh() {
+        revision += 1
+        onChange()
     }
 }

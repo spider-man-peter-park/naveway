@@ -8,6 +8,46 @@ struct RegisteredBackgroundItem: Identifiable, Equatable, Sendable {
     let type: String
     let disposition: String
     let missingLocalTarget: Bool
+
+    func displayType(using text: (String) -> String) -> String {
+        let name = type.prefix { $0 != "(" }.trimmingCharacters(in: .whitespaces)
+        let key: String
+        switch name.lowercased() {
+        case "app": key = "Application"
+        case "developer": key = "Developer"
+        case "login item": key = "Login Item"
+        case "legacy login item": key = "Legacy Login Item"
+        case "agent": key = "Background Agent"
+        case "legacy agent": key = "Legacy Background Agent"
+        case "daemon": key = "Background Service"
+        case "legacy daemon": key = "Legacy Background Service"
+        case "background tasks": key = "Background Tasks"
+        case "dock tile": key = "Dock Tile"
+        default: return type
+        }
+        return text(key) + type.dropFirst(name.count)
+    }
+
+    func displayDisposition(using text: (String) -> String) -> String {
+        guard disposition.first == "[", let end = disposition.firstIndex(of: "]") else { return disposition }
+        let flags = disposition[disposition.index(after: disposition.startIndex)..<end].split(separator: ",")
+        guard !flags.isEmpty else { return disposition }
+        let labels = flags.map { flag in
+            let value = flag.trimmingCharacters(in: .whitespaces)
+            switch value.lowercased() {
+            case "enabled": return text("Enabled")
+            case "disabled": return text("Disabled")
+            case "allowed": return text("Allowed")
+            case "disallowed": return text("Disallowed")
+            case "notified": return text("Notified")
+            case "not notified": return text("Not Notified")
+            case "visible": return text("Visible")
+            case "hidden": return text("Hidden")
+            default: return value
+            }
+        }
+        return labels.joined(separator: " · ") + disposition[disposition.index(after: end)...]
+    }
 }
 
 struct BackgroundRegistrationCatalog: Sendable {
@@ -147,7 +187,7 @@ struct BackgroundRegistrationCatalog: Sendable {
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
         process.standardInput = FileHandle.nullDevice
-        try process.run()
+        do { try process.run() } catch { throw Failure.unavailable }
         defer {
             if process.isRunning {
                 process.terminate()

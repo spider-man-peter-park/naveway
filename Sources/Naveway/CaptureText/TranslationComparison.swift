@@ -5,6 +5,7 @@ struct TranslationComparisonRequest: Equatable, Sendable {
     let text: String
     let sourceLanguage: String?
     let targetLanguage: String
+    var automaticallySelectedTarget = false
 }
 
 struct TranslationComparisonPayload: Equatable, Sendable, Codable {
@@ -13,6 +14,10 @@ struct TranslationComparisonPayload: Equatable, Sendable, Codable {
     var reportedTargetLanguage: String? = nil
     var format: TranslationContentFormat = .plain
     var dictionary: TranslationDictionary? = nil
+    var reasoning: String? = nil
+    var markdownSource: BobMarkdownSource? = nil
+
+    var hasTranslation: Bool { dictionary != nil || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 }
 
 struct TranslationComparisonService: Sendable {
@@ -41,6 +46,35 @@ struct TranslationComparisonService: Sendable {
     }
 }
 
+struct TranslationComparisonPlan {
+    let request: TranslationComparisonRequest
+    let identities: [TranslationComparisonService.Identity]
+    let onDemand: Set<String>
+
+    var automatic: [TranslationComparisonService.Identity] {
+        identities.filter { !onDemand.contains($0.id) }
+    }
+
+    func requestOnDemand(_ service: TranslationComparisonService.Identity) -> TranslationComparisonRequest? {
+        guard onDemand.contains(service.id), identities.contains(service) else { return nil }
+        return newRequest()
+    }
+
+    func retry(_ result: TranslationComparisonResult) -> TranslationComparisonRequest? {
+        guard result.canRetry, identities.contains(result.service),
+              result.request.text == request.text, result.request.sourceLanguage == request.sourceLanguage,
+              result.request.targetLanguage == request.targetLanguage,
+              result.request.automaticallySelectedTarget == request.automaticallySelectedTarget else { return nil }
+        return newRequest()
+    }
+
+    private func newRequest() -> TranslationComparisonRequest {
+        TranslationComparisonRequest(text: request.text, sourceLanguage: request.sourceLanguage,
+                                     targetLanguage: request.targetLanguage,
+                                     automaticallySelectedTarget: request.automaticallySelectedTarget)
+    }
+}
+
 struct TranslationComparisonSelection: Sendable {
     static let limit = 12
 
@@ -49,7 +83,9 @@ struct TranslationComparisonSelection: Sendable {
         case tooMany(Int)
         case duplicate(String)
 
-        var errorDescription: String? {
+        var errorDescription: String? { String(localized: localizedMessage) }
+
+        var localizedMessage: LocalizedStringResource {
             switch self {
             case .empty: "Choose at least one translation service."
             case .tooMany(let count): "Choose up to \(TranslationComparisonSelection.limit) translation services. You selected \(count)."
@@ -77,7 +113,7 @@ struct TranslationComparisonResult: Equatable, Identifiable, Sendable {
     enum Outcome: Equatable, Sendable {
         case streaming(TranslationComparisonPayload)
         case translated(TranslationComparisonPayload)
-        case failed(String)
+        case failed(LocalizedStringResource)
         case cancelled
     }
 
@@ -87,6 +123,18 @@ struct TranslationComparisonResult: Equatable, Identifiable, Sendable {
 
     var id: String { service.id }
     var isStreaming: Bool { if case .streaming = outcome { return true }; return false }
+
+    var canRetry: Bool {
+        switch outcome {
+        case .failed, .cancelled: true
+        case .streaming, .translated: false
+        }
+    }
+
+    func canReplace(_ previous: Self?) -> Bool {
+        guard let previous else { return true }
+        return previous.isStreaming && previous.service == service && previous.request.id == request.id
+    }
 }
 
 enum TranslationComparison {
@@ -124,14 +172,25 @@ enum TranslationComparison {
             try Task.checkCancellation()
             let translation = try await service.translate(request, onProgress: onProgress)
             try Task.checkCancellation()
-            if translation.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !translation.hasTranslation {
                 outcome = .failed("The service returned no translated text.")
             } else {
                 outcome = .translated(translation)
             }
         } catch {
-            outcome = error is CancellationError || Task.isCancelled ? .cancelled : .failed(error.localizedDescription)
+            outcome = error is CancellationError || Task.isCancelled ? .cancelled : .failed(.init(translationError: error))
         }
         return TranslationComparisonResult(service: service.identity, request: request, outcome: outcome)
+    }
+}
+
+extension LocalizedStringResource {
+    init(translationError error: any Error) {
+        switch error {
+        case let error as TranslationProviderError: self = error.localizedMessage
+        case let error as BobPluginFailure: self = BobServiceMessage(error.localizedDescription).resource
+        case let error as TranslationComparisonSelection.SelectionError: self = error.localizedMessage
+        default: self.init(String.LocalizationValue(stringLiteral: error.localizedDescription))
+        }
     }
 }

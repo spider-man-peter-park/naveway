@@ -17,7 +17,8 @@ struct BrowserPrivacyProfile: Identifiable {
     var id: String { bundleID + "|" + (directory?.url.lastPathComponent ?? "") }
     var title: String { name + (directory.map { " · " + $0.url.lastPathComponent } ?? " · Choose in browser") }
 
-    static func discover(home: URL, installed: (String) -> Bool) -> [Self] {
+    static func discover(home: URL, discovery: CleanupDiscovery = .init(),
+                         installed: (String) -> Bool) -> [Self] {
         let support = home.appendingPathComponent("Library/Application Support")
         var profiles: [Self] = []
         for family in BrowserProfileCleanup.ChromiumFamily.families where installed(family.bundleID) {
@@ -30,9 +31,15 @@ struct BrowserPrivacyProfile: Identifiable {
             case let name where name.hasPrefix("Edge"): engine = .edge
             default: engine = .chrome
             }
-            let folders = BrowserProfileCleanup.directoryNames(in: root, include: BrowserProfileCleanup.chromiumProfileName)
+            let folders = BrowserProfileCleanup.directoryNames(in: root, discovery: discovery,
+                                                               include: BrowserProfileCleanup.chromiumProfileName)
             profiles += folders.sorted().compactMap { name in
-                guard let directory = InventoryItem(url: root.appendingPathComponent(name), directory: true) else { return nil }
+                let url = root.appendingPathComponent(name)
+                guard let directory = discovery.item(at: url, directory: true) else { return nil }
+                do { try requireAccess(to: url) } catch {
+                    discovery.record(error, at: url)
+                    return nil
+                }
                 return Self(name: family.name, bundleID: family.bundleID, engine: engine, directory: directory, root: root)
             }
             profiles.append(.init(name: family.name, bundleID: family.bundleID, engine: engine, directory: nil, root: nil))
@@ -48,9 +55,16 @@ struct BrowserPrivacyProfile: Identifiable {
         return profiles
     }
 
+    private static func requireAccess(to directory: URL) throws {
+        guard access(directory.path, R_OK | X_OK) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+    }
+
     func validate() throws {
         if let directory, let root {
             try directory.verify(in: root, directory: true)
+            try Self.requireAccess(to: directory.url)
             guard directory.url.deletingLastPathComponent().standardizedFileURL.path == root.path,
                   BrowserProfileCleanup.chromiumProfileName(directory.url.lastPathComponent) else { throw CocoaError(.fileReadNoPermission) }
         }
@@ -156,10 +170,39 @@ struct NativeBrowserTarget {
     }
 }
 
+struct BrowserProfileSelection {
+    private(set) var profiles: [BrowserPrivacyProfile] = []
+    private(set) var unreadable = 0
+    private(set) var firstDeniedPath: URL?
+    private var needsNewSelection = false
+    var selectedID = "" {
+        didSet { if !selectedID.isEmpty { needsNewSelection = false } }
+    }
+    var selected: BrowserPrivacyProfile? { profiles.first { $0.id == selectedID } }
+
+    mutating func refresh(home: URL, installed: (String) -> Bool) {
+        let previous = selected
+        let discovery = CleanupDiscovery()
+        profiles = BrowserPrivacyProfile.discover(home: home, discovery: discovery, installed: installed)
+        unreadable = discovery.unreadable
+        firstDeniedPath = discovery.firstDeniedPath
+        if let previous {
+            // A browser can recreate a profile at exactly the same path.
+            guard let current = selected, current.directory?.identity == previous.directory?.identity,
+                  current.directory?.url == previous.directory?.url else {
+                needsNewSelection = true
+                selectedID = ""
+                return
+            }
+        } else if !needsNewSelection {
+            selectedID = profiles.first?.id ?? ""
+        }
+    }
+}
+
 struct BrowserPrivacyManager: View {
     @Environment(\.dismiss) private var dismiss
-    @ViewState private var profiles: [BrowserPrivacyProfile] = []
-    @ViewState private var selected: String = ""
+    @ViewState private var selection = BrowserProfileSelection()
     @ViewState private var action: BrowserPrivacyTask = .downloads
     @ViewState private var status = ""
     @ViewState private var opening = false
@@ -167,24 +210,38 @@ struct BrowserPrivacyManager: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Manage Browser Records").font(.title2.bold())
-            Picker("Browser and profile", selection: $selected) {
-                ForEach(profiles) { profile in Text(profile.title).tag(profile.id) }
+            Picker("Browser and profile", selection: $selection.selectedID) {
+                if selection.selectedID.isEmpty {
+                    Text("Choose a browser and profile").tag("")
+                }
+                ForEach(selection.profiles) { profile in
+                    if profile.directory == nil {
+                        Text("\(profile.name) · Choose in browser").tag(profile.id)
+                    } else {
+                        Text(profile.title).tag(profile.id)
+                    }
+                }
+            }
+            .disabled(selection.profiles.isEmpty || opening)
+            if selection.unreadable > 0 {
+                StorageReadWarning(count: selection.unreadable, deniedFolder: selection.firstDeniedPath)
             }
             Picker("Category", selection: $action) {
-                ForEach(BrowserPrivacyTask.allCases) { Text($0.rawValue).tag($0) }
-            }.pickerStyle(.segmented)
-            if let profile = profiles.first(where: { $0.id == selected }) {
+                ForEach(BrowserPrivacyTask.allCases) { Text(LocalizedStringKey($0.rawValue)).tag($0) }
+            }.pickerStyle(.segmented).disabled(opening)
+            if let profile = selection.selected {
                 let target = profile.target(action, passwordsInstalled: passwordsInstalled)
                 if let url = profile.directory?.url { Text(url.path).font(.caption).textSelection(.enabled) }
-                Text(target.instruction)
+                Text(LocalizedStringKey(target.instruction))
                 if action == .downloads {
                     Text("The browser controls recovery. If it offers Undo after removing records, use it before closing the page.").font(.caption).foregroundStyle(.secondary)
                 }
                 if let address = target.address, target.arguments.isEmpty {
-                    Text("Open this address in the intended profile: " + address).textSelection(.enabled)
+                    Text("Open this address in the intended profile: \(address)").textSelection(.enabled)
                     Button("Copy browser address") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(address, forType: .string) }
                 }
-                Button(target.bundleID == "com.apple.Passwords" ? "Open Passwords" : "Open " + profile.name) {
+                let openLabel: LocalizedStringKey = target.bundleID == "com.apple.Passwords" ? "Open Passwords" : "Open \(profile.name)"
+                Button(openLabel) {
                     opening = true
                     Task {
                         defer { opening = false }
@@ -195,23 +252,28 @@ struct BrowserPrivacyManager: View {
                         } catch { status = "The browser or profile could not be opened. Refresh and choose it again." }
                     }
                 }.disabled(opening)
-            } else { Text("No supported browser was found.") }
-            if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
+            } else if selection.profiles.isEmpty {
+                Text("No supported browser was found.")
+            } else {
+                Text("The selected profile changed or is unavailable. Choose a browser and profile again.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !status.isEmpty { Text(LocalizedStringKey(status)).foregroundStyle(.secondary) }
             Spacer()
             HStack {
-                Button("Refresh", action: reload)
+                Button("Refresh", action: reload).disabled(opening)
                 Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
         }
         .padding(20).frame(minWidth: 570, minHeight: 310)
         .onAppear(perform: reload)
-        .onChange(of: selected) { _,_ in status = "" }
+        .onChange(of: selection.selectedID) { _,_ in status = "" }
         .onChange(of: action) { _,_ in status = "" }
     }
     private func reload() {
         status = ""
-        profiles = BrowserPrivacyProfile.discover(home: FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath(),
-            installed: { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil })
-        if !profiles.contains(where: { $0.id == selected }) { selected = profiles.first?.id ?? "" }
+        selection.refresh(home: FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath()) {
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil
+        }
     }
 }

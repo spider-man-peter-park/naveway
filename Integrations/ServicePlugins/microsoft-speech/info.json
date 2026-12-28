@@ -1,0 +1,16 @@
+{
+  "identifier": "io.github.naveway.microsoft.speech",
+  "version": "1.0.0",
+  "name": "Microsoft Azure Speech",
+  "category": "tts",
+  "author": "Naveway contributors",
+  "homepage": "https://learn.microsoft.com/en-us/azure/ai-services/speech-service/rest-text-to-speech",
+  "summary": "Read text with a standard Azure Speech voice from your Speech resource region.",
+  "minBobVersion": "1.21.0",
+  "navewayHost": "eastasia.tts.speech.microsoft.com",
+  "options": [
+    {"identifier": "key", "type": "text", "title": "Azure Speech resource key", "textConfig": {"type": "secure"}},
+    {"identifier": "region", "type": "text", "title": "Azure Speech region", "defaultValue": "eastasia", "textConfig": {"type": "visible"}},
+    {"identifier": "voice", "type": "text", "title": "Voice short name (optional)", "textConfig": {"type": "visible"}}
+  ]
+}

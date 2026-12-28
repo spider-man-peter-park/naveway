@@ -1,0 +1,37 @@
+{
+  "identifier": "io.github.naveway.caiyun.translation",
+  "version": "1.1.0",
+  "name": "Caiyun Translate",
+  "category": "translate",
+  "author": "Naveway contributors",
+  "homepage": "https://docs.caiyunapp.com/lingocloud-api/index.html",
+  "summary": "Translate into Simplified or Traditional Chinese, English, Japanese or Korean.",
+  "minBobVersion": "1.21.0",
+  "navewayHost": "api.interpreter.caiyunai.com",
+  "navewayTranslationTargets": {
+    "auto": ["zh-Hans", "zh-Hant", "en", "ja", "ko"],
+    "zh-Hans": ["en", "ja", "ko", "zh-Hant"],
+    "zh-Hant": ["en", "ja", "ko", "zh-Hans"],
+    "en": ["zh-Hans", "zh-Hant"],
+    "ja": ["zh-Hans", "zh-Hant"],
+    "ko": ["zh-Hans", "zh-Hant"],
+    "de": ["zh-Hans", "zh-Hant"],
+    "es": ["zh-Hans", "zh-Hant"],
+    "fr": ["zh-Hans", "zh-Hant"],
+    "it": ["zh-Hans", "zh-Hant"],
+    "pt": ["zh-Hans", "zh-Hant"],
+    "ru": ["zh-Hans", "zh-Hant"],
+    "tr": ["zh-Hans", "zh-Hant"],
+    "vi": ["zh-Hans", "zh-Hant"]
+  },
+  "options": [
+    {
+      "identifier": "key",
+      "type": "text",
+      "title": "Access Token",
+      "textConfig": {
+        "type": "secure"
+      }
+    }
+  ]
+}

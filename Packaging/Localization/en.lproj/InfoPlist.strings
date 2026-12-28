@@ -1,0 +1,4 @@
+"NSPhotoLibraryUsageDescription" = "Naveway compares photos available on this Mac and asks before moving selected items to Recently Deleted.";
+"NSMicrophoneUsageDescription" = "Naveway uses your microphone when you start an audio recording or enable the microphone for screen recording.";
+"NSDownloadsFolderUsageDescription" = "Naveway lists Downloads when you open its review and asks before moving selected items to Trash.";
+"NSScreenCaptureUsageDescription" = "Naveway captures the screen or system audio when you start a screenshot, screen OCR or recording.";

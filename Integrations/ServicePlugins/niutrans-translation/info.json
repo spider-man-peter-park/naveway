@@ -1,0 +1,21 @@
+{
+  "identifier": "io.github.naveway.niutrans.translation",
+  "version": "1.0.1",
+  "name": "NiuTrans",
+  "category": "translate",
+  "author": "Naveway contributors",
+  "homepage": "https://niutrans.com/documents/contents/trans_detection",
+  "summary": "Translate with your NiuTrans API key.",
+  "minBobVersion": "1.21.0",
+  "navewayHost": "api.niutrans.com",
+  "options": [
+    {
+      "identifier": "key",
+      "type": "text",
+      "title": "API key",
+      "textConfig": {
+        "type": "secure"
+      }
+    }
+  ]
+}

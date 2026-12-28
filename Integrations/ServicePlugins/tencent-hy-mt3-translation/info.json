@@ -1,0 +1,33 @@
+{
+  "identifier": "io.github.naveway.tencent.hy.mt3.translation",
+  "version": "1.0.0",
+  "name": "Tencent HY-MT3 (Guangzhou)",
+  "category": "translate",
+  "author": "Naveway contributors",
+  "homepage": "https://cloud.tencent.com/document/product/1823/132252",
+  "summary": "Translate text using your Guangzhou TokenHub API key and selected Tencent HY-MT3 model.",
+  "minBobVersion": "1.21.0",
+  "navewayHost": "tokenhub.tencentmaas.com",
+  "options": [
+    {
+      "identifier": "key",
+      "type": "text",
+      "title": "API key",
+      "textConfig": {
+        "type": "secure"
+      }
+    },
+    {
+      "identifier": "model",
+      "type": "menu",
+      "title": "Model ID",
+      "defaultValue": "",
+      "menuValues": [
+        {"title": "Select a Model", "value": ""},
+        {"title": "hy-mt3-pro", "value": "hy-mt3-pro"},
+        {"title": "hy-mt3-plus", "value": "hy-mt3-plus"},
+        {"title": "hy-mt3-lite", "value": "hy-mt3-lite"}
+      ]
+    }
+  ]
+}

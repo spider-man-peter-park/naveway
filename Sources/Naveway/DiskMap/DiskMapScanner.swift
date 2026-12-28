@@ -10,6 +10,7 @@ struct DiskMapNode: Identifiable, Sendable {
     let parent: Int?
     let name: String
     let kind: DiskMapKind
+    let identity: InventoryItem.Identity
     var allocated: Int64 = 0
     var logical: Int64 = 0
     var fileCount = 0
@@ -43,14 +44,58 @@ struct DiskMapReport: Sendable {
         }
         return components.reversed().reduce(root) { $0.appendingPathComponent($1) }
     }
+
+    func finderSelectionURL(for id: Int) throws -> URL {
+        let node = nodes[id]
+        return try InventoryItem.finderSelectionURL(at: url(for: id),
+            directory: node.kind == .folder || node.kind == .package, identity: node.identity)
+    }
+}
+
+private extension InventoryItem.Identity {
+    init(_ info: stat) {
+        self.init(device: info.st_dev, inode: info.st_ino)
+    }
+}
+
+enum DiskMapScope: Hashable, Identifiable, Sendable {
+    case chosenFolder
+    case homeTrash(home: URL)
+
+    var id: Self { self }
+    var trashFolder: URL? {
+        guard case .homeTrash(let home) = self else { return nil }
+        return home.appendingPathComponent(".Trash", isDirectory: true)
+    }
+
+    enum TrashError: String, LocalizedError {
+        case unavailable = "Naveway could not read Trash. Open Trash from the Dock to review it, or check access in System Settings and rescan."
+        case changed = "Trash changed during the scan. Rescan to see the current items."
+        var errorDescription: String? { rawValue }
+    }
+
+    func scan(_ chosen: URL, includeMountedVolumes: Bool,
+              progress: @Sendable (DiskScanProgress) -> Void = { _ in }) throws -> DiskMapReport {
+        guard let folder = trashFolder else {
+            return try DiskMapScanner.scan(chosen, includeMountedVolumes: includeMountedVolumes, progress: progress)
+        }
+        // Trash on other volumes belongs to a separate review. Never follow a user-selected root here.
+        let report: DiskMapReport
+        do {
+            report = try DiskMapScanner.scan(folder, includeMountedVolumes: false, progress: progress)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw TrashError.unavailable
+        }
+        if report.progress.unreadable > 0 && report.nodes[0].children.isEmpty { throw TrashError.unavailable }
+        guard (try? report.finderSelectionURL(for: 0)) != nil else { throw TrashError.changed }
+        return report
+    }
 }
 
 enum DiskMapScanner {
-    private struct Identity: Hashable {
-        let device: dev_t
-        let inode: ino_t
-        init(_ info: stat) { device = info.st_dev; inode = info.st_ino }
-    }
+    private typealias Identity = InventoryItem.Identity
 
     private struct Folder {
         let node: Int
@@ -73,7 +118,8 @@ enum DiskMapScanner {
             }
         }
         guard lstat(root.path, &rootInfo) == 0 else { throw posix(root.path) }
-        var nodes = [DiskMapNode(id: 0, parent: nil, name: root.lastPathComponent.isEmpty ? "/" : root.lastPathComponent, kind: .folder)]
+        var nodes = [DiskMapNode(id: 0, parent: nil, name: root.lastPathComponent.isEmpty ? "/" : root.lastPathComponent,
+                                 kind: .folder, identity: Identity(rootInfo))]
         var stats = DiskScanProgress()
         var errors: [String] = []
         var folders: [Int: Folder] = [:]
@@ -81,9 +127,9 @@ enum DiskMapScanner {
         var seenLinks: Set<Identity> = []
         var nextUpdate = ContinuousClock.now
 
-        func add(_ name: String, parent: Int, kind: DiskMapKind) -> Int {
+        func add(_ name: String, parent: Int, kind: DiskMapKind, identity: Identity) -> Int {
             let index = nodes.count
-            nodes.append(DiskMapNode(id: index, parent: parent, name: name, kind: kind))
+            nodes.append(DiskMapNode(id: index, parent: parent, name: name, kind: kind, identity: identity))
             nodes[parent].children.append(index)
             return index
         }
@@ -128,7 +174,8 @@ enum DiskMapScanner {
                         _ = fts_set(walk, entry, FTS_SKIP)
                         continue
                     }
-                    guard seenDirectories.insert(Identity(directory)).inserted else {
+                    let identity = Identity(directory)
+                    guard seenDirectories.insert(identity).inserted else {
                         stats.repeatedFolders += 1
                         _ = fts_set(walk, entry, FTS_SKIP)
                         continue
@@ -139,14 +186,15 @@ enum DiskMapScanner {
                         if parent.insidePackage { folders[level] = parent; continue }
                         let url = URL(fileURLWithPath: fullPath, isDirectory: true)
                         let package = (try? url.resourceValues(forKeys: [.isPackageKey]).isPackage) == true
-                        let id = add(url.lastPathComponent, parent: parent.node, kind: package ? .package : .folder)
+                        let id = add(url.lastPathComponent, parent: parent.node, kind: package ? .package : .folder, identity: identity)
                         folders[level] = Folder(node: id, insidePackage: package)
                     }
                 case FTS_F:
                     guard let parent = folders[level - 1], let file = entry.pointee.fts_statp?.pointee else { continue }
-                    let repeated = file.st_nlink > 1 && !seenLinks.insert(Identity(file)).inserted
+                    let identity = Identity(file)
+                    let repeated = file.st_nlink > 1 && !seenLinks.insert(identity).inserted
                     let index = parent.insidePackage ? parent.node : add((fullPath as NSString).lastPathComponent,
-                        parent: parent.node, kind: repeated ? .otherHardLink : .file)
+                        parent: parent.node, kind: repeated ? .otherHardLink : .file, identity: identity)
                     if repeated { stats.hardLinks += 1; continue }
                     let blocks = max(0, Int64(file.st_blocks)) * 512
                     nodes[index].allocated += blocks

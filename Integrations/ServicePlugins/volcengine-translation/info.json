@@ -1,0 +1,15 @@
+{
+  "identifier": "io.github.naveway.volcengine.translation",
+  "version": "1.0.0",
+  "name": "Volcengine Translate",
+  "category": "translate",
+  "author": "Naveway contributors",
+  "homepage": "https://docs.volcengine.com/docs/machine-translation/text-translation-api?lang=en",
+  "summary": "Translate text using the Volcengine Machine Translation API and your own access keys.",
+  "minBobVersion": "1.21.0",
+  "navewayHost": "translate.volcengineapi.com",
+  "options": [
+    {"identifier": "key", "type": "text", "title": "Access Key ID", "textConfig": {"type": "secure"}},
+    {"identifier": "secret", "type": "text", "title": "Secret Access Key", "textConfig": {"type": "secure"}}
+  ]
+}

@@ -22,27 +22,41 @@ struct BobUpdateOffer {
 }
 
 struct BobUpdateReview: Identifiable {
+    enum ScopeChange: Hashable {
+        case privateOption(String)
+        case updateSource(previous: String?, next: String?)
+    }
+
     let id = UUID()
     let installed: BobService
     let package: BobPluginPackage
     let source: String
     var releaseNotes: String = ""
 
-    var changes: [String] {
+    static func bundled(installed: BobService, package: BobPluginPackage) -> Self? {
+        guard installed.package.feedURL == nil, installed.id == package.id,
+              BundledServices.all.contains(where: { $0.id == installed.id }),
+              installed.package.info.category == package.info.category,
+              package.info.version.compare(installed.package.info.version, options: .numeric) == .orderedDescending
+        else { return nil }
+        return Self(installed: installed, package: package, source: package.id + ".bobplugin")
+    }
+
+    var changes: [ScopeChange] {
         let old = installed.package.info, new = package.info
         let before = Dictionary(uniqueKeysWithValues:(old.options ?? []).map { ($0.id,$0) })
         let after = Dictionary(uniqueKeysWithValues:(new.options ?? []).map { ($0.id,$0) })
-        var result: [String] = []
+        var result: [ScopeChange] = []
         for key in Set(before.keys).union(after.keys).sorted() {
             let a = before[key], b = after[key]
             if a?.secret == true || b?.secret == true {
                 if a?.secret != b?.secret || a?.title != b?.title || a?.type != b?.type {
-                    result.append("Private option changed: " + key)
+                    result.append(.privateOption(key))
                 }
             }
         }
         let oldFeed = installed.package.feedURL?.host?.lowercased(), newFeed = package.feedURL?.host?.lowercased()
-        if oldFeed != newFeed { result.append("Update source: " + (oldFeed ?? "none") + " → " + (newFeed ?? "none")) }
+        if oldFeed != newFeed { result.append(.updateSource(previous: oldFeed, next: newFeed)) }
         return result
     }
 }
@@ -76,6 +90,7 @@ struct BobPluginUpdates: Sendable {
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
         config.urlCache = nil
+        try TranslationServiceProxy.current()?.apply(to: config)
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 35
         if let protocols { config.protocolClasses = protocols }
@@ -142,7 +157,7 @@ struct BobPluginUpdates: Sendable {
               offer.release.minBobVersion == nil || offer.release.minBobVersion == package.info.minBobVersion else {
             throw BobPluginFailure("The downloaded manifest does not match the selected appcast release.")
         }
-        _ = try await BobPluginRunner.invoke(BobJob(service:BobService(package:package),inspect:true),timeout:8,executable:executable)
-        return BobUpdateReview(installed:current,package:package,source:reply.url.absoluteString,releaseNotes:offer.release.desc)
+        let inspected = try await BobPluginRunner.inspected(package, executable: executable)
+        return BobUpdateReview(installed:current,package:inspected,source:reply.url.absoluteString,releaseNotes:offer.release.desc)
     }
 }

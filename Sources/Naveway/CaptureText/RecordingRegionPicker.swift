@@ -5,6 +5,7 @@ struct RecordingRegionPreview: Identifiable {
     let id = UUID()
     let display: CaptureDisplay
     let image: CGImage
+    var initialRegion: CGRect? = nil
 }
 
 struct RecordingRegionPicker: View {
@@ -13,9 +14,26 @@ struct RecordingRegionPicker: View {
     @Environment(\.dismiss) private var dismiss
     @ViewState private var region: CGRect?
 
+    init(preview: RecordingRegionPreview, onSelect: @escaping (CGRect) -> Void) {
+        self.preview = preview
+        self.onSelect = onSelect
+        _region = ViewState(initialValue: preview.initialRegion)
+    }
+
+    private var geometry: RecordingRegionGeometry? {
+        guard let region else { return nil }
+        return RecordingRegionGeometry(normalized: region, displaySize: preview.display.pixels, scale: 1)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Drag to select the region to record on \(preview.display.name).")
+            if preview.initialRegion != nil {
+                Text("This area stays fixed when the window moves. Other windows covering the area can appear in the recording.")
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Drag to adjust the recording area.").font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("Drag to select the region to record on \(preview.display.name).")
+            }
             GeometryReader { proxy in
                 let width = CGFloat(preview.image.width)
                 let height = CGFloat(preview.image.height)
@@ -42,6 +60,9 @@ struct RecordingRegionPicker: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             HStack {
+                if let geometry {
+                    Text("Selected area: \(geometry.width) × \(geometry.height) pixels").monospacedDigit()
+                }
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Use Region") {
@@ -49,7 +70,7 @@ struct RecordingRegionPicker: View {
                     onSelect(region)
                     dismiss()
                 }
-                .disabled((region?.width ?? 0) < 0.02 || (region?.height ?? 0) < 0.02)
+                .disabled(geometry == nil)
                 .keyboardShortcut(.defaultAction)
             }
         }

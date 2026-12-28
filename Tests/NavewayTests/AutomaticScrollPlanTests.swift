@@ -48,4 +48,18 @@ struct AutomaticScrollPlanTests {
                             permitted: true, displayUnchanged: true)
         #expect(end == .finished)
     }
+
+    @Test func reverseModesUseOppositeDeltasThroughTheSameWindowGate() {
+        var upward = AutomaticScrollPlan(axis: .up, region: region)
+        var leftward = AutomaticScrollPlan(axis: .left, region: region)
+        let wrongWindow = upward.step(at: .zero, pointer: inside, candidate: first, foregroundPID: 77,
+                                     permitted: true, displayUnchanged: true)
+        #expect(wrongWindow == .waiting)
+        let up = upward.step(at: .zero, pointer: inside, candidate: first, foregroundPID: 12,
+                            permitted: true, displayUnchanged: true)
+        let left = leftward.step(at: .zero, pointer: inside, candidate: first, foregroundPID: 12,
+                                permitted: true, displayUnchanged: true)
+        #expect(up == .scroll(target: first, vertical: 129, horizontal: 0))
+        #expect(left == .scroll(target: first, vertical: 0, horizontal: 340))
+    }
 }

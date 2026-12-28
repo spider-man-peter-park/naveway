@@ -1,0 +1,4 @@
+"NSPhotoLibraryUsageDescription" = "Naveway 比较这台 Mac 上可访问的照片，并在将所选照片移至「最近删除」前请求确认。";
+"NSMicrophoneUsageDescription" = "开始录音或在录屏中启用麦克风后，Naveway 会使用麦克风。";
+"NSDownloadsFolderUsageDescription" = "打开下载文件审阅时，Naveway 会列出文件夹中的项目，并在将所选项目移到废纸篓前请求确认。";
+"NSScreenCaptureUsageDescription" = "使用截屏、屏幕 OCR 或录制功能时，Naveway 会按你的选择采集屏幕或系统音频。";

@@ -2,6 +2,7 @@ import Foundation
 
 struct NavewayScriptRequest: Decodable {
     enum Path: String, Decodable { case translate, ocr }
+    enum InputBoxState: String, CaseIterable, Decodable { case last, alwaysFold, alwaysUnfold }
 
     struct Body: Decodable {
         let action: String
@@ -10,6 +11,8 @@ struct NavewayScriptRequest: Decodable {
         let isSilent: Bool?
         let sourceLanguage: String?
         let targetLanguage: String?
+        var windowLocation: ScriptPanelLocation?
+        var inputBoxState: InputBoxState?
     }
 
     let path: Path
@@ -17,7 +20,8 @@ struct NavewayScriptRequest: Decodable {
 
     enum Failure: LocalizedError {
         case invalidRequest, unsupportedAction, missingText, invalidImage, noSelection, cancelled, missingPermission
-        case languageUnavailable, missingTranslationKit, couldNotOpen
+        case languageUnavailable, translationLanguagesNeedDownload, missingTranslationKit
+        case silentServiceUnavailable, emptyTranslation
 
         var errorDescription: String? {
             switch self {
@@ -25,12 +29,14 @@ struct NavewayScriptRequest: Decodable {
             case .unsupportedAction: return "Naveway does not support this scripting action."
             case .missingText: return "Provide text (up to 16 KiB) to translate."
             case .invalidImage: return "Provide a Base64-encoded image of up to 16 MiB."
-            case .noSelection: return "Select some text and allow Naveway to read the selection in Accessibility settings."
+            case .noSelection: return "Select text in an app that exposes its selection to Accessibility."
             case .cancelled: return "The selection was cancelled."
             case .missingPermission: return "Allow Screen Recording for Naveway in System Settings to recognize a screen region."
-            case .languageUnavailable: return "Download the source and target languages in macOS Translation, or provide both language tags."
+            case .languageUnavailable: return "Specify a supported source and target language."
+            case .translationLanguagesNeedDownload: return "Download the language pair in Settings → Translation → Apple Translation."
             case .missingTranslationKit: return "Silent, on-device translation needs macOS 26 or later."
-            case .couldNotOpen: return "The translation workspace could not be opened."
+            case .silentServiceUnavailable: return "Choose an available service for Silent Translation in Settings."
+            case .emptyTranslation: return "The service returned no translated text."
             }
         }
     }
@@ -40,9 +46,9 @@ struct NavewayScriptRequest: Decodable {
               let value = try? JSONDecoder().decode(Self.self, from: data) else { throw Failure.invalidRequest }
         let known: Set<String>
         switch value.path {
-        case .ocr: known = ["snipOCR", "ocrImage", "fileOCR"]
+        case .ocr: known = ["snipOCR", "ocrImage", "fileOCR", "pasteboardOCR", "showWindow"]
         case .translate: known = ["selectionTranslate", "silentSelectionTranslate", "silentInputBoxTranslate",
-                                 "snipTranslate", "inputTranslate", "pasteboardTranslate", "translateText", "translateImage"]
+                                 "snipTranslate", "inputTranslate", "pasteboardTranslate", "translateText", "translateImage", "showWindow"]
         }
         guard known.contains(value.body.action) else { throw Failure.unsupportedAction }
         if value.body.action == "translateText" { _ = try validatedText(value.body.text) }
@@ -55,19 +61,15 @@ struct NavewayScriptRequest: Decodable {
         return text
     }
 
+    static func directTranslation(_ text: String?) throws -> Self {
+        Self(path: .translate, body: Body(action: "translateText", text: try validatedText(text),
+                                          imageBase64: nil, isSilent: nil, sourceLanguage: nil, targetLanguage: nil))
+    }
+
     func image() throws -> Data {
         guard let string = body.imageBase64, !string.isEmpty, string.utf8.count <= 22_369_624,
               let data = Data(base64Encoded: string), !data.isEmpty, data.count <= 16 * 1024 * 1024
         else { throw Failure.invalidImage }
         return data
-    }
-
-    static func workspaceURL(_ text: String?) throws -> URL {
-        var parts = URLComponents()
-        parts.scheme = "naveway"
-        parts.host = text == nil ? "input" : "translate"
-        if let text { parts.queryItems = [URLQueryItem(name: "text", value: try validatedText(text))] }
-        guard let url = parts.url, TranslationLink(url: url) != nil else { throw Failure.couldNotOpen }
-        return url
     }
 }

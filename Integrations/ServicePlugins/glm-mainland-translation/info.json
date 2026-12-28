@@ -1,0 +1,95 @@
+{
+  "identifier": "io.github.naveway.glm.mainland.translation",
+  "version": "1.0.5",
+  "name": "Zhipu GLM (Mainland China)",
+  "category": "translate",
+  "author": "Naveway contributors",
+  "homepage": "https://docs.bigmodel.cn/api-reference/%E6%A8%A1%E5%9E%8B-api/%E5%AF%B9%E8%AF%9D%E8%A1%A5%E5%85%A8",
+  "summary": "Translate with your Zhipu account and selected GLM model.",
+  "minBobVersion": "1.21.0",
+  "navewayHost": "open.bigmodel.cn",
+  "navewayGeneration": "glm",
+  "options": [
+    {
+      "identifier": "key",
+      "type": "text",
+      "title": "API key",
+      "textConfig": {
+        "type": "secure"
+      }
+    },
+    {
+      "identifier": "model",
+      "type": "text",
+      "title": "Model ID",
+      "textConfig": {
+        "type": "visible"
+      }
+    },
+    {
+      "identifier": "thinkingMode",
+      "type": "menu",
+      "title": "Thinking Mode",
+      "defaultValue": "default",
+      "menuValues": [
+        {
+          "title": "Provider Default",
+          "value": "default"
+        },
+        {
+          "title": "Enable Thinking",
+          "value": "enabled"
+        },
+        {
+          "title": "Disable Thinking",
+          "value": "disabled"
+        }
+      ],
+      "navewayMenuByModel": [
+        {
+          "models": [
+            "glm-4.7",
+            "glm-5",
+            "glm-5.1",
+            "glm-5.2"
+          ],
+          "values": [
+            "enabled",
+            "disabled"
+          ]
+        },
+        {
+          "models": [
+            "glm-5.4",
+            "glm-5.3",
+            "glm-5.3-flash"
+          ],
+          "values": []
+        }
+      ]
+    },
+    {
+      "identifier": "responseMode",
+      "type": "menu",
+      "title": "Response Delivery",
+      "defaultValue": "complete",
+      "menuValues": [
+        {
+          "title": "Complete Response",
+          "value": "complete"
+        },
+        {
+          "title": "Stream Response",
+          "value": "stream"
+        }
+      ]
+    },
+    {"identifier": "promptMode", "type": "menu", "title": "Prompt Mode", "defaultValue": "translation", "menuValues": [
+      {"title": "Default Translation", "value": "translation"}, {"title": "Custom Prompt", "value": "custom"}
+    ]},
+    {"identifier": "rolePrompt", "type": "text", "title": "Role Instructions", "textConfig": {"type": "visible"}},
+    {"identifier": "userPrompt", "type": "text", "title": "User Instructions", "textConfig": {"type": "visible"}},
+    {"identifier": "maxOutputTokens", "type": "text", "title": "Maximum Output Tokens", "textConfig": {"type": "visible"}},
+    {"identifier": "temperature", "type": "text", "title": "Temperature", "textConfig": {"type": "visible"}}
+  ]
+}

@@ -7,60 +7,108 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class NavewayMacServices: NSObject {
-    static let shared = NavewayMacServices()
-    private var resultWindow: NSPanel?
+    static let shared = NavewayMacServices(ocrWindow: .shared)
+    private let ocrWindow: QuickOCRWindow
+    private var textToolsHandler: ((String?, SelectionInbox.Destination) -> Void)?
+    private var pendingText = SelectionInbox()
+
+    init(ocrWindow: QuickOCRWindow) {
+        self.ocrWindow = ocrWindow
+        super.init()
+    }
+
+    func installHandlers(textTools: @escaping (String?, SelectionInbox.Destination) -> Void,
+                         screenRecognition: @escaping QuickOCRWindow.ScreenRecognitionAction) {
+        // A Finder service or script may already have presented Quick OCR.
+        ocrWindow.configureScreenRecognition(screenRecognition)
+        textToolsHandler = textTools
+        if let request = pendingText.consumeRequest() { textTools(request.text, request.destination) }
+    }
+
+    func openWorkspace(_ input: String) {
+        deliver(input.isEmpty ? nil : input, to: .workspace)
+    }
+
+    private func deliver(_ text: String?, to destination: SelectionInbox.Destination) {
+        // A Service can arrive before the SwiftUI runtime installs its handlers.
+        if let textToolsHandler { textToolsHandler(text, destination) }
+        else { pendingText.submit(text, destination: destination) }
+    }
 
     @objc func translateSelectedText(_ board: NSPasteboard, userData: String?,
                                      error: AutoreleasingUnsafeMutablePointer<NSString?>) {
         do {
             let text = try NavewayScriptRequest.validatedText(board.string(forType: .string))
-            try openTranslation(text)
-        } catch let failure { error.pointee = failure.localizedDescription as NSString }
+            deliver(text, to: .systemTranslation)
+        } catch let failure { error.pointee = NavewayPreferences.shared.text(failure.localizedDescription) as NSString }
     }
 
     @objc func recognizeSelectedImages(_ board: NSPasteboard, userData: String?,
                                        error: AutoreleasingUnsafeMutablePointer<NSString?>) {
         let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
         guard !urls.isEmpty, urls.count <= 128, urls.allSatisfy(\.isFileURL) else {
-            error.pointee = "Select between 1 and 128 image files in Finder."; return
+            error.pointee = NavewayPreferences.shared.text("Select between 1 and 128 image files in Finder.") as NSString
+            return
         }
-        Task {
-            do {
-                let batch = try await ImageTextRecognition.recognizeFiles(urls, mode: .textAndQR)
-                present(text: batch.text, detail: batch.failureSummary)
-            } catch { present(text: "", detail: error.localizedDescription) }
-        }
+        ocrWindow.recognize(files: urls)
     }
 
     @objc func pinSelectedFiles(_ board: NSPasteboard, userData: String?,
                                 error: AutoreleasingUnsafeMutablePointer<NSString?>) {
-        do { try Self.pinFiles(from: board, open: PinLibrary.shared.openFile) }
-        catch let failure { error.pointee = failure.localizedDescription as NSString }
+        do {
+            try Self.pinFiles(from: board) { url in _ = try PinLibrary.shared.openFile(url) }
+        } catch let failure {
+            error.pointee = NavewayPreferences.shared.text(failure.localizedDescription) as NSString
+        }
     }
 
     static func pinFiles(from board: NSPasteboard, open: (URL) throws -> Void) throws {
-        let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        guard !urls.isEmpty, urls.count <= 16, urls.allSatisfy(\.isFileURL) else {
-            throw NSError(domain: "Naveway.Pins", code: 1, userInfo: [NSLocalizedDescriptionKey:
-                "Select between 1 and 16 images, movies or plain text files in Finder."])
-        }
-        var failures: [String] = []
-        for url in urls {
-            do { try open(url) }
-            catch { failures.append(url.lastPathComponent + " — " + error.localizedDescription) }
-        }
-        if !failures.isEmpty {
-            throw NSError(domain: "Naveway.Pins", code: 2, userInfo: [NSLocalizedDescriptionKey: failures.joined(separator: "\n")])
-        }
+        try ClipboardPinFiles(board).open(open)
     }
 
-    func perform(_ request: NavewayScriptRequest) async throws -> String {
+    func openInteractivePanel(_ request: NavewayScriptRequest) throws -> Bool {
+        switch (request.path, request.body.action) {
+        case (.ocr, "showWindow"):
+            ocrWindow.present(location: request.body.windowLocation)
+        case (.translate, "showWindow"), (.translate, "inputTranslate"):
+            presentTranslation(body: request.body)
+        case (.translate, "translateText") where request.body.isSilent != true:
+            presentTranslation(text: try NavewayScriptRequest.validatedText(request.body.text), body: request.body)
+        default:
+            return false
+        }
+        return true
+    }
+
+    func perform(_ request: NavewayScriptRequest, clipboard: NSPasteboard = .general,
+                 replacementApplication: pid_t? = nil,
+                 onSilentTranslationProgress: (@MainActor @Sendable (Int) -> Void)? = nil) async throws -> String {
+        try Task.checkCancellation()
+        if try openInteractivePanel(request) { return "opened" }
+        let revision = request.body.isSilent == true ? clipboard.changeCount : nil
+
+        // Silent scripts receive the full result even when a newer copy takes priority.
+        func finish(_ text: String) throws -> String {
+            try Task.checkCancellation()
+            if let revision, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               clipboard.changeCount == revision {
+                _ = copyToClipboard(text, to: clipboard)
+            }
+            return text
+        }
+
         let action = request.body.action
         if request.path == .ocr {
-            let text: String
+            let location = request.body.windowLocation
+            let result: ImageTextRecognition.Output
             switch action {
-            case "ocrImage": text = try await ImageTextRecognition.recognize(request.image())
-            case "snipOCR": text = try await recognizeSelection()
+            case "ocrImage": result = try await ImageTextRecognition.recognizeOutput(request.image())
+            case "snipOCR": result = try await ImageTextRecognition.recognizeOutput(selectScreenshot())
+            case "pasteboardOCR":
+                guard let image = ImageTextRecognition.clipboardImage(from: clipboard) else {
+                    throw NavewayScriptRequest.Failure.invalidImage
+                }
+                result = try await ImageTextRecognition.recognizeOutput(image)
             case "fileOCR":
                 let picker = NSOpenPanel()
                 picker.allowedContentTypes = [.image]
@@ -68,127 +116,158 @@ final class NavewayMacServices: NSObject {
                 guard picker.runModal() == .OK else { throw NavewayScriptRequest.Failure.cancelled }
                 let batch = try await ImageTextRecognition.recognizeFiles(picker.urls, mode: .textAndQR)
                 if let failure = batch.failureSummary, batch.text.isEmpty {
-                    throw NSError(domain: "Naveway.OCR", code: 1, userInfo: [NSLocalizedDescriptionKey: failure])
+                    throw NSError(domain: "Naveway.OCR", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: failure.localized(using: .shared)])
                 }
-                if request.body.isSilent != true { present(text: batch.text, detail: batch.failureSummary) }
-                else { copyToClipboard(batch.text) }
-                return batch.text
+                if request.body.isSilent != true {
+                    let detail = batch.failureSummary?.label ?? batch.notice.map { LocalizedStringKey($0) }
+                    ocrWindow.display(text: batch.text, detail: detail, location: location)
+                }
+                return try finish(batch.text)
             default: throw NavewayScriptRequest.Failure.unsupportedAction
             }
-            if request.body.isSilent == true { copyToClipboard(text) }
-            else { present(text: text, detail: nil) }
-            return text
+            let text = result.combined
+            if request.body.isSilent != true {
+                let detail = result.notice.map { LocalizedStringKey($0) }
+                ocrWindow.display(text: text, detail: detail, location: location)
+            }
+            return try finish(text)
         }
-        if action == "inputTranslate" { try openTranslation(nil); return "opened" }
         if action == "silentSelectionTranslate" || action == "silentInputBoxTranslate" {
-            let selection = try EditableSelection.capture(action == "silentSelectionTranslate" ? .selection : .field)
-            let result = try await silentTranslation(selection.revision.text, body: request.body)
-            try selection.replace(with: result)
-            return result
+            let scope: EditableSelection.Scope = action == "silentSelectionTranslate" ? .selection : .field
+            let origin = replacementApplication ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+            return try await InPlaceTranslation.replace(scope, in: origin) { text in
+                try await translationForReplacement(text, body: request.body, progress: onSilentTranslationProgress)
+            }
         }
         let source: String
+        var replacement: EditableSelection?
         switch action {
         case "selectionTranslate":
-            guard let selected = SelectedText.read() else { throw NavewayScriptRequest.Failure.noSelection }
-            source = selected
-        case "pasteboardTranslate": source = try NavewayScriptRequest.validatedText(NSPasteboard.general.string(forType: .string))
+            let result = await SelectedText.read(includesReplacement: request.body.isSilent != true)
+            try Task.checkCancellation()
+            switch result.response {
+            case .selected(let text):
+                source = text
+                replacement = result.replacement
+            case .permissionRequired: throw EditableSelection.Failure.permissionRequired
+            case .unavailable: throw NavewayScriptRequest.Failure.noSelection
+            case .focusChanged: throw NavewayScriptRequest.Failure.cancelled
+            }
+        case "pasteboardTranslate": source = try NavewayScriptRequest.validatedText(clipboard.string(forType: .string))
         case "translateText": source = try NavewayScriptRequest.validatedText(request.body.text)
-        case "translateImage": source = try await ImageTextRecognition.recognize(request.image())
-        case "snipTranslate": source = try await recognizeSelection()
+        case "translateImage": source = try await ImageTextRecognition.recognize(request.image(), mode: .textOnly)
+        case "snipTranslate":
+            let recognition = ScreenshotTranslationOCR()
+            source = try await recognition.recognize(selectScreenshot())
         default: throw NavewayScriptRequest.Failure.unsupportedAction
         }
         if request.body.isSilent == true {
-            let translated = try await silentTranslation(source, body: request.body)
-            copyToClipboard(translated)
-            return translated
+            let translated = try await silentTranslation(source, sourceLanguage: request.body.sourceLanguage,
+                                                          targetLanguage: request.body.targetLanguage)
+            return try finish(translated)
         }
-        try openTranslation(source)
+        presentTranslation(text: source, body: request.body, replacement: replacement)
         return "opened"
     }
 
-    private func silentTranslation(_ text: String, body: NavewayScriptRequest.Body) async throws -> String {
+    private func presentTranslation(text: String = "", body: NavewayScriptRequest.Body, replacement: EditableSelection? = nil) {
+        QuickTranslationWindow.shared.present(text: text, location: body.windowLocation,
+                                              source: QuickTranslationInputPreferences.Source(action: body.action),
+                                              inputBoxState: body.inputBoxState, replacement: replacement,
+                                              openWorkspace: openWorkspace)
+    }
+
+    private func translationForReplacement(_ text: String, body: NavewayScriptRequest.Body,
+                                           progress: (@MainActor @Sendable (Int) -> Void)?) async throws -> String {
+        let preferences = SilentTranslationPreferences()
+        if preferences.usesApple {
+            return try await silentTranslation(text, sourceLanguage: body.sourceLanguage,
+                                               targetLanguage: body.targetLanguage ?? preferences.targetLanguage)
+        }
+        let request = try preferences.request(text: text, source: body.sourceLanguage, target: body.targetLanguage)
+        let service: TranslationComparisonService?
+        if let builtIn = TranslationProvider(rawValue: preferences.serviceID) {
+            service = BuiltInComparisonServices.adapter(for: builtIn, apple: nil)
+        } else {
+            service = try await BobWorkflowServices.translationAdapters().first { $0.identity.id == preferences.serviceID }
+        }
+        guard let service else { throw NavewayScriptRequest.Failure.silentServiceUnavailable }
+        let onProgress: TranslationComparisonService.Progress?
+        if let progress { onProgress = { payload in await progress(payload.text.count) } }
+        else { onProgress = nil }
+        try Task.checkCancellation()
+        return try await service.translate(request, onProgress: onProgress).text
+    }
+
+    private func silentTranslation(_ text: String, sourceLanguage: String?, targetLanguage: String?) async throws -> String {
         guard #available(macOS 26, *) else { throw NavewayScriptRequest.Failure.missingTranslationKit }
-        guard let source = body.sourceLanguage ?? NLLanguageRecognizer.dominantLanguage(for: text)?.rawValue,
-              let target = body.targetLanguage ?? Locale.preferredLanguages.first else {
+        let explicitSource = sourceLanguage == "auto" ? nil : sourceLanguage
+        guard let source = explicitSource ?? NLLanguageRecognizer.dominantLanguage(for: text)?.rawValue,
+              let requestedTarget = targetLanguage ?? Locale.preferredLanguages.first else {
             throw NavewayScriptRequest.Failure.languageUnavailable
         }
+        let target = requestedTarget == TranslationLanguagePair.automaticTarget
+            ? TranslationLanguagePair().target(for: SilentTranslationPreferences.language(from: source)).rawValue
+            : requestedTarget
         let from = Locale.Language(identifier: source), to = Locale.Language(identifier: target)
         if from.maximalIdentifier == to.maximalIdentifier { return text }
-        guard await LanguageAvailability().status(from: from, to: to) == .installed else {
-            throw NavewayScriptRequest.Failure.languageUnavailable
+        let status = await LanguageAvailability().status(from: from, to: to)
+        guard status == .installed else {
+            throw status == .supported
+                ? NavewayScriptRequest.Failure.translationLanguagesNeedDownload
+                : NavewayScriptRequest.Failure.languageUnavailable
         }
-        return try await TranslationSession(installedSource: from, target: to).translate(text).targetText
+        let result = try await TranslationSession(installedSource: from, target: to).translate(text).targetText
+        guard !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw NavewayScriptRequest.Failure.emptyTranslation
+        }
+        return result
     }
 
-    private func recognizeSelection() async throws -> String {
-        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
+    private func selectScreenshot() async throws -> Data {
+        guard NavewayPermission.hasScreenCaptureAccess() else {
             throw NavewayScriptRequest.Failure.missingPermission
         }
-        guard let data = try await ScreenCapture.capture(.region) else { throw NavewayScriptRequest.Failure.cancelled }
-        return try await ImageTextRecognition.recognize(data)
-    }
-
-    private func openTranslation(_ text: String?) throws {
-        let url = try NavewayScriptRequest.workspaceURL(text)
-        // Address this app explicitly even if the user has several copies installed.
-        let configuration = NSWorkspace.OpenConfiguration()
-        NSWorkspace.shared.open([url], withApplicationAt: Bundle.main.bundleURL, configuration: configuration) { _, error in
-            if let error { Task { @MainActor in self.present(text: "", detail: error.localizedDescription) } }
-        }
-    }
-
-    private func present(text: String, detail: String?) {
-        let panel = resultWindow ?? NSPanel(contentRect: NSRect(x: 0, y: 0, width: 500, height: 340),
-                                             styleMask: [.titled, .closable, .resizable],
-                                             backing: .buffered, defer: false)
-        panel.isReleasedWhenClosed = false
-        panel.title = "Recognized Text · Naveway"
-        panel.contentView = NSHostingView(rootView: ServiceOCRResult(text: text, detail: detail))
-        if resultWindow == nil { panel.center() }
-        resultWindow = panel
-        NSApp.activate()
-        panel.makeKeyAndOrderFront(nil)
-    }
-}
-
-private struct ServiceOCRResult: View {
-    let text: String
-    let detail: String?
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if let detail { Text(detail).foregroundStyle(.secondary) }
-            ScrollView { Text(text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
-            if !text.isEmpty {
-                HStack {
-                    Button("Copy Text") { copyToClipboard(text) }
-                    TranslationAction(text: text)
-                }
-            }
-        }
-        .padding(16)
-        .frame(minWidth: 300, minHeight: 200)
+        guard let data = try await ScreenCapture.captureRegionOrWindow() else { throw NavewayScriptRequest.Failure.cancelled }
+        return data
     }
 }
 
 // Stable Objective-C name matches Packaging/Naveway.sdef.
 @objc(NavewayRequestCommand)
 final class NavewayRequestCommand: NSScriptCommand {
+    static func message(for error: Error, defaults: UserDefaults = .standard) -> String {
+        NavewayPreferences.text(error.localizedDescription, in: .saved(in: defaults))
+    }
+
     override func performDefaultImplementation() -> Any? {
         let request: NavewayScriptRequest
         do {
             guard let raw = directParameter as? String else { throw NavewayScriptRequest.Failure.invalidRequest }
-            request = try NavewayScriptRequest.parse(raw)
+            if commandDescription.commandName == "translate" { request = try NavewayScriptRequest.directTranslation(raw) }
+            else { request = try NavewayScriptRequest.parse(raw) }
         } catch {
             scriptErrorNumber = -1700
-            scriptErrorString = error.localizedDescription
+            scriptErrorString = Self.message(for: error)
             return nil
         }
+        do {
+            if Thread.isMainThread, try MainActor.assumeIsolated({ try NavewayMacServices.shared.openInteractivePanel(request) }) {
+                return "opened"
+            }
+        } catch {
+            scriptErrorNumber = -2700
+            scriptErrorString = Self.message(for: error)
+            return nil
+        }
+        let origin = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         suspendExecution()
         Task { @MainActor in
-            do { resumeExecution(withResult: try await NavewayMacServices.shared.perform(request)) }
+            do { resumeExecution(withResult: try await NavewayMacServices.shared.perform(request, replacementApplication: origin)) }
             catch {
                 scriptErrorNumber = -2700
-                scriptErrorString = error.localizedDescription
+                scriptErrorString = Self.message(for: error)
                 resumeExecution(withResult: nil)
             }
         }

@@ -1,7 +1,48 @@
+import AppKit
 import Testing
 @testable import Naveway
 
 struct TranslationMarkdownPreviewTests {
+    @Test func nestedQuotesAndSeparatorsRespectCodeAndPlainText() {
+        let source = "> **Quote**\n> > Deeper\n>\n- - -\n***\n___\n- Item\n1 > 2\n~~~txt\n> text\n---\n~~~"
+        #expect(TranslationMarkdownPreview.lines(in: source) == [
+            .quote(1, "**Quote**"), .quote(2, "Deeper"), .quote(1, ""),
+            .separator, .separator, .separator, .text("• Item"), .text("1 > 2"),
+            .code(.init(language: "txt", text: "> text\n---", complete: true))
+        ])
+    }
+
+    @MainActor @Test func closedCodeCopiesJustItsContentsAndUnfinishedPreviewsNeverReplaceClipboardText() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let expected = "  甲\n\n\t乙 | 2\n```\n"
+        let partial = "````swift extra\n" + expected
+        let full = partial + "\n````\n"
+        func block(_ source: String) throws -> TranslationMarkdownPreview.CodeBlock {
+            let first = try #require(TranslationMarkdownPreview.lines(in: source).first)
+            guard case .code(let code) = first else { throw CocoaError(.coderInvalidValue) }
+            return code
+        }
+        let closed = try block(full)
+        #expect(closed.language == "swift" && closed.canCopy)
+        #expect(closed.copy(to: board))
+        #expect(board.string(forType: .string) == expected)
+        let shortened = TranslationTextPreview(full, lines: 3)
+        #expect(shortened.isTruncated)
+        for source in [partial, shortened.text, "```\n```"] {
+            let value = try block(source)
+            #expect(!value.canCopy && !value.copy(to: board))
+            #expect(board.string(forType: .string) == expected)
+        }
+    }
+
+    @Test func inlineMarkdownUsesOnlyWebLinksAndRetainsOtherLabels() {
+        let value = TranslationMarkdownPreview.inline(
+            "[App](naveway://example) [Local](file:///tmp/example) [Web](https://example.org/guide)")
+        #expect(String(value.characters) == "App Local Web")
+        #expect(value.runs.compactMap(\.link).map(\.absoluteString) == ["https://example.org/guide"])
+    }
+
     @Test func parsesTableAlignmentAndKeepsEscapedAndCodePipesInTheirCell() {
         let source = #"""
             Report
@@ -35,9 +76,16 @@ struct TranslationMarkdownPreviewTests {
             # End
             """
         #expect(TranslationMarkdownPreview.lines(in: source) == [
-            .text("This | looks"), .text("--- | wrong"), .code("A --> B | C"),
+            .text("This | looks"), .text("--- | wrong"), .code(.init(language: "mermaid", text: "A --> B | C", complete: true)),
             .table(.init(headers: ["Name", "Value"], alignments: [.leading, .leading], rows: [["A", "B"]])),
             .text("Too | Many | Cells"), .heading(1, "End")
         ])
+    }
+
+    @Test func pluginImagesAndLinksShowOnlyTheirLabelsInTheInlinePreview() {
+        let preview = TranslationMarkdownPreview.inline(
+            "![Diagram](bob-plugin://fixture.markdown/card.png) [Asset](bob-plugin://fixture.markdown/card.png) [Guide](https://example.org)")
+        #expect(String(preview.characters).contains("Diagram Asset Guide"))
+        #expect(preview.runs.compactMap(\.link).map(\.absoluteString) == ["https://example.org"])
     }
 }

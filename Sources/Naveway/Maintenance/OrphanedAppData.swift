@@ -34,6 +34,7 @@ struct OrphanedAppDataGroup: Identifiable, Sendable {
 struct OrphanedAppDataCatalog: Sendable {
     let groups: [OrphanedAppDataGroup]
     let unreadableFolders: Int
+    var firstDeniedPath: URL?
 
     static func scan(home: URL, installedIDs: Set<String>, excludedIDs: Set<String> = []) throws -> Self {
         let exclusions = Set((installedIDs.union(excludedIDs)).map { $0.lowercased() })
@@ -45,6 +46,13 @@ struct OrphanedAppDataCatalog: Sendable {
             ("Library/Saved Application State", ".savedState", true)
         ]
         var unreadable = 0
+        var firstDeniedPath: URL?
+        func failed(_ folder: URL, _ error: Error) {
+            unreadable += 1
+            if firstDeniedPath == nil, SharedStorageReading.failureState(error as NSError) == .permissionDenied {
+                firstDeniedPath = folder
+            }
+        }
         var spellings: [String: Set<String>] = [:]
         var observedPaths: Set<String> = []
         for bucket in buckets {
@@ -58,7 +66,7 @@ struct OrphanedAppDataCatalog: Sendable {
             } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
                 continue
             } catch {
-                unreadable += 1
+                failed(root, error)
                 continue
             }
             for path in paths {
@@ -70,8 +78,12 @@ struct OrphanedAppDataCatalog: Sendable {
                 let itemURL = root.appendingPathComponent(name)
                 guard CleanupCandidate.validBundleID(identifier),
                       !key.hasPrefix("com.apple."), !key.hasPrefix("group."),
-                      !exclusions.contains(key),
-                      InventoryItem(url: itemURL, directory: bucket.directory) != nil else {
+                      !exclusions.contains(key) else { continue }
+                do {
+                    guard let item = try InventoryItem(checking: itemURL, directory: bucket.directory) else { continue }
+                    try item.verifyReadable()
+                } catch {
+                    failed(bucket.directory ? itemURL : root, error)
                     continue
                 }
                 spellings[key, default: []].insert(identifier)
@@ -90,7 +102,42 @@ struct OrphanedAppDataCatalog: Sendable {
             guard !items.isEmpty else { return nil }
             return OrphanedAppDataGroup(bundleID: bundleID, items: items, alternateBundleIDs: Array(names.dropFirst()))
         }
-        return Self(groups: groups, unreadableFolders: unreadable)
+        return Self(groups: groups, unreadableFolders: unreadable, firstDeniedPath: firstDeniedPath)
+    }
+}
+
+struct LeftoverReviewFilter: Identifiable, Equatable, Sendable {
+    let bundleIDs: Set<String>
+    var id: Set<String> { bundleIDs }
+    var display: String { bundleIDs.sorted().joined(separator: ", ") }
+
+    init(_ identifiers: [String] = []) {
+        bundleIDs = Set(identifiers.filter(CleanupCandidate.validBundleID).map { $0.lowercased() }
+            .filter { !$0.hasPrefix("com.apple.") && !$0.hasPrefix("group.") })
+    }
+
+    func matches(_ group: OrphanedAppDataGroup, search: String) -> Bool {
+        (bundleIDs.isEmpty || bundleIDs.contains(group.id))
+            && (search.isEmpty || group.bundleID.localizedCaseInsensitiveContains(search))
+    }
+}
+
+struct LeftoverReadWarning: View {
+    let catalog: OrphanedAppDataCatalog
+    let installations: AppRootScan
+
+    var body: some View {
+        let count = catalog.unreadableFolders + installations.incomplete.count
+        if count > 0 {
+            VStack(alignment: .leading, spacing: 6) {
+                if !installations.incomplete.isEmpty {
+                    Label("Some installation folders could not be verified. Cleanup stays unavailable until a complete scan.",
+                          systemImage: "exclamationmark.triangle")
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                StorageReadWarning(count: count, deniedFolder: installations.firstDeniedPath ?? catalog.firstDeniedPath)
+            }
+        }
     }
 }
 
@@ -100,6 +147,7 @@ struct OrphanedAppDataView: View {
     @ViewState private var problem: String?
     @ViewState private var revision = 0
     @ViewState private var search = ""
+    @ViewState var filter = LeftoverReviewFilter()
     @ObservedObject private var tracker = AppFootprintTracker.shared
     @ViewState private var installations = AppRootScan()
     @ViewState private var selected: Review?
@@ -112,7 +160,7 @@ struct OrphanedAppDataView: View {
 
     private var shownGroups: [OrphanedAppDataGroup] {
         let groups = catalog?.groups ?? []
-        return groups.filter { search.isEmpty || $0.bundleID.localizedCaseInsensitiveContains(search) }
+        return groups.filter { filter.matches($0, search: search) }
     }
 
     var body: some View {
@@ -121,6 +169,17 @@ struct OrphanedAppDataView: View {
             Text("These user Library paths match bundle identifiers with no installation found in known locations or Launch Services. Apps in other locations may still use the files.")
                 .foregroundStyle(.secondary)
             TrackedLeftoverControls(tracker: tracker)
+            if !filter.bundleIDs.isEmpty {
+                HStack {
+                    Text("Removed apps ready for leftover review: \(filter.display)")
+                        .lineLimit(2).help(filter.display)
+                    Spacer()
+                    Button("Show All") {
+                        filter = LeftoverReviewFilter()
+                        search = ""
+                    }
+                }
+            }
             if let catalog {
                 TextField("Filter by bundle identifier", text: $search).textFieldStyle(.roundedBorder)
                 if shownGroups.isEmpty {
@@ -131,13 +190,13 @@ struct OrphanedAppDataView: View {
                             Section {
                                 let status = tracker.history.status(for: group.id, scan: installations,
                                                                    registered: [], running: [])
-                                Text(status == .removed ? "Previously recorded installation is missing." :
+                                Text(LocalizedStringKey(status == .removed ? "Previously recorded installation is missing." :
                                      status == .incomplete ? "Installation folders unavailable. Review in Finder." :
-                                     "No recorded installation. Review in Finder.").font(.caption).foregroundStyle(.secondary)
+                                     "No recorded installation. Review in Finder.")).font(.caption).foregroundStyle(.secondary)
                                 ForEach(group.items) { file in
                                     HStack {
                                         VStack(alignment: .leading) {
-                                            Text(file.category)
+                                            Text(LocalizedStringKey(file.category))
                                             Text(file.item.url.path).font(.caption).foregroundStyle(.secondary)
                                                 .textSelection(.enabled)
                                         }
@@ -152,11 +211,9 @@ struct OrphanedAppDataView: View {
                         }
                     }
                 }
-                if catalog.unreadableFolders > 0 {
-                    Text("\(catalog.unreadableFolders) locations could not be read.").foregroundStyle(.secondary)
-                }
+                LeftoverReadWarning(catalog: catalog, installations: installations)
             } else if let problem {
-                Text(problem).foregroundStyle(.secondary)
+                Text(LocalizedStringKey(problem)).foregroundStyle(.secondary)
             } else {
                 ProgressView("Checking app data and known installations…")
             }
@@ -168,7 +225,7 @@ struct OrphanedAppDataView: View {
         }
         .padding(24)
         .frame(minWidth: 680, minHeight: 420)
-        .sheet(item: $selected) { selection in
+        .navewaySheet(item: $selected) { selection in
             TrackedLeftoverReview(group: selection.group, file: selection.file) { revision += 1 }
         }
         .onChange(of: tracker.revision) { revision += 1 }
@@ -177,7 +234,7 @@ struct OrphanedAppDataView: View {
             get: { problem != nil && catalog != nil }, set: { if !$0 { problem = nil } }
         )) {
             Button("OK") { problem = nil }
-        } message: { Text(problem ?? "") }
+        } message: { Text(LocalizedStringKey(problem ?? "")) }
     }
 
     private func scan() async {
@@ -205,7 +262,8 @@ struct OrphanedAppDataView: View {
             }
             if !Task.isCancelled {
                 installations = roots
-                catalog = OrphanedAppDataCatalog(groups: groups, unreadableFolders: result.unreadableFolders + roots.incomplete.count)
+                catalog = OrphanedAppDataCatalog(groups: groups, unreadableFolders: result.unreadableFolders,
+                                                firstDeniedPath: result.firstDeniedPath)
             }
         } catch {
             if !Task.isCancelled { problem = error.localizedDescription }
@@ -215,9 +273,9 @@ struct OrphanedAppDataView: View {
     private func reveal(_ file: OrphanedAppDataItem) {
         do {
             try file.item.verify(in: file.root, directory: file.isDirectory)
-            NSWorkspace.shared.activateFileViewerSelecting([file.item.url])
+            try FinderNavigation.reveal(file.item)
         } catch {
-            problem = error.localizedDescription
+            problem = "Naveway could not verify this item. Refresh the list before showing it in Finder."
         }
     }
 }

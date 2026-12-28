@@ -17,17 +17,36 @@ struct SystemAudioTimeline {
 
 @MainActor
 final class SystemAudioRecording: NSObject, SCStreamDelegate {
-    private let output: SystemAudioOutput
+    private let url: URL
     private let onEnded: @MainActor (String) -> Void
     private var stream: SCStream?
+    private var selectedDisplay: CaptureDisplay?
+    var mediaClock: RecordingMediaClock { output.mediaClock }
+    private lazy var output = SystemAudioOutput(url: url) { [weak self] details in
+        Task { @MainActor in
+            guard let self, self.stream != nil else { return }
+            self.onEnded(details)
+        }
+    }
 
     init(url: URL, onEnded: @escaping @MainActor (String) -> Void) {
-        output = SystemAudioOutput(url: url)
+        self.url = url
         self.onEnded = onEnded
     }
 
     func start() async throws {
-        guard let display = CaptureDisplay.connected().first(where: { $0.id == CGMainDisplayID() }) else {
+        let start = try await prepare()
+        try await start()
+    }
+
+    func pause() async throws {
+        guard let stream else { throw DisplayCaptureError.removed }
+        try await stream.stopCapture()
+        if self.stream === stream { self.stream = nil }
+    }
+
+    func prepare() async throws -> RecordingPauseController.Start {
+        guard let display = selectedDisplay ?? CaptureDisplay.connected().first(where: { $0.id == CGMainDisplayID() }) else {
             throw DisplayCaptureError.removed
         }
         let source = try await RecordingSourcePicker.filter(for: .display(display))
@@ -40,9 +59,13 @@ final class SystemAudioRecording: NSObject, SCStreamDelegate {
         config.height = 32
         config.minimumFrameInterval = CMTime(value: 1, timescale: 1)
         let stream = SCStream(filter: source.filter, configuration: config, delegate: self)
-        self.stream = stream
         try stream.addStreamOutput(output, type: .audio, sampleHandlerQueue: output.queue)
-        try await stream.startCapture()
+        return { [weak self] in
+            guard let self else { throw CancellationError() }
+            self.selectedDisplay = display
+            self.stream = stream
+            try await stream.startCapture()
+        }
     }
 
     func finish() async -> SystemAudioOutput.Result {
@@ -73,8 +96,10 @@ final class SystemAudioOutput: NSObject, SCStreamOutput, @unchecked Sendable {
         let message: String?
     }
 
+    let mediaClock = RecordingMediaClock()
     let queue = DispatchQueue(label: "Naveway system audio")
     private let url: URL
+    private let onFailure: @Sendable (String) -> Void
     private var writer: AVAssetWriter?
     private var input: AVAssetWriterInput?
     private var timeline = SystemAudioTimeline()
@@ -82,34 +107,44 @@ final class SystemAudioOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     private var captured = false
     private var warning: String?
 
-    init(url: URL) {
+    init(url: URL, onFailure: @escaping @Sendable (String) -> Void = { _ in }) {
         self.url = url
+        self.onFailure = onFailure
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                 of type: SCStreamOutputType) {
         guard type == .audio else { return }
-        append(sampleBuffer)
+        append(sampleBuffer, clock: stream.synchronizationClock)
     }
 
-    func append(_ sampleBuffer: CMSampleBuffer) {
+    func append(_ original: CMSampleBuffer, clock: CMClock? = nil) {
         dispatchPrecondition(condition: .onQueue(queue))
-        guard !finishing, CMSampleBufferDataIsReady(sampleBuffer), sampleBuffer.numSamples > 0 else { return }
+        guard !finishing, CMSampleBufferDataIsReady(original), original.numSamples > 0,
+              let sampleBuffer = mediaClock.retime(original, from: clock, primary: true) else { return }
         let timestamp = sampleBuffer.presentationTimeStamp
         guard timeline.accept(timestamp) else { return }
         do {
             if writer == nil { try begin(at: timestamp, sourceFormat: sampleBuffer.formatDescription) }
-            guard let input, let writer, writer.status == .writing else { return }
+            guard let input, let writer else { return }
+            if writer.status == .failed { fail(writer.error); return }
+            guard writer.status == .writing else { return }
             guard input.isReadyForMoreMediaData else {
                 warning = "Some audio was missed because the writer could not keep up."
                 return
             }
-            if input.append(sampleBuffer) { captured = true }
-            else { warning = writer.error?.localizedDescription ?? "The audio writer could not append a sample." }
+            guard input.append(sampleBuffer) else { fail(writer.error); return }
+            captured = true
         } catch {
-            finishing = true
-            warning = error.localizedDescription
+            fail(error)
         }
+    }
+
+    private func fail(_ error: (any Error)?) {
+        finishing = true
+        let details = error?.localizedDescription ?? "Could not write the system audio recording."
+        warning = details
+        onFailure(details)
     }
 
     private func begin(at timestamp: CMTime, sourceFormat: CMFormatDescription?) throws {

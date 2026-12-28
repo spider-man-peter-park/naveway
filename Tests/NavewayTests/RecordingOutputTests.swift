@@ -59,6 +59,8 @@ struct RecordingOutputTests {
             let tracks = try await AVURLAsset(url: destination).loadTracks(withMediaType: .video)
             let track = try #require(tracks.first)
             #expect(try await track.load(.naturalSize) == CGSize(width: 64, height: 64))
+            let handoff = try #require(RecordingHandoffFile(url: destination))
+            #expect(await handoff.isPlayableVideo())
         }
         #expect(RecordingFrameRate.fps60.interval.timescale == 60)
         #expect(RecordingFrameRate.fps15.interval.timescale == 15)

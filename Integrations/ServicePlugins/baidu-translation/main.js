@@ -1,7 +1,7 @@
 const service = require("./service");
 const crypto = require("./crypto-js");
-const codes = {"zh-Hans":"zh","zh-Hant":"cht",ja:"jp",ko:"kor",fr:"fra",es:"spa",ar:"ara",vi:"vie",id:"id",pt:"pt"};
-exports.supportLanguages = () => service.languages;
+const codes = {"zh-Hans":"zh","zh-Hant":"cht",ja:"jp",ko:"kor",fr:"fra",es:"spa",ar:"ara",vi:"vie",id:"id",pt:"pt","pt-BR":"pot"};
+exports.supportLanguages = () => [...service.languages, "pt-BR"];
 exports.translate = async function(query, finish) {
   const appid = service.required("appID", "a Baidu translation App ID");
   const secret = service.required("secret", "a Baidu translation secret");

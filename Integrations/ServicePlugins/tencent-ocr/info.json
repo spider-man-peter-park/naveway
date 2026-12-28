@@ -1,0 +1,29 @@
+{
+  "identifier": "io.github.naveway.tencent.ocr",
+  "version": "1.0.0",
+  "name": "Tencent Cloud OCR (High Accuracy)",
+  "category": "ocr",
+  "author": "Naveway contributors",
+  "homepage": "https://cloud.tencent.com/document/api/866/34937",
+  "summary": "Recognize Chinese and English text with positions using your own Tencent Cloud High Accuracy OCR credentials.",
+  "minBobVersion": "1.20.0",
+  "navewayHost": "ocr.tencentcloudapi.com",
+  "options": [
+    {
+      "identifier": "key",
+      "type": "text",
+      "title": "SecretId",
+      "textConfig": {
+        "type": "secure"
+      }
+    },
+    {
+      "identifier": "secret",
+      "type": "text",
+      "title": "SecretKey",
+      "textConfig": {
+        "type": "secure"
+      }
+    }
+  ]
+}

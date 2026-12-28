@@ -5,16 +5,33 @@ import UniformTypeIdentifiers
 
 struct AppLanguageResource: Identifiable, Sendable {
     enum Role: String { case base = "Base resources", development = "Development language", preferred = "Preferred language", additional = "Additional language" }
-    let folder: URL
+    let item: InventoryItem
+    var folder: URL { item.url }
     let language: String
-    let role: Role
+    let roles: [Role]
     let bytes: Int64
     let unreadable: Int
     var id: URL { folder }
 }
 
 enum AppLanguageInventory {
-    static func read(_ app: URL, preferred: [String] = Locale.preferredLanguages) throws -> [AppLanguageResource] {
+    private static func preferredLanguages(for identifier: String?) -> [String] {
+        // Read just the selected app's language order on every refresh. Naveway may have its own override.
+        func languages(in domain: CFString) -> [String]? {
+            let value = CFPreferencesCopyValue("AppleLanguages" as CFString, domain,
+                                               kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+            guard let languages = value as? [String], !languages.isEmpty,
+                  languages.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { return nil }
+            return languages
+        }
+        if let identifier, !identifier.isEmpty, !identifier.contains("/"),
+           let configured = languages(in: identifier as CFString) {
+            return configured
+        }
+        return languages(in: kCFPreferencesAnyApplication) ?? Locale.preferredLanguages
+    }
+
+    static func read(_ app: URL, preferred: [String]? = nil) throws -> [AppLanguageResource] {
         let app = app.standardizedFileURL
         let root = app.appendingPathComponent("Contents/Resources", isDirectory: true)
         guard app.pathExtension.lowercased() == "app", app.resolvingSymlinksInPath().path == app.path,
@@ -22,27 +39,35 @@ enum AppLanguageInventory {
             throw CocoaError(.fileReadInvalidFileName)
         }
         let directories = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
-            .filter { $0.pathExtension == "lproj" && InventoryItem(url: $0, directory: true) != nil }
-        let codes = directories.map { $0.deletingPathExtension().lastPathComponent }.filter { $0 != "Base" }
-        let preferredLanguages = Set(Bundle.preferredLocalizations(from: codes, forPreferences: preferred))
+            .filter { $0.pathExtension == "lproj" }
+            .compactMap { InventoryItem(url: $0, directory: true) }
+        let codes = directories.map { $0.url.deletingPathExtension().lastPathComponent }.filter { $0 != "Base" }
+        let preferences = preferred ?? preferredLanguages(for: bundle.bundleIdentifier)
+        let matches = Set(Bundle.preferredLocalizations(from: codes.sorted(), forPreferences: preferences))
         let development = bundle.object(forInfoDictionaryKey: "CFBundleDevelopmentRegion") as? String
-        return try directories.sorted { $0.lastPathComponent < $1.lastPathComponent }.map { folder in
+        return try directories.sorted { $0.url.lastPathComponent < $1.url.lastPathComponent }.map { item in
             try Task.checkCancellation()
+            let folder = item.url
             let code = folder.deletingPathExtension().lastPathComponent
-            let role: AppLanguageResource.Role
-            if code == "Base" { role = .base }
-            else if code == development { role = .development }
-            else if preferredLanguages.contains(code) { role = .preferred }
-            else { role = .additional }
+            var roles: [AppLanguageResource.Role] = []
+            if code == "Base" {
+                roles.append(.base)
+            } else {
+                if matches.contains(code) { roles.append(.preferred) }
+                if code == development { roles.append(.development) }
+                if roles.isEmpty { roles.append(.additional) }
+            }
             let size = try StorageReport.scan(folder, limit: 0)
-            return .init(folder: folder, language: code, role: role, bytes: size.bytes, unreadable: size.unreadable)
+            return .init(item: item, language: code, roles: roles, bytes: size.bytes, unreadable: size.unreadable)
         }
     }
 }
 
 struct AppLanguagesView: View {
+    @Environment(\.locale) private var locale
     @Environment(\.dismiss) private var dismiss
     @ViewState private var app: URL?
+    @ViewState private var scanID = UUID()
     @ViewState private var rows: [AppLanguageResource] = []
     @ViewState private var status = ""
     @ViewState private var isLoading = false
@@ -56,7 +81,10 @@ struct AppLanguagesView: View {
                     let panel = NSOpenPanel()
                     panel.allowedContentTypes = [.applicationBundle]
                     panel.treatsFilePackagesAsDirectories = false
-                    if panel.runModal() == .OK { app = panel.url }
+                    if panel.runModal() == .OK {
+                        app = panel.url
+                        scanID = UUID()
+                    }
                 }
                 if let app { Text(app.lastPathComponent) }
                 Spacer()
@@ -72,20 +100,33 @@ struct AppLanguagesView: View {
             List(rows) { row in
                 HStack {
                     VStack(alignment: .leading) {
-                        Text(Locale.current.localizedString(forIdentifier: row.language) ?? row.language)
-                        Text(row.role.rawValue + " · " + row.folder.lastPathComponent).font(.caption).foregroundStyle(.secondary)
+                        Text(locale.localizedString(forIdentifier: row.language) ?? row.language)
+                        HStack(spacing: 4) {
+                            ForEach(row.roles, id: \.self) { role in
+                                Text(LocalizedStringKey(role.rawValue))
+                                Text("·")
+                            }
+                            Text(row.folder.lastPathComponent)
+                        }.font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Text(ByteCountFormatter.string(fromByteCount: row.bytes, countStyle: .file))
+                    Text(row.bytes.formatted(.byteCount(style: .file, spellsOutZero: false).locale(locale)))
                     if row.unreadable > 0 { Text("Partial").foregroundStyle(.secondary) }
-                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([row.folder]) }
+                    Button("Show in Finder") {
+                        do { try FinderNavigation.reveal(row.item) }
+                        catch { status = error.localizedDescription }
+                    }
                 }
             }
-            if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
-            HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.cancelAction) }
+            if !status.isEmpty { Text(LocalizedStringKey(status)).foregroundStyle(.secondary) }
+            HStack {
+                Button("Refresh") { scanID = UUID() }.disabled(app == nil || isLoading)
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
         }
         .padding(20).frame(minWidth: 580, minHeight: 360)
-        .task(id: app) {
+        .task(id: scanID) {
             rows = []; status = ""; isLoading = app != nil
             guard let app else { return }
             let scan = Task.detached(priority: .utility) { try AppLanguageInventory.read(app) }

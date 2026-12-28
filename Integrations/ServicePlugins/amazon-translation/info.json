@@ -1,0 +1,113 @@
+{
+  "identifier": "io.github.naveway.amazon.translation",
+  "version": "1.0.1",
+  "name": "Amazon Translate",
+  "category": "translate",
+  "author": "Naveway contributors",
+  "homepage": "https://docs.aws.amazon.com/translate/latest/APIReference/API_TranslateText.html",
+  "summary": "Translate with your AWS credentials in the selected region.",
+  "minBobVersion": "1.21.0",
+  "navewayHost": "translate.us-east-1.amazonaws.com",
+  "options": [
+    {
+      "identifier": "region",
+      "type": "menu",
+      "title": "AWS Region",
+      "defaultValue": "us-east-1",
+      "menuValues": [
+        {
+          "title": "us-east-1",
+          "value": "us-east-1"
+        },
+        {
+          "title": "us-east-2",
+          "value": "us-east-2"
+        },
+        {
+          "title": "us-west-1",
+          "value": "us-west-1"
+        },
+        {
+          "title": "us-west-2",
+          "value": "us-west-2"
+        },
+        {
+          "title": "ap-east-1",
+          "value": "ap-east-1"
+        },
+        {
+          "title": "ap-south-1",
+          "value": "ap-south-1"
+        },
+        {
+          "title": "ap-northeast-2",
+          "value": "ap-northeast-2"
+        },
+        {
+          "title": "ap-southeast-1",
+          "value": "ap-southeast-1"
+        },
+        {
+          "title": "ap-southeast-2",
+          "value": "ap-southeast-2"
+        },
+        {
+          "title": "ap-northeast-1",
+          "value": "ap-northeast-1"
+        },
+        {
+          "title": "ca-central-1",
+          "value": "ca-central-1"
+        },
+        {
+          "title": "eu-central-1",
+          "value": "eu-central-1"
+        },
+        {
+          "title": "eu-west-1",
+          "value": "eu-west-1"
+        },
+        {
+          "title": "eu-west-2",
+          "value": "eu-west-2"
+        },
+        {
+          "title": "eu-west-3",
+          "value": "eu-west-3"
+        },
+        {
+          "title": "eu-north-1",
+          "value": "eu-north-1"
+        },
+        {
+          "title": "us-gov-west-1",
+          "value": "us-gov-west-1"
+        }
+      ]
+    },
+    {
+      "identifier": "key",
+      "type": "text",
+      "title": "AWS Access Key ID",
+      "textConfig": {
+        "type": "secure"
+      }
+    },
+    {
+      "identifier": "secret",
+      "type": "text",
+      "title": "AWS Secret Access Key",
+      "textConfig": {
+        "type": "secure"
+      }
+    },
+    {
+      "identifier": "token",
+      "type": "text",
+      "title": "AWS Session Token (optional)",
+      "textConfig": {
+        "type": "secure"
+      }
+    }
+  ]
+}

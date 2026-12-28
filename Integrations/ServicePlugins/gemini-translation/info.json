@@ -1,6 +1,6 @@
 {
   "identifier": "io.github.naveway.gemini.translation",
-  "version": "1.0.0",
+  "version": "1.0.4",
   "name": "Google Gemini",
   "category": "translate",
   "author": "Naveway contributors",
@@ -8,6 +8,7 @@
   "summary": "Translate with your Google Gemini account and selected model.",
   "minBobVersion": "1.21.0",
   "navewayHost": "generativelanguage.googleapis.com",
+  "navewayGeneration": "gemini",
   "options": [
     {
       "identifier": "key",
@@ -24,6 +25,110 @@
       "textConfig": {
         "type": "visible"
       }
-    }
+    },
+    {
+      "identifier": "thinkingMode",
+      "type": "menu",
+      "title": "Thinking Mode",
+      "defaultValue": "default",
+      "menuValues": [
+        {
+          "title": "Provider Default",
+          "value": "default"
+        },
+        {
+          "title": "Minimal",
+          "value": "minimal"
+        },
+        {
+          "title": "Low",
+          "value": "low"
+        },
+        {
+          "title": "Medium",
+          "value": "medium"
+        },
+        {
+          "title": "High",
+          "value": "high"
+        },
+        {
+          "title": "Thinking (1,024 tokens)",
+          "value": "budget1024"
+        },
+        {
+          "title": "Disable Thinking",
+          "value": "disabled"
+        }
+      ],
+      "navewayMenuByModel": [
+        {
+          "models": [
+            "gemini-3.6-flash",
+            "gemini-3.5-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3-flash-preview"
+          ],
+          "values": [
+            "minimal",
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "models": [
+            "gemini-3.1-pro-preview"
+          ],
+          "values": [
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        {
+          "models": [
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite"
+          ],
+          "values": [
+            "budget1024",
+            "disabled"
+          ]
+        },
+        {
+          "models": [
+            "gemini-2.5-pro"
+          ],
+          "values": [
+            "budget1024"
+          ]
+        }
+      ]
+    },
+    {
+      "identifier": "responseMode",
+      "type": "menu",
+      "title": "Response Delivery",
+      "defaultValue": "complete",
+      "menuValues": [
+        {
+          "title": "Complete Response",
+          "value": "complete"
+        },
+        {
+          "title": "Stream Response",
+          "value": "stream"
+        }
+      ]
+    },
+    {"identifier": "promptMode", "type": "menu", "title": "Prompt Mode", "defaultValue": "translation", "menuValues": [
+      {"title": "Default Translation", "value": "translation"}, {"title": "Custom Prompt", "value": "custom"}
+    ]},
+    {"identifier": "rolePrompt", "type": "text", "title": "Role Instructions", "textConfig": {"type": "visible"}},
+    {"identifier": "userPrompt", "type": "text", "title": "User Instructions", "textConfig": {"type": "visible"}},
+    {"identifier": "maxOutputTokens", "type": "text", "title": "Maximum Output Tokens", "textConfig": {"type": "visible"}},
+    {"identifier": "temperature", "type": "text", "title": "Temperature", "textConfig": {"type": "visible"}}
   ]
 }

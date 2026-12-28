@@ -17,86 +17,181 @@ enum ChatMediaSource: String, CaseIterable, Identifiable, Sendable {
         guard let bundleID else { return nil }
         let home = FileManager.default.homeDirectoryForCurrentUser
         let directory = home.appendingPathComponent("Library/Containers").appendingPathComponent(bundleID)
-            .appendingPathComponent("Data/Library/Application Support")
+            .appendingPathComponent(self == .work ? "Data/Documents/Profiles" : "Data/Library/Application Support")
         return FileManager.default.fileExists(atPath: directory.path) ? directory : nil
+    }
+}
+
+// The data fork is written once and read twice for verification. Sample on the UI clock
+// so large transfers do not queue a main-thread update for every block.
+struct MediaMigrationActivity: View {
+    let progress: Progress
+    let file: MigrationMediaFile
+    let index: Int
+    let count: Int
+    let copying: Bool
+
+    init(_ file: MigrationMediaFile, index: Int, count: Int, copying: Bool) {
+        self.file = file
+        self.index = index
+        self.count = count
+        self.copying = copying
+        let passes: Int64 = copying ? 3 : 2
+        let bytes = file.stamp.bytes
+        progress = Progress(totalUnitCount: bytes > 0 && bytes <= Int64.max / passes ? bytes * passes : -1)
+    }
+
+    var writing: Bool { copying && progress.completedUnitCount < file.stamp.bytes }
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.15)) { _ in
+            HStack(spacing: 10) {
+                Group {
+                    if writing { Text("Copying \(index) of \(count) · \(file.id)") }
+                    else { Text("Rechecking \(index) of \(count) · \(file.id)") }
+                }
+                .lineLimit(1).truncationMode(.middle).help(file.id)
+                Spacer(minLength: 0)
+                if progress.isIndeterminate || progress.isFinished {
+                    ProgressView().controlSize(.small)
+                } else {
+                    let fraction = progress.fractionCompleted
+                    ProgressView(value: fraction).frame(width: 100)
+                    Text(fraction, format: .percent.precision(.fractionLength(0)).rounded(rule: .down))
+                        .monospacedDigit()
+                }
+            }
+        }
     }
 }
 
 @MainActor
 struct MediaMigrationWorkspace: View {
+    private enum Operation { case copy, verify, trash }
+
+    @Environment(\.locale) private var locale
+    @Environment(\.dismiss) private var dismiss
+    @Binding var trashReceipts: [TrashRecovery.Receipt]
+    var chooseFolder: @MainActor (ChatMediaSource, URL?, Bool) -> URL? = MediaMigrationWorkspace.pickFolder
+    let onChange: () -> Void
     @ViewState private var app = ChatMediaSource.wechat
-    @ViewState private var discovered: [ChatMediaChoice] = []
-    @ViewState private var discoveryTask: Task<Void, Never>?
+    @ViewState private var discovery: ChatMediaDiscovery?
+    @ViewState private var showingAccounts = false
     @ViewState private var scopedChoice: ChatMediaChoice?
     @ViewState private var source: URL?
     @ViewState private var destination: URL?
     @ViewState private var includeData = false
+    @ViewState private var folderAge = ChatMediaFolderAge.all
     @ViewState private var plan: MediaMigrationPlan?
     @ViewState private var selection: Set<String> = []
     @ViewState private var receipts: [String: MediaCopyReceipt] = [:]
     @ViewState private var removed: Set<String> = []
+    @ViewState private var removedOriginals: [TrashRecovery.Receipt.ID: String] = [:]
     @ViewState private var issues: [String: String] = [:]
     @ViewState private var trashReview: [MigrationMediaFile] = []
     @ViewState private var showingTrashReview = false
     @ViewState private var work: Task<Void, Never>?
-    @ViewState private var status = ""
+    @ViewState private var activity: MediaMigrationActivity?
+    @ViewState private var status: LocalizedStringKey?
     @ViewState private var availableBytes: Int64?
 
     private func size(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        bytes.formatted(.byteCount(style: .file, spellsOutZero: false).locale(locale))
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Chat Media Migration").font(.title2.bold())
+            HStack {
+                Text("Chat Media Migration").font(.title2.bold())
+                Spacer()
+                if let work {
+                    Button("Cancel operation") { work.cancel() }.keyboardShortcut(.cancelAction)
+                } else {
+                    Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+                }
+            }
             Text("Choose one account’s media folder and a separate destination. Files keep their relative paths. Moving originals may make old attachments unavailable in the chat app.")
                 .foregroundStyle(.secondary)
             controls.disabled(work != nil)
-            if let plan {
-                HStack {
-                    Text("\(plan.files.count) media files · \(size(plan.bytes))")
+            if let preview = plan {
+                let plan = preview.filtered(by: folderAge)
+                if scopedChoice != nil {
+                    Picker("Folder created", selection: $folderAge) {
+                        ForEach(ChatMediaFolderAge.allCases) { Text(LocalizedStringKey($0.rawValue)).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(work != nil)
+                    .onChange(of: folderAge) { _, _ in selection = []; status = nil }
+                    .help("Use the creation date of each media folder. Switch to Any time to include folders with unknown dates.")
+                }
+                WrappingControls {
+                    if plan.files.count == 1 { Text("1 media file · \(size(plan.bytes))") }
+                    else { Text("\(plan.files.count) media files · \(size(plan.bytes))") }
                     if let availableBytes { Text("\(size(availableBytes)) available at destination").foregroundStyle(.secondary) }
                 }
                 if !plan.unreadable.isEmpty {
-                    DisclosureGroup("\(plan.unreadable.count) paths could not be read") {
+                    let unreadable: LocalizedStringKey = plan.unreadable.count == 1
+                        ? "1 path could not be read" : "\(plan.unreadable.count) paths could not be read"
+                    DisclosureGroup(unreadable) {
                         ScrollView { Text(plan.unreadable.joined(separator: "\n")).textSelection(.enabled) }.frame(maxHeight: 80)
                     }
                 }
-                fileList(plan)
+                fileList(plan).frame(minHeight: 100)
                 actions(plan)
-            } else { Spacer() }
-            if !status.isEmpty { Text(status).foregroundStyle(.secondary).textSelection(.enabled) }
-            if let work { Button("Cancel operation") { work.cancel() } }
+            } else {
+                if let discovery, discovery.choices.isEmpty, let folder = discovery.firstUnreadable {
+                    StorageAccessNotice(folder: folder, excluded: discovery.unreadable, showsPathCount: true)
+                }
+                Spacer()
+            }
+            if !trashReceipts.isEmpty {
+                TrashRecoveryButton(receipts: $trashReceipts) { restored in
+                    for id in restored {
+                        if let file = removedOriginals.removeValue(forKey: id) { removed.remove(file) }
+                    }
+                    status = restored.count == 1 ? "Restored 1 item from Trash." : "Restored \(restored.count) items from Trash."
+                    onChange()
+                }
+                .disabled(work != nil)
+            }
+            if let activity { activity }
+            else if let status { Text(status).foregroundStyle(.secondary).textSelection(.enabled) }
         }
         .padding(20)
-        .frame(minWidth: 550, minHeight: 420)
-        .onDisappear { work?.cancel(); discoveryTask?.cancel(); discoveryTask = nil }
-        .sheet(isPresented: $showingTrashReview) { trashConfirmation }
+        .frame(minWidth: 550, minHeight: 540)
+        .interactiveDismissDisabled(work != nil)
+        .onDisappear { work?.cancel() }
+        .navewaySheet(isPresented: $showingAccounts) {
+            if let discovery {
+                ChatMediaAccountPicker(discovery: discovery) { choice in
+                    chooseSource(choice.account, choice: choice)
+                }
+            }
+        }
+        .navewaySheet(isPresented: $showingTrashReview) { trashConfirmation }
     }
 
     private var controls: some View {
         VStack(alignment: .leading, spacing: 8) {
             Picker("Source app", selection: $app) {
-                ForEach(ChatMediaSource.allCases) { Text($0.rawValue).tag($0) }
+                ForEach(ChatMediaSource.allCases) { Text(LocalizedStringKey($0.rawValue)).tag($0) }
             }
-            .fixedSize()
+            .pickerStyle(.segmented)
             .onChange(of: app) { _, _ in
-                discoveryTask?.cancel(); discoveryTask = nil; discovered = []; scopedChoice = nil; source = nil; resetPreview()
+                discovery = nil
+                chooseSource(nil)
             }
             if app != .custom {
-                HStack {
-                    Button("Discover Account Folders…") { discover() }.disabled(discoveryTask != nil)
-                    if discoveryTask != nil { ProgressView().controlSize(.small) }
-                    if !discovered.isEmpty {
-                        Menu("Select Account and Category") {
-                            ForEach(discovered) { choice in
-                                Button(choice.account.pathComponents.suffix(2).joined(separator: "/") + " · " + choice.category.rawValue) {
-                                    scopedChoice = choice; source = choice.account; resetPreview()
-                                }
-                            }
-                        }
+                WrappingControls {
+                    Button("Discover Account Folders…") { discover() }
+                    if let discovery, !discovery.choices.isEmpty {
+                        Button("Select Account and Category") { showingAccounts = true }
                     }
-                    if let scopedChoice { Text(scopedChoice.category.rawValue).foregroundStyle(.secondary) }
+                    if let scopedChoice { Text(LocalizedStringKey(scopedChoice.category.rawValue)).foregroundStyle(.secondary) }
+                }
+                if scopedChoice?.shared == true {
+                    Label("The shared QQ cache may include files from multiple accounts. Review each file.", systemImage: "person.2")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
             folderRow("Choose source…", url: source, isSource: true)
@@ -109,36 +204,61 @@ struct MediaMigrationWorkspace: View {
     }
 
     private func discover() {
+        guard work == nil else { return }
         let app = app, home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath()
-        discoveryTask = Task {
-            let job = Task.detached(priority: .utility) { try ChatMediaDiscovery.discover(app, home: home) }
+        discovery = nil
+        if scopedChoice != nil { chooseSource(nil) }
+        status = "Looking for chat media folders…"
+        work = Task {
+            defer { work = nil }
             do {
-                let result = try await withTaskCancellationHandler { try await job.value } onCancel: { job.cancel() }
+                let result = try await background { try ChatMediaDiscovery.discover(app, home: home) }
                 try Task.checkCancellation()
-                discovered = result.choices
-                if result.truncated || result.unreadable > 0 { status = "Discovery was partial. You can choose another account folder manually." }
-                else if result.choices.isEmpty { status = "No supported account layout was found. Choose an account folder manually." }
-                else { status = "Choose the account and category to preview." }
-            } catch { if !Task.isCancelled { status = error.localizedDescription } }
-            if !Task.isCancelled { discoveryTask = nil }
+                discovery = result
+                if !result.choices.isEmpty {
+                    showingAccounts = true
+                    status = "Choose the account and category to preview."
+                } else if result.truncated {
+                    status = "Discovery was partial. You can choose another account folder manually."
+                } else if result.unreadable == 0 {
+                    status = "No supported account layout was found. Choose an account folder manually."
+                } else {
+                    status = nil
+                }
+            } catch { status = error is CancellationError ? "Cancelled." : LocalizedStringKey(error.localizedDescription) }
         }
     }
 
-    private func folderRow(_ label: String, url: URL?, isSource: Bool) -> some View {
+    private func chooseSource(_ folder: URL?, choice: ChatMediaChoice? = nil) {
+        scopedChoice = choice
+        source = folder
+        includeData = false
+        resetPreview()
+    }
+
+    private static func pickFolder(_ app: ChatMediaSource, current: URL?, isSource: Bool) -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = !isSource
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = current ?? (isSource ? app.suggestedFolder : nil)
+        let message = isSource ? "Choose a media or profile directory for this account." : "Choose where the verified copies will be stored."
+        panel.message = NavewayPreferences.shared.text(message)
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    private func folderRow(_ label: LocalizedStringKey, url: URL?, isSource: Bool) -> some View {
         HStack {
             Button(label) {
-                let panel = NSOpenPanel()
-                panel.canChooseFiles = false
-                panel.canChooseDirectories = true
-                panel.canCreateDirectories = !isSource
-                panel.allowsMultipleSelection = false
-                panel.directoryURL = url ?? (isSource ? app.suggestedFolder : nil)
-                panel.message = isSource ? "Choose a media or profile directory for this account." : "Choose where the verified copies will be stored."
-                guard panel.runModal() == .OK, let chosen = panel.url else { return }
-                if isSource { scopedChoice = nil; source = chosen } else { destination = chosen }
-                resetPreview()
+                guard let chosen = chooseFolder(app, url, isSource) else { return }
+                if isSource { discovery = nil; chooseSource(chosen) }
+                else { destination = chosen; resetPreview() }
             }
-            Text(url?.path ?? "No folder selected").font(.caption).lineLimit(2).textSelection(.enabled)
+            Group {
+                if let url { Text(verbatim: url.path).truncationMode(.middle).help(url.path) }
+                else { Text("No folder selected") }
+            }.font(.caption).lineLimit(2).textSelection(.enabled)
         }
     }
 
@@ -153,8 +273,21 @@ struct MediaMigrationWorkspace: View {
                 Spacer()
                 VStack(alignment: .trailing, spacing: 3) {
                     Text(size(file.stamp.bytes)).monospacedDigit()
-                    if removed.contains(file.id) { Text("Original in Trash") }
-                    else if let issue = issues[file.id] { Text(issue).foregroundStyle(.red).textSelection(.enabled) }
+                    if scopedChoice != nil {
+                        if let created = file.folderCreated {
+                            let date = created.formatted(.dateTime.year().month().day().locale(locale))
+                            Text("Folder created \(date)").foregroundStyle(.secondary)
+                        } else {
+                            Text("Folder date unavailable").foregroundStyle(.secondary)
+                        }
+                    }
+                    if removed.contains(file.id) {
+                        Text("Original in Trash")
+                        if !removedOriginals.values.contains(file.id) {
+                            Text("You can restore these items from Trash in Finder.")
+                        }
+                    }
+                    else if let issue = issues[file.id] { Text(LocalizedStringKey(issue)).foregroundStyle(.red).textSelection(.enabled) }
                     else if receipts[file.id] != nil { Label("SHA-256 verified", systemImage: "checkmark.circle") }
                 }.font(.caption)
             }
@@ -164,19 +297,27 @@ struct MediaMigrationWorkspace: View {
 
     private func actions(_ plan: MediaMigrationPlan) -> some View {
         let selected = plan.files.filter { selection.contains($0.id) && !removed.contains($0.id) }
-        let uncopied = selected.filter { receipts[$0.id] == nil }
+        let unverified = selected.filter { receipts[$0.id] == nil }
         let verified = selected.filter { receipts[$0.id] != nil }
         return VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            WrappingControls {
                 Menu("Select files") {
-                    Button("All uncopied") { selection = Set(plan.files.filter { receipts[$0.id] == nil }.map(\.id)) }
-                    Button("All verified originals") { selection = Set(receipts.keys).subtracting(removed) }
+                    Button("All unverified files") {
+                        selection = plan.selectableIDs(verified: false, receipts: receipts, removed: removed)
+                    }
+                    Button("All verified originals") {
+                        selection = plan.selectableIDs(verified: true, receipts: receipts, removed: removed)
+                    }
                     Button("Clear selection") { selection = [] }
                 }.fixedSize()
                 Text("\(selected.count) selected · \(size(selected.reduce(0) { $0 + $1.stamp.bytes }))")
             }
-            HStack {
-                Button("Copy and verify (\(uncopied.count))") { run(uncopied, in: plan, trash: false) }.disabled(uncopied.isEmpty)
+            WrappingControls {
+                Button("Copy and verify (\(unverified.count))") { run(unverified, in: plan, action: .copy) }
+                    .disabled(unverified.isEmpty)
+                Button("Verify Existing Copies") { run(unverified, in: plan, action: .verify) }
+                    .disabled(unverified.isEmpty)
+                    .help("Compare files at matching relative paths without writing to either folder.")
                 Button("Review originals for Trash…") {
                     trashReview = verified
                     showingTrashReview = true
@@ -187,18 +328,25 @@ struct MediaMigrationWorkspace: View {
 
     private var trashConfirmation: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Move \(trashReview.count) originals to Trash?").font(.headline)
+            Group {
+                if trashReview.count == 1 { Text("Move this original to Trash?") }
+                else { Text("Move \(trashReview.count) originals to Trash?") }
+            }.font(.headline)
             Text("Quit the chat app first. Naveway will recheck both files before moving each original. Verified copies stay at the destination.")
+            Text("Verification compares the file contents and resource forks. Check any tags and other metadata you need to keep.")
+                .font(.callout).foregroundStyle(.secondary)
             if let plan {
                 Text("From \(plan.source.path)\nCopies at \(plan.destination.path)").font(.callout).textSelection(.enabled)
             }
-            List(trashReview) { Text($0.id).textSelection(.enabled) }
+            List(trashReview) { file in
+                LabeledContent { Text(size(file.stamp.bytes)) } label: { Text(file.id).textSelection(.enabled) }
+            }.frame(minHeight: 96)
             HStack {
                 Button("Cancel") { showingTrashReview = false }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("Move listed originals to Trash", role: .destructive) {
                     showingTrashReview = false
-                    if let plan { run(trashReview, in: plan, trash: true) }
+                    if let plan { run(trashReview, in: plan, action: .trash) }
                 }
             }
         }
@@ -207,63 +355,173 @@ struct MediaMigrationWorkspace: View {
     }
 
     private func resetPreview() {
-        plan = nil; selection = []; receipts = [:]; removed = []; issues = [:]
-        availableBytes = nil; status = ""
+        plan = nil; folderAge = .all; selection = []; receipts = [:]; removed = []; issues = [:]
+        removedOriginals = [:]
+        availableBytes = nil; status = nil
     }
 
     private func preview() {
         guard let source, let destination, work == nil else { return }
         let includeData = includeData
-        status = "Reading media file names and sizes…"
+        let previous = plan
+        let previousReceipts = receipts
+        status = receipts.isEmpty ? "Reading media file names and sizes…" : "Checking previous copies and refreshing the preview…"
         let choice = scopedChoice
         work = Task {
             defer { work = nil }
             do {
-                let next = try await background {
-                    try ChatMediaMigration.preview(source: source, destination: destination, includeChatData: includeData, choice: choice)
+                let (next, retained) = try await background {
+                    let next = try ChatMediaMigration.preview(source: source, destination: destination,
+                                                              includeChatData: includeData, choice: choice)
+                    return (next, try ChatMediaMigration.retainedReceipts(previousReceipts, from: previous, in: next))
                 }
-                let current = Dictionary(uniqueKeysWithValues: next.files.map { ($0.id, $0.stamp) })
-                let previous = Dictionary(uniqueKeysWithValues: (plan?.files ?? []).map { ($0.id, $0.stamp) })
-                if plan?.sourceIdentity == next.sourceIdentity, plan?.destinationIdentity == next.destinationIdentity {
-                    receipts = receipts.filter { current[$0.key] != nil && current[$0.key] == previous[$0.key] }
-                } else { receipts = [:] }
-                removed = []; selection = []; issues = [:]; plan = next
+                try Task.checkCancellation()
+                let noLongerVerified = next.files.filter { previousReceipts[$0.id] != nil && retained[$0.id] == nil }
+                receipts = retained
+                removed = []; selection = []; plan = next
+                issues = Dictionary(uniqueKeysWithValues: noLongerVerified.map { ($0.id, "Previous copy could not be verified.") })
+                removedOriginals = [:]
                 let volume = try? destination.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
                 availableBytes = volume?.volumeAvailableCapacityForImportantUsage ?? volume?.volumeAvailableCapacity.map { Int64($0) }
-                status = ""
-            } catch { status = error is CancellationError ? "Preview cancelled." : error.localizedDescription }
+                status = noLongerVerified.isEmpty ? nil : "Some copies could not be verified again. Review the originals and destination before retrying."
+            } catch is CancellationError {
+                status = "Preview cancelled."
+            } catch {
+                resetPreview()
+                status = LocalizedStringKey(error.localizedDescription)
+            }
         }
     }
 
-    private func run(_ files: [MigrationMediaFile], in plan: MediaMigrationPlan, trash: Bool) {
+    private func run(_ files: [MigrationMediaFile], in plan: MediaMigrationPlan, action: Operation) {
         guard work == nil, !files.isEmpty else { return }
         work = Task {
-            defer { work = nil }
+            defer { activity = nil; work = nil }
             var completed = 0, failed = 0
             for (index, file) in files.enumerated() {
                 if Task.isCancelled { break }
-                status = "\(trash ? "Rechecking" : "Copying") \(index + 1) of \(files.count) · \(file.id)"
+                let current = MediaMigrationActivity(file, index: index + 1, count: files.count, copying: action == .copy)
+                activity = current
+                let progress = current.progress
                 do {
-                    if trash {
-                        if let bundleID = app.bundleID, !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty {
-                            throw MediaMigrationError("Quit \(app.rawValue) before moving its originals.")
+                    switch action {
+                    case .trash:
+                        let bundleID = app.bundleID
+                        let format = NavewayPreferences.shared.text("Quit %@ before moving its originals.")
+                        let quitMessage = String(format: format, app.rawValue)
+                        let requireClosed: @Sendable () throws -> Void = {
+                            if let bundleID, !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty {
+                                throw MediaMigrationError(quitMessage)
+                            }
                         }
-                        guard let receipt = receipts[file.id] else { throw MediaMigrationError("Copy and verify this file first.") }
-                        try await background { try ChatMediaMigration.trashVerifiedOriginal(file, receipt: receipt, in: plan) }
+                        try requireClosed()
+                        guard let receipt = receipts[file.id] else { throw MediaMigrationError("Verify both files again before moving the original.") }
+                        let recovery: TrashRecovery.Receipt?
+                        do {
+                            recovery = try await background {
+                                try ChatMediaMigration.trashVerifiedOriginal(file, receipt: receipt, in: plan,
+                                                                            journal: .local, progress: progress,
+                                                                            checkBeforeMove: requireClosed)
+                            }
+                        } catch {
+                            if !Task.isCancelled { receipts[file.id] = nil }
+                            throw error
+                        }
+                        if let recovery {
+                            trashReceipts.append(recovery)
+                            removedOriginals[recovery.id] = file.id
+                        }
                         removed.insert(file.id)
-                    } else {
-                        receipts[file.id] = try await background { try ChatMediaMigration.copy(file, in: plan) }
+                    case .copy:
+                        receipts[file.id] = try await background { try ChatMediaMigration.copy(file, in: plan, progress: progress) }
+                    case .verify:
+                        receipts[file.id] = try await background { try ChatMediaMigration.verifyExistingCopy(file, in: plan, progress: progress) }
                     }
                     selection.remove(file.id); issues[file.id] = nil; completed += 1
                 } catch is CancellationError { break }
                 catch { issues[file.id] = error.localizedDescription; failed += 1 }
             }
-            status = "\(Task.isCancelled ? "Cancelled. " : "")\(completed) \(trash ? "originals moved to Trash" : "copies verified"). \(failed) failed."
+            let outcome: LocalizedStringKey
+            if action == .trash {
+                outcome = completed == 1 ? "1 original moved to Trash. \(failed) failed."
+                    : "\(completed) originals moved to Trash. \(failed) failed."
+            } else {
+                outcome = completed == 1 ? "1 copy verified. \(failed) failed."
+                    : "\(completed) copies verified. \(failed) failed."
+            }
+            status = Task.isCancelled ? "Cancelled. \(Text(outcome))" : outcome
+            if action == .trash && completed > 0 { onChange() }
         }
     }
 
     private func background<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
         let task = Task.detached(priority: .utility, operation: operation)
         return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+}
+
+private struct ChatMediaAccountPicker: View {
+    let discovery: ChatMediaDiscovery
+    let select: (ChatMediaChoice) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @ViewState private var query = ""
+
+    private var matches: [ChatMediaChoice] {
+        let filter = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !filter.isEmpty else { return discovery.choices }
+        return discovery.choices.filter { choice in
+            let title = choice.shared ? NavewayPreferences.shared.text("Shared QQ cache") : choice.account.lastPathComponent
+            return title.localizedCaseInsensitiveContains(filter)
+                || NavewayPreferences.shared.text(choice.category.rawValue).localizedCaseInsensitiveContains(filter)
+                || choice.account.pathComponents.suffix(2).joined(separator: "/").localizedCaseInsensitiveContains(filter)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Select Account and Category").font(.headline)
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            if let folder = discovery.firstUnreadable {
+                StorageAccessNotice(folder: folder, excluded: discovery.unreadable, showsPathCount: true)
+            }
+            if discovery.truncated {
+                Text("Discovery was partial. You can choose another account folder manually.").foregroundStyle(.secondary)
+            }
+            if discovery.choices.contains(where: \.shared) {
+                Label("The shared QQ cache may include files from multiple accounts. Review each file.", systemImage: "person.2")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            TextField("Search accounts or categories", text: $query)
+            let rows = matches
+            List(rows) { choice in
+                Button {
+                    select(choice)
+                    dismiss()
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            if choice.shared { Text("Shared QQ cache").bold() }
+                            else { Text(verbatim: choice.account.lastPathComponent).bold() }
+                            Text(verbatim: choice.account.pathComponents.suffix(2).joined(separator: "/"))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }.lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Text(LocalizedStringKey(choice.category.rawValue)).fixedSize()
+                        Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(choice.account.path)
+            }
+            .frame(minHeight: 164)
+            .overlay { if rows.isEmpty { Text("No matching accounts or categories.").foregroundStyle(.secondary) } }
+        }
+        .padding(20)
+        .frame(width: 484).frame(idealHeight: 444)
     }
 }

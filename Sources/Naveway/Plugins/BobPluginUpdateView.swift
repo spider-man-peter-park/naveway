@@ -23,7 +23,7 @@ struct BobPluginUpdateView: View {
                     if !grants.isEmpty {
                         Menu("Update-only hosts") {
                             ForEach(grants,id:\.self) { host in
-                                Button("Revoke " + host) {
+                                Button("Revoke \(host)") {
                                     guard let url = URL(string:"https://" + host) else { return }
                                     Task {
                                         do {
@@ -38,27 +38,32 @@ struct BobPluginUpdateView: View {
                     }
                 }
                 if let needed, let host = needed.url.host {
-                    Text("The update needs access to " + host + ".").font(.callout)
-                    Button("Allow " + host + " for Updates") {
+                    Text("The update needs access to \(host).").font(.callout)
+                    Button("Allow \(host) for Updates") {
                         perform(operation,grant:needed.url)
                     }.disabled(task != nil)
                 }
                 if let offer {
                     Text(service.package.info.version + " → " + offer.release.version).font(.subheadline.bold())
                     Text(offer.release.desc).textSelection(.enabled)
-                    Text("Feed " + offer.feed.absoluteString).font(.caption).textSelection(.enabled)
-                    Text("Package " + offer.release.url.absoluteString).font(.caption).textSelection(.enabled)
+                    Text("Feed \(offer.feed.absoluteString)").font(.caption).textSelection(.enabled)
+                    Text("Package \(offer.release.url.absoluteString)").font(.caption).textSelection(.enabled)
                     Button("Download for Review") { perform(.download) }.disabled(task != nil)
                 }
-                if !message.isEmpty { Text(message).font(.callout).foregroundStyle(.secondary) }
+                if !message.isEmpty { Text(BobServiceMessage(message).label).font(.callout).foregroundStyle(.secondary) }
             }
             .task { grants=service.updateHosts ?? [] }
-            .sheet(item:$review) { update in
+            .navewaySheet(item: $review) { update in
                 BobUpdateReviewView(review:update) {
                     offer=nil; await didSave()
                 }
             }
             .onDisappear { task?.cancel() }
+        } else if let url = BundledServices.all.first(where: { $0.id == service.id })?.url {
+            BobBundledUpdateView(service: service, url: url) { review = $0 }
+                .navewaySheet(item: $review) { update in
+                    BobUpdateReviewView(review: update, didSave: didSave)
+                }
         }
     }
 
@@ -97,29 +102,86 @@ struct BobPluginUpdateView: View {
     }
 }
 
+struct BobBundledUpdateView: View {
+    let service: BobService
+    let url: URL
+    var executable: URL? = Bundle.main.executableURL
+    let onReview: (BobUpdateReview) -> Void
+    @ViewState private var candidate: BobUpdateReview?
+    @ViewState private var task: Task<Void, Never>?
+    @ViewState private var message = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let candidate {
+                Text("Naveway includes an update for this service.").font(.headline)
+                HStack {
+                    Text(verbatim: service.package.info.version + " → " + candidate.package.info.version)
+                    Button("Review Included Update…") { inspect(candidate) }.disabled(task != nil)
+                    if task != nil { ProgressView().controlSize(.small) }
+                }
+            }
+            if !message.isEmpty {
+                Text(BobServiceMessage(message).label).font(.callout).foregroundStyle(.secondary)
+            }
+        }
+        .task(id: service.installationID) {
+            candidate = nil
+            message = ""
+            do {
+                let package = try await Task.detached(priority: .utility) { [url] in
+                    try BobPluginArchive.read(url)
+                }.value
+                guard !Task.isCancelled else { return }
+                candidate = BobUpdateReview.bundled(installed: service, package: package)
+            } catch {
+                if !Task.isCancelled { message = error.localizedDescription }
+            }
+        }
+        .onDisappear { task?.cancel() }
+    }
+
+    private func inspect(_ candidate: BobUpdateReview) {
+        guard task == nil else { return }
+        message = ""
+        task = Task {
+            defer { task = nil }
+            do {
+                let checked = try await BobPluginRunner.inspected(candidate.package, executable: executable)
+                guard !Task.isCancelled, let review = BobUpdateReview.bundled(installed: service, package: checked)
+                else { return }
+                onReview(review)
+            } catch {
+                if !Task.isCancelled { message = error.localizedDescription }
+            }
+        }
+    }
+}
+
 struct BobUpdateReviewView: View {
     let review: BobUpdateReview
     let didSave: () async -> Void
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var preferences = NavewayPreferences.shared
     @ViewState private var approved=false
     @ViewState private var busy=false
     @ViewState private var message=""
     var body: some View {
         VStack(alignment:.leading,spacing:12) {
-            Text("Update " + review.package.info.name).font(.title2.bold())
+            Text("Update \(review.package.serviceLabel)").font(.title2.bold())
             Text(review.installed.package.info.version + " → " + review.package.info.version)
             Text(review.source).textSelection(.enabled).foregroundStyle(.secondary)
             if !review.releaseNotes.isEmpty { ScrollView { Text(review.releaseNotes).textSelection(.enabled) }.frame(maxHeight:90) }
             if !review.installed.hosts.isEmpty {
-                Text("Runtime hosts: " + review.installed.hosts.joined(separator:", ")).font(.callout).textSelection(.enabled)
+                Text("Runtime hosts: \(review.installed.hosts.joined(separator: ", "))").font(.callout).textSelection(.enabled)
             }
             if !review.changes.isEmpty {
-                ForEach(review.changes,id:\.self) { Text($0).font(.callout) }
+                ForEach(review.changes,id:\.self) { scopeChange($0).font(.callout) }
                 Toggle("Approve these scope changes",isOn:$approved)
             }
             Text("Compatible settings and existing host grants carry forward. Changed private options need new values.")
                 .font(.caption)
-            if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
+            if !message.isEmpty { Text(BobServiceMessage(message).label).foregroundStyle(.secondary) }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.disabled(busy)
@@ -132,5 +194,14 @@ struct BobUpdateReviewView: View {
                 }.disabled(busy || (!review.changes.isEmpty && !approved)).keyboardShortcut(.defaultAction)
             }
         }.padding(20).frame(width:440)
+    }
+
+    private func scopeChange(_ change: BobUpdateReview.ScopeChange) -> Text {
+        switch change {
+        case let .privateOption(key):
+            Text("Private option changed: \(key)")
+        case let .updateSource(previous, next):
+            Text("Update source: \(previous ?? preferences.text("None")) → \(next ?? preferences.text("None"))")
+        }
     }
 }

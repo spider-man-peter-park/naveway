@@ -1,0 +1,15 @@
+{
+  "identifier": "io.github.naveway.volcengine.ocr",
+  "version": "1.0.0",
+  "name": "Volcengine OCR",
+  "category": "ocr",
+  "author": "Naveway contributors",
+  "homepage": "https://docs.volcengine.com/docs/large-model-of-image-generation/calling-method-1?lang=en",
+  "summary": "Recognize text in the selected image with automatic language detection and line positions.",
+  "minBobVersion": "1.21.0",
+  "navewayHost": "visual.volcengineapi.com",
+  "options": [
+    {"identifier": "key", "type": "text", "title": "Access Key ID", "textConfig": {"type": "secure"}},
+    {"identifier": "secret", "type": "text", "title": "Secret Access Key", "textConfig": {"type": "secure"}}
+  ]
+}

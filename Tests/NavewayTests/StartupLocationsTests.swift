@@ -55,6 +55,29 @@ struct StartupLocationsTests {
         #expect(managed.routesToSettings("local.example"))
     }
 
+    @Test func localizedRegistrationKeepsThePermissionSeparateFromTheEnabledFlag() throws {
+        let catalog = try parse("""
+            Records for UID 501 : CURRENT
+            UUID: A
+            Identifier: local.fixture
+            Type: legacy agent (0x10008)
+            Disposition: [disabled, allowed, not notified] (0x2)
+            UUID: B
+            Identifier: local.future
+            Type: future service (0x123)
+            Disposition: [enabled, disallowed, future state] (0x31)
+            """)
+        let translations = ["Legacy Background Agent": "旧版后台代理", "Allowed": "已允许", "Disabled": "已停用",
+                            "Not Notified": "未通知", "Enabled": "已启用", "Disallowed": "已禁止"]
+        func text(_ key: String) -> String { translations[key] ?? key }
+        let first = try #require(catalog.items.first { $0.id == "A" })
+        #expect(first.displayType(using: text) == "旧版后台代理 (0x10008)")
+        #expect(first.displayDisposition(using: text) == "已停用 · 已允许 · 未通知 (0x2)")
+        let future = try #require(catalog.items.first { $0.id == "B" })
+        #expect(future.displayType(using: text) == future.type)
+        #expect(future.displayDisposition(using: text) == "已启用 · 已禁止 · future state (0x31)")
+    }
+
     @Test func catalogsEveryRootButChangesOnlyUniqueCurrentUserDefinitions() throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
@@ -86,6 +109,10 @@ struct StartupLocationsTests {
         let mutable = inventory.items.filter { StartupLocations.mayChange($0, uid: getuid(), registrations: empty) }
         #expect(mutable.map(\.agent.label) == ["local.helper"])
         let agent = try #require(mutable.first?.agent)
+        let times = [timespec(tv_sec: agent.file.lastAccessSeconds - 300, tv_nsec: 0),
+                     timespec(tv_sec: agent.file.modifiedSeconds, tv_nsec: agent.file.modifiedNanoseconds)]
+        try #require(times.withUnsafeBufferPointer { utimensat(AT_FDCWD, userFile.path, $0.baseAddress, 0) } == 0)
+        #expect(InventoryItem(url: userFile)?.lastAccessSeconds != agent.file.lastAccessSeconds)
         _ = try locations.prepareChange(agent, uid: getuid(), registrations: empty)
         let managed = try parse("Records for UID 501 : ME\nUUID: ABC\nIdentifier: 7.local.helper")
         #expect(throws: CocoaError.self) { try locations.prepareChange(agent, uid: getuid(), registrations: managed) }

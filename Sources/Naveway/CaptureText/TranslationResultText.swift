@@ -1,35 +1,88 @@
 import SwiftUI
 
+struct TranslationControlRow<Controls: View>: View {
+    @ViewBuilder let controls: Controls
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack { controls }
+            VStack(alignment: .leading) { controls }
+        }
+    }
+}
+
 struct TranslationResultText: View {
     let text: String
     let format: TranslationContentFormat
     var dictionary: TranslationDictionary? = nil
+    var reasoning: String? = nil
+    var reasoningServiceID: String? = nil
+    var markdownSource: BobMarkdownSource? = nil
+    var textPointSize: CGFloat? = nil
+    var previewText: String? = nil
+    var dictionaryPreview: TranslationDictionaryPreview? = nil
+    @Environment(\.font) private var inheritedFont
+    @AppStorage(TranslationDisplayPreferences.renderMarkdownKey)
+    private var rendersMarkdown = TranslationDisplayPreferences.renderMarkdownByDefault
+    @AppStorage(ComparisonPreferences.optionsKey) private var savedServiceOptions = Data()
+    @ViewState private var localReasoningExpansion = false
     @ViewState private var showSource = false
     @ViewState private var document = false
+    @ViewState private var readingDictionary = false
+
+    private var canRender: Bool { rendersMarkdown && format == .markdown && !text.isEmpty }
+
+    private var reasoningExpansion: Binding<Bool> {
+        guard let reasoningServiceID else { return $localReasoningExpansion }
+        return Binding {
+            ComparisonPreferences(optionsData: savedServiceOptions).options(for: reasoningServiceID).reasoningExpanded == true
+        } set: { value in
+            var preferences = ComparisonPreferences(optionsData: savedServiceOptions)
+            preferences.setReasoningExpanded(value, for: reasoningServiceID)
+            savedServiceOptions = preferences.optionsData
+        }
+    }
 
     var body: some View {
+        let dictionaryOnly = dictionary?.plainText == text
         VStack(alignment: .leading, spacing: 6) {
-            if format == .markdown {
-                HStack {
+            if let reasoning {
+                DisclosureGroup("Model Reasoning", isExpanded: reasoningExpansion) {
+                    Text(verbatim: reasoning)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 4)
+                }
+            }
+            if canRender {
+                TranslationControlRow {
                     Toggle("Show Markdown Source", isOn: $showSource)
                         .toggleStyle(.checkbox)
                     Button("Open Formatted Document…") { document = true }
                 }.font(.caption)
             }
-            if format == .markdown, !showSource {
-                let lines = TranslationMarkdownPreview.lines(in: text)
+            if canRender, !showSource {
+                let lines = TranslationMarkdownPreview.lines(in: previewText ?? text)
                 ForEach(lines.indices, id: \.self) { index in
                     lineView(lines[index])
                 }
-            } else if dictionary?.plainText != text {
-                Text(text)
+            } else if !text.isEmpty, !dictionaryOnly {
+                Text(verbatim: previewText ?? text)
             }
             if let dictionary {
-                if dictionary.plainText != text { Divider() }
-                TranslationDictionaryView(entry: dictionary)
+                let summary = dictionaryPreview ?? TranslationDictionaryPreview(dictionary)
+                if !dictionaryOnly { Divider() }
+                if summary.isTruncated && dictionaryPreview == nil {
+                    Button("View Full Dictionary…") { readingDictionary = true }
+                        .navewaySheet(isPresented: $readingDictionary) { TranslationTextReader(dictionary: dictionary) }
+                }
+                TranslationDictionaryView(entry: summary.entry, textPointSize: textPointSize)
             }
         }
-        .sheet(isPresented: $document) { RichTranslationDocument(text: text) }
+        .font(textPointSize.map { .system(size: $0) } ?? inheritedFont)
+        .navewaySheet(isPresented: $document) { RichTranslationDocument(text: text, markdownSource: markdownSource) }
+        .onChange(of: canRender) { _, available in
+            if !available { document = false }
+        }
         .textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -40,11 +93,26 @@ struct TranslationResultText: View {
         case .blank:
             Color.clear.frame(height: 6).accessibilityHidden(true)
         case .heading(let level, let title):
-            Text(TranslationMarkdownPreview.inline(title)).font(level == 1 ? .title2.bold() : .headline)
-        case .code(let code):
-            Text(code).font(.system(.body, design: .monospaced))
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 6).background(.quaternary)
+            Text(TranslationMarkdownPreview.inline(title))
+                .font(textPointSize.map { .system(size: level == 1 ? $0 * 1.4 : $0, weight: .semibold) }
+                      ?? (level == 1 ? .title2.bold() : .headline))
+        case .code(let block):
+            TranslationCodeBlockView(block: block, pointSize: textPointSize)
+        case .separator:
+            Divider().padding(.vertical, 3)
+        case .quote(let depth, let text):
+            HStack(spacing: 5) {
+                ForEach(0..<min(4, depth), id: \.self) { _ in
+                    RoundedRectangle(cornerRadius: 1.5).fill(.secondary.opacity(0.4))
+                        .frame(width: 3).accessibilityHidden(true)
+                }
+                Text(TranslationMarkdownPreview.inline(text))
+                    .padding(.leading, 3).padding(.vertical, 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityElement(children: .combine)
+            .accessibilityHint("Block Quote")
         case .text(let value):
             Text(TranslationMarkdownPreview.inline(value))
         case .table(let table):
@@ -58,7 +126,7 @@ struct TranslationResultText: View {
                 GridRow {
                     ForEach(table.headers.indices, id: \.self) { column in
                         tableCell(table.headers[column], alignment: table.alignments[column])
-                            .font(.headline)
+                            .font(textPointSize.map { .system(size: $0, weight: .semibold) } ?? .headline)
                             .accessibilityAddTraits(.isHeader)
                             .background(.quaternary)
                     }
@@ -98,13 +166,59 @@ struct TranslationResultText: View {
     }
 }
 
+struct TranslationCodeBlockView: View {
+    let block: TranslationMarkdownPreview.CodeBlock
+    let pointSize: CGFloat?
+    var pasteboard: NSPasteboard?
+    @ViewState private var copied: Bool?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                if block.language.isEmpty { Text("Code Block") }
+                else { Text(verbatim: block.language).lineLimit(1).truncationMode(.tail) }
+                Spacer(minLength: 4)
+                if block.canCopy {
+                    Button {
+                        copied = block.copy(to: pasteboard ?? .general)
+                    } label: {
+                        Label(LocalizedStringKey(copied == true ? "Code Copied" : "Copy Code"),
+                              systemImage: copied == true ? "checkmark" : "doc.on.doc")
+                    }.buttonStyle(.borderless).fixedSize()
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            if copied == false { Text("Could not copy the code.").font(.caption) }
+            Text(verbatim: block.text)
+                .font(pointSize.map { .system(size: $0, design: .monospaced) } ?? .system(.body, design: .monospaced))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+        .onChange(of: block) { _, _ in copied = nil }
+    }
+}
+
 enum TranslationMarkdownPreview {
     enum Line: Equatable {
         case blank
         case heading(Int, String)
-        case code(String)
+        case code(CodeBlock)
+        case separator
+        case quote(Int, String)
         case text(String)
         case table(PipeTable)
+    }
+
+    struct CodeBlock: Equatable {
+        let language: String
+        let text: String
+        let complete: Bool
+        var canCopy: Bool { complete && !text.isEmpty }
+
+        @MainActor func copy(to pasteboard: NSPasteboard) -> Bool {
+            guard canCopy else { return false }
+            return copyToClipboard(text, to: pasteboard)
+        }
     }
 
     struct PipeTable: Equatable {
@@ -121,25 +235,45 @@ enum TranslationMarkdownPreview {
         // One preview row per source newline keeps soft breaks visible.
         let rows = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
             .components(separatedBy: "\n")
-        var fence: String?
         var lines: [Line] = []
         var index = 0
         while index < rows.count {
             let row = rows[index]
             index += 1
             let trimmed = row.trimmingCharacters(in: .whitespaces)
-            if let open = fence {
-                if trimmed.hasPrefix(open), trimmed.dropFirst(open.count).allSatisfy({ $0 == open.first || $0.isWhitespace }) {
-                    fence = nil
+            if let marker = trimmed.first, marker == "`" || marker == "~" {
+                let fence = trimmed.prefix(while: { $0 == marker })
+                let info = trimmed.dropFirst(fence.count)
+                if fence.count >= 3, marker != "`" || !info.contains("`") {
+                    let language = info.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
+                    let start = index
+                    while index < rows.count {
+                        let candidate = rows[index].trimmingCharacters(in: .whitespaces)
+                        if candidate.hasPrefix(fence), candidate.allSatisfy({ $0 == marker }) { break }
+                        index += 1
+                    }
+                    let code = rows[start..<index].joined(separator: "\n")
+                    let complete = index < rows.count
+                    lines.append(.code(CodeBlock(language: language, text: code, complete: complete)))
+                    if complete { index += 1 }
                     continue
                 }
-                lines.append(.code(row))
+            }
+            if trimmed.hasPrefix(">") {
+                var tail = trimmed[...]
+                var depth = 0
+                while tail.first == ">" {
+                    depth += 1
+                    tail = tail.dropFirst()
+                    if tail.first == " " { tail = tail.dropFirst() }
+                }
+                lines.append(.quote(depth, String(tail)))
                 continue
             }
-            if let marker = trimmed.first, marker == "`" || marker == "~" {
-                let prefix = trimmed.prefix(while: { $0 == marker })
-                if prefix.count >= 3 {
-                    fence = String(prefix)
+            if let marker = trimmed.first, "-*_".contains(marker) {
+                let run = trimmed.filter { !$0.isWhitespace }
+                if run.count >= 3, run.allSatisfy({ $0 == marker }) {
+                    lines.append(.separator)
                     continue
                 }
             }
@@ -244,6 +378,12 @@ enum TranslationMarkdownPreview {
         // Markdown images become text links. The preview never resolves or fetches image URLs.
         let inlineText = text.replacingOccurrences(of: "![", with: " [")
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: inlineText, options: options)) ?? AttributedString(text)
+        var result = (try? AttributedString(markdown: inlineText, options: options)) ?? AttributedString(text)
+        let inactiveLinks = result.runs.filter { run in
+            guard let url = run.link else { return false }
+            return !["http", "https"].contains(url.scheme?.lowercased() ?? "") || url.host?.isEmpty != false
+        }.map(\.range)
+        for range in inactiveLinks { result[range].link = nil }
+        return result
     }
 }

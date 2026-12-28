@@ -1,0 +1,22 @@
+{
+  "identifier": "io.github.naveway.volcengine.speech",
+  "version": "1.0.0",
+  "name": "Volcengine Speech",
+  "category": "tts",
+  "author": "Naveway contributors",
+  "homepage": "https://docs.volcengine.com/docs/doubao-voice/http-chunked-sse-unidirectional-streaming-v3?lang=en",
+  "summary": "Read text aloud with a Volcengine speech resource and a voice enabled on your account.",
+  "minBobVersion": "1.21.0",
+  "navewayHost": "openspeech.bytedance.com",
+  "options": [
+    {"identifier": "key", "type": "text", "title": "API key", "textConfig": {"type": "secure"}},
+    {"identifier": "appID", "type": "text", "title": "App ID (legacy console)", "textConfig": {"type": "secure"}},
+    {"identifier": "accessToken", "type": "text", "title": "Access Token (legacy console)", "textConfig": {"type": "secure"}},
+    {"identifier": "resource", "type": "menu", "title": "Speech Resource", "defaultValue": "seed-tts-2.0", "menuValues": [
+      {"title": "Seed TTS 2.0", "value": "seed-tts-2.0"},
+      {"title": "Seed TTS 1.0", "value": "seed-tts-1.0"},
+      {"title": "Seed TTS 1.0 (Concurrency)", "value": "seed-tts-1.0-concurr"}
+    ]},
+    {"identifier": "voice", "type": "text", "title": "Voice ID", "textConfig": {"type": "visible"}}
+  ]
+}

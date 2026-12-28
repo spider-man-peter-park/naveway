@@ -1,6 +1,6 @@
 {
   "identifier": "io.github.naveway.anthropic.translation",
-  "version": "1.0.0",
+  "version": "1.0.4",
   "name": "Anthropic Claude",
   "category": "translate",
   "author": "Naveway contributors",
@@ -8,6 +8,7 @@
   "summary": "Translate with your Anthropic Claude account and selected model.",
   "minBobVersion": "1.21.0",
   "navewayHost": "api.anthropic.com",
+  "navewayGeneration": "claude",
   "options": [
     {
       "identifier": "key",
@@ -24,6 +25,91 @@
       "textConfig": {
         "type": "visible"
       }
-    }
+    },
+    {
+      "identifier": "thinkingMode",
+      "type": "menu",
+      "title": "Thinking Mode",
+      "defaultValue": "default",
+      "menuValues": [
+        {
+          "title": "Provider Default",
+          "value": "default"
+        },
+        {
+          "title": "Adaptive",
+          "value": "adaptive"
+        },
+        {
+          "title": "Disable Thinking",
+          "value": "disabled"
+        },
+        {
+          "title": "Thinking (1,024 tokens)",
+          "value": "budget1024"
+        }
+      ],
+      "navewayMenuByModel": [
+        {
+          "models": [
+            "claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6"
+          ],
+          "values": [
+            "adaptive",
+            "disabled"
+          ]
+        },
+        {
+          "models": [
+            "claude-opus-5",
+            "claude-sonnet-5-5",
+            "claude-opus-5-5"
+          ],
+          "values": [
+            "adaptive"
+          ]
+        },
+        {
+          "models": [
+            "claude-opus-4-5",
+            "claude-sonnet-4-5",
+            "claude-haiku-4-5",
+            "claude-opus-4-5-20251101",
+            "claude-sonnet-4-5-20250929",
+            "claude-haiku-4-5-20251001"
+          ],
+          "values": [
+            "budget1024",
+            "disabled"
+          ]
+        }
+      ]
+    },
+    {
+      "identifier": "responseMode",
+      "type": "menu",
+      "title": "Response Delivery",
+      "defaultValue": "complete",
+      "menuValues": [
+        {
+          "title": "Complete Response",
+          "value": "complete"
+        },
+        {
+          "title": "Stream Response",
+          "value": "stream"
+        }
+      ]
+    },
+    {"identifier": "promptMode", "type": "menu", "title": "Prompt Mode", "defaultValue": "translation", "menuValues": [
+      {"title": "Default Translation", "value": "translation"}, {"title": "Custom Prompt", "value": "custom"}
+    ]},
+    {"identifier": "rolePrompt", "type": "text", "title": "Role Instructions", "textConfig": {"type": "visible"}},
+    {"identifier": "userPrompt", "type": "text", "title": "User Instructions", "textConfig": {"type": "visible"}},
+    {"identifier": "maxOutputTokens", "type": "text", "title": "Maximum Output Tokens", "textConfig": {"type": "visible"}},
+    {"identifier": "temperature", "type": "text", "title": "Temperature", "textConfig": {"type": "visible"}}
   ]
 }

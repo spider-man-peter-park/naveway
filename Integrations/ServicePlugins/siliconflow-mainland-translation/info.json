@@ -1,0 +1,86 @@
+{
+  "identifier": "io.github.naveway.siliconflow.mainland.translation",
+  "version": "1.0.5",
+  "name": "SiliconFlow (Mainland China)",
+  "category": "translate",
+  "author": "Naveway contributors",
+  "homepage": "https://docs.siliconflow.cn/docs/api/chat-completions-post",
+  "summary": "Translate with your Mainland China SiliconFlow account and selected model.",
+  "minBobVersion": "1.21.0",
+  "navewayHost": "api.siliconflow.cn",
+  "navewayGeneration": "chat",
+  "options": [
+    {
+      "identifier": "key",
+      "type": "text",
+      "title": "API key",
+      "textConfig": {
+        "type": "secure"
+      }
+    },
+    {
+      "identifier": "model",
+      "type": "text",
+      "title": "Model ID",
+      "textConfig": {
+        "type": "visible"
+      }
+    },
+    {
+      "identifier": "thinkingMode",
+      "type": "menu",
+      "title": "Thinking Mode",
+      "defaultValue": "default",
+      "menuValues": [
+        {
+          "title": "Provider Default",
+          "value": "default"
+        },
+        {
+          "title": "Enable Thinking",
+          "value": "enabled"
+        },
+        {
+          "title": "Disable Thinking",
+          "value": "disabled"
+        }
+      ],
+      "navewayMenuByModel": [
+        {
+          "models": [
+            "Pro/deepseek-ai/DeepSeek-V3.2",
+            "deepseek-ai/DeepSeek-V4-Flash",
+            "Pro/zai-org/GLM-5.2"
+          ],
+          "values": [
+            "enabled",
+            "disabled"
+          ]
+        }
+      ]
+    },
+    {
+      "identifier": "responseMode",
+      "type": "menu",
+      "title": "Response Delivery",
+      "defaultValue": "complete",
+      "menuValues": [
+        {
+          "title": "Complete Response",
+          "value": "complete"
+        },
+        {
+          "title": "Stream Response",
+          "value": "stream"
+        }
+      ]
+    },
+    {"identifier": "promptMode", "type": "menu", "title": "Prompt Mode", "defaultValue": "translation", "menuValues": [
+      {"title": "Default Translation", "value": "translation"}, {"title": "Custom Prompt", "value": "custom"}
+    ]},
+    {"identifier": "rolePrompt", "type": "text", "title": "Role Instructions", "textConfig": {"type": "visible"}},
+    {"identifier": "userPrompt", "type": "text", "title": "User Instructions", "textConfig": {"type": "visible"}},
+    {"identifier": "maxOutputTokens", "type": "text", "title": "Maximum Output Tokens", "textConfig": {"type": "visible"}},
+    {"identifier": "temperature", "type": "text", "title": "Temperature", "textConfig": {"type": "visible"}}
+  ]
+}

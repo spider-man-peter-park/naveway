@@ -5,8 +5,7 @@ import SwiftUI
 
 struct PhotoLibraryWorkspace: View {
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.scenePhase) private var phase
-    @ViewState private var status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    private let permission: NavewayPermissionState
     @ViewState private var scan: PhotoLibraryScan?
     @ViewState private var running: UUID?
     @ViewState private var progress = LibraryScanProgress()
@@ -15,7 +14,10 @@ struct PhotoLibraryWorkspace: View {
     @ViewState private var reviewing: LibraryMatchGroup?
     @ViewState private var cursors: [Int64] = [0]
     @ViewState private var note: String?
-    @ViewState private var busyAuthorizing = false
+
+    init(permission: NavewayPermissionState? = nil) {
+        self.permission = permission ?? NavewayPermission.photos.state
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -24,14 +26,15 @@ struct PhotoLibraryWorkspace: View {
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            if status == .authorized || status == .limited {
-                if status == .limited { Text("Access is limited to the photos you shared with Naveway.").foregroundStyle(.secondary) }
+            NavewayPermissionNotice(state: permission)
+            if permission.access == nil { ProgressView("Checking…").controlSize(.small) }
+            if permission.access == .granted || permission.access == .limited {
                 HStack {
                     if running != nil {
                         ProgressView(value: Double(progress.examined), total: Double(max(1, progress.total))).frame(maxWidth: 180)
                         Button("Cancel Scan") { running = nil; scan = nil; groups = []; note = "Scan cancelled." }
                     } else {
-                        Button(scan == nil ? "Find Similar Photos" : "Scan Again", systemImage: "photo.stack") { begin() }
+                        Button(LocalizedStringKey(scan == nil ? "Find Similar Photos" : "Scan Again"), systemImage: "photo.stack") { begin() }
                     }
                     if progress.total > 0 {
                         Text("\(progress.examined.formatted()) of \(progress.total.formatted()) · \(progress.indexed.formatted()) compared · \(progress.skipped.formatted()) skipped")
@@ -55,7 +58,7 @@ struct PhotoLibraryWorkspace: View {
                                 Button("Review…") { reviewing = group }
                             }
                         }
-                        .sheet(item: $reviewing) { group in
+                        .navewaySheet(item: $reviewing) { group in
                             PhotoGroupReview(group: group, scan: scan) {
                                 reviewing = nil
                                 begin()
@@ -68,26 +71,8 @@ struct PhotoLibraryWorkspace: View {
                         Button("Next") { if let last = groups.last { cursors.append(last.id) } }.disabled(!hasNext)
                     }
                 }
-            } else {
-                Text("Naveway needs access to your Photos library to compare the images you choose to share.")
-                if status == .notDetermined {
-                    Button("Allow Photos Access…") {
-                        busyAuthorizing = true
-                        Task {
-                            status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-                            busyAuthorizing = false
-                        }
-                    }.disabled(busyAuthorizing)
-                } else if status == .restricted { Text("Photos access is restricted on this Mac.").foregroundStyle(.secondary) }
-                else {
-                    Button("Open Photos Privacy Settings") {
-                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Photos") {
-                            NSWorkspace.shared.open(url)
-                        }
-                    }
-                }
             }
-            if let note { Text(note).foregroundStyle(.secondary).textSelection(.enabled) }
+            if let note { Text(LocalizedStringKey(note)).foregroundStyle(.secondary).textSelection(.enabled) }
             Spacer(minLength: 0)
         }
         .padding(20)
@@ -114,26 +99,35 @@ struct PhotoLibraryWorkspace: View {
             guard let scan, running == nil, let cursor = cursors.last else { return }
             do {
                 let page = try await scan.groups(after: cursor)
-                if !Task.isCancelled { groups = page.items; hasNext = page.hasNext }
-            } catch { if !Task.isCancelled { note = error.localizedDescription } }
+                if !Task.isCancelled, self.scan === scan { groups = page.items; hasNext = page.hasNext }
+            } catch { if !Task.isCancelled, self.scan === scan { note = error.localizedDescription } }
         }
-        .onChange(of: phase) {
-            guard phase == .active else { return }
-            let updated = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-            if updated != status || updated == .limited {
-                running = nil; scan = nil; groups = []; reviewing = nil; progress = .init()
-            }
-            status = updated
+        .onChange(of: permission.access) { _, _ in resetReview() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            // The allowed selection can change without a change in authorization status.
+            if permission.access == .limited { resetReview() }
         }
+    }
+
+    private func resetReview() {
+        running = nil
+        scan = nil
+        groups = []
+        reviewing = nil
+        progress = .init()
+        hasNext = false
+        cursors = [0]
+        note = nil
     }
 
     private func begin() {
-        scan = nil; progress = .init(); cursors = [0]; groups = []; note = nil; running = UUID()
+        resetReview()
+        running = UUID()
     }
 }
 
-private func photoLabel(_ photo: LibraryPhoto) -> String {
-    let date = photo.created?.formatted(date: .abbreviated, time: .shortened) ?? "Undated"
+@MainActor private func photoLabel(_ photo: LibraryPhoto) -> String {
+    let date = photo.created?.formatted(date: .abbreviated, time: .shortened) ?? NavewayPreferences.shared.text("Undated")
     return "\(date) · \(photo.width) × \(photo.height) px"
 }
 
@@ -185,7 +179,7 @@ private struct PhotoGroupReview: View {
                     photoRow(photo)
                 }
             }
-            if let note { Text(note).foregroundStyle(.secondary).textSelection(.enabled) }
+            if let note { Text(LocalizedStringKey(note)).foregroundStyle(.secondary).textSelection(.enabled) }
             HStack {
                 Button("Previous") { cursors.removeLast() }.disabled(cursors.count == 1)
                 Text("Page \(cursors.count)").monospacedDigit()

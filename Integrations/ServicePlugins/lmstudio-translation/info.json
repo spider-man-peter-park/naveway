@@ -1,0 +1,27 @@
+{
+  "identifier": "io.github.naveway.lmstudio.translation",
+  "version": "1.0.4",
+  "name": "LM Studio",
+  "category": "translate",
+  "author": "Naveway contributors",
+  "homepage": "https://lmstudio.ai/docs/developer/openai-compat/chat-completions",
+  "summary": "Translate using the model selected on the LM Studio server on this Mac.",
+  "minBobVersion": "1.21.0",
+  "navewayHost": "127.0.0.1",
+  "navewayGeneration": "chat",
+  "options": [
+    {"identifier": "model", "type": "text", "title": "Model ID", "textConfig": {"type": "visible"}},
+    {"identifier": "port", "type": "text", "title": "Local Server Port", "defaultValue": "1234", "textConfig": {"type": "visible"}},
+    {"identifier": "key", "type": "text", "title": "Local API Token (Optional)", "textConfig": {"type": "secure"}},
+    {"identifier": "responseMode", "type": "menu", "title": "Response Delivery", "defaultValue": "complete", "menuValues": [
+      {"title": "Complete Response", "value": "complete"}, {"title": "Stream Response", "value": "stream"}
+    ]},
+    {"identifier": "promptMode", "type": "menu", "title": "Prompt Mode", "defaultValue": "translation", "menuValues": [
+      {"title": "Default Translation", "value": "translation"}, {"title": "Custom Prompt", "value": "custom"}
+    ]},
+    {"identifier": "rolePrompt", "type": "text", "title": "Role Instructions", "textConfig": {"type": "visible"}},
+    {"identifier": "userPrompt", "type": "text", "title": "User Instructions", "textConfig": {"type": "visible"}},
+    {"identifier": "maxOutputTokens", "type": "text", "title": "Maximum Output Tokens", "textConfig": {"type": "visible"}},
+    {"identifier": "temperature", "type": "text", "title": "Temperature", "textConfig": {"type": "visible"}}
+  ]
+}

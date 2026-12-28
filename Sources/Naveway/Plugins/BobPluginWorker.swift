@@ -12,14 +12,44 @@ struct BobJob: Codable {
     var from = "auto"
     var to = "en"
     var detectFrom = "en"
+    var automaticallySelectedTarget: Bool?
     var image: Data?
     var pixelWidth: Int?
     var pixelHeight: Int?
+    var wantsOCRLayout: Bool?
     var sessionOptions: [String: String] = [:]
     var store: BobPluginStore?
 
     enum CodingKeys: String, CodingKey {
-        case service, inspect, validate, text, from, to, detectFrom, image, pixelWidth, pixelHeight, sessionOptions
+        case service, inspect, validate, text, from, to, detectFrom, image, pixelWidth, pixelHeight, wantsOCRLayout, sessionOptions
+        case automaticallySelectedTarget
+    }
+}
+
+// The transport is worker metadata. Only BobJob is exposed to the JavaScript runtime.
+struct BobWorkerInput: Codable {
+    let job: BobJob
+    let proxy: TranslationServiceProxy?
+
+    init(_ job: BobJob, defaults: UserDefaults = .standard) throws {
+        self.job = job
+        if job.inspect || BobLocalModelServer.allCases.contains(where: { $0.serviceID == job.service.id }) {
+            proxy = nil
+        } else {
+            proxy = try TranslationServiceProxy.current(in: defaults)
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if container.contains(.job) {
+            job = try container.decode(BobJob.self, forKey: .job)
+            proxy = try container.decodeIfPresent(TranslationServiceProxy.self, forKey: .proxy)
+        } else {
+            // Accept original, unwrapped jobs from command-line clients.
+            job = try BobJob(from: decoder)
+            proxy = nil
+        }
     }
 }
 
@@ -42,14 +72,100 @@ struct BobReply: Codable {
     var text: String?
     var format: TranslationContentFormat?
     var dictionary: TranslationDictionary?
+    var reasoning: String?
     var audio: Data?
     var error: String?
     var sourceLanguage: String?
     var targetLanguage: String?
     var privateFiles: BobPrivateFiles?
+    var supportsOCRBounds: Bool?
+    var ocrLayout: BobOCRLayout?
+    var imageTranslation: BobImageTranslationPayload?
+}
+
+struct BobImageTranslationPayload: Codable, Sendable {
+    let sourceText: String
+    let text: String
+    let image: Data
+}
+
+struct BobOCRLayout: Codable, Sendable {
+    struct Bounds: Codable, Sendable {
+        let minX: Double
+        let minY: Double
+        let maxX: Double
+        let maxY: Double
+    }
+
+    struct Line: Codable, Sendable {
+        let text: String
+        let bounds: Bounds?
+    }
+
+    struct Paragraph: Codable, Sendable {
+        let lines: [Line]
+        let bounds: Bounds?
+    }
+
+    struct Region: Codable, Sendable {
+        let paragraphs: [Paragraph]
+        let bounds: Bounds?
+    }
+
+    let lines: [Line]?
+    let regions: [Region]?
+
+    enum TextStyle: String, CaseIterable, Sendable {
+        case lines = "Keep Original Lines"
+        case provider = "Use Service Paragraphs"
+        case local = "Reconstruct with Naveway"
+
+        init(provider: Bool, local: Bool) {
+            self = provider ? .provider : (local ? .local : .lines)
+        }
+    }
+
+    var reconstructedText: String {
+        if let lines { return Self.reconstruct(lines) }
+        return (regions ?? []).map { Self.reconstruct($0.paragraphs.flatMap(\.lines)) }
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .joined(separator: "\n\n")
+    }
+
+    private static func reconstruct(_ lines: [Line]) -> String {
+        // Preserve region order. Without complete line positions the source breaks are safer.
+        var positioned: [ImageTextRecognition.Line] = []
+        for line in lines {
+            guard let rect = line.bounds?.visionRect,
+                  !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !line.text.contains(where: \.isNewline) else {
+                return lines.map(\.text).joined(separator: "\n")
+            }
+            positioned.append(.init(text: line.text, bounds: rect))
+        }
+        return ImageTextRecognition.paragraphs(from: positioned)
+    }
+
+    var textByParagraph: String {
+        if let lines { return lines.map(\.text).joined(separator: "\n") }
+        return (regions ?? []).flatMap(\.paragraphs)
+            .map { $0.lines.map(\.text).joined(separator: "\n") }
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .joined(separator: "\n\n")
+    }
 }
 
 enum BobPluginRunner {
+    static func inspected(_ package: BobPluginPackage, executable: URL? = Bundle.main.executableURL) async throws -> BobPluginPackage {
+        let reply = try await invoke(BobJob(service: BobService(package: package), inspect: true), timeout: 8, executable: executable)
+        var inspected = package
+        if package.info.category == .ocr { inspected.supportsOCRBounds = reply.supportsOCRBounds ?? false }
+        if package.info.category == .imageTranslate {
+            inspected.imageTranslationTargets = reply.languages?.filter { $0 != "auto" }
+        }
+        return inspected
+    }
+
     static func invoke(_ job: BobJob, timeout: TimeInterval? = nil, executable: URL? = Bundle.main.executableURL,
                        onProgress: TranslationComparisonService.Progress? = nil) async throws -> BobReply {
         guard job.inspect || job.validate == true || job.service.enabled else { throw BobPluginFailure("Enable this plugin before running it.") }
@@ -60,24 +176,28 @@ enum BobPluginRunner {
             defer { try? FileManager.default.removeItem(at: folder) }
             let input = folder.appendingPathComponent("request")
             let output = folder.appendingPathComponent("response")
-            try JSONEncoder().encode(job).write(to: input)
+            try JSONEncoder().encode(BobWorkerInput(job)).write(to: input)
             guard FileManager.default.createFile(atPath: output.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
             let inputHandle = try FileHandle(forReadingFrom: input)
             let outputHandle = try FileHandle(forWritingTo: output)
             defer { try? inputHandle.close(); try? outputHandle.close() }
             try Task.checkCancellation()
             let progress = onProgress.map { _ in BobProgressFile(directory: folder) }
-            let worker = try BobChildProcess.launch(executable: executable, input: inputHandle.fileDescriptor, output: outputHandle.fileDescriptor,
-                                                    progressDirectory: folder, reportsProgress: progress != nil)
+            let arguments = ["--bob-plugin-worker", progress == nil ? "--job-lifecycle" : "--stream-progress"]
+            let worker = try WorkerProcess.launch(executable: executable, arguments: arguments, input: inputHandle.fileDescriptor,
+                                                  output: outputHandle.fileDescriptor, directory: folder)
             let declared = folder.appendingPathComponent("query-timeout")
             let canChangeDeadline = timeout == nil && !job.inspect && job.validate != true
-            let exitStatus = try await worker.wait(timeout: timeout ?? 60, declaredTimeout: canChangeDeadline ? {
+            let exitStatus = try await worker.wait(timeout: timeout ?? 60, timeoutError: BobPluginFailure("Plugin timed out."), declaredTimeout: canChangeDeadline ? {
                 guard let data = try? Data(contentsOf:declared), data.count <= 32 else { return nil }
                 return Double(String(decoding:data,as:UTF8.self))
             } : nil, onStop: {
                 _ = FileManager.default.createFile(atPath:folder.appendingPathComponent("cancelled").path,contents:nil)
             }) {
-                if let onProgress, !Task.isCancelled, let value = progress?.take() { await onProgress(value) }
+                if let onProgress, !Task.isCancelled, var value = progress?.take() {
+                    if value.format == .markdown { value.markdownSource = BobMarkdownSource(job.service) }
+                    await onProgress(value)
+                }
             }
             try Task.checkCancellation()
             let values = try output.resourceValues(forKeys: [.fileSizeKey])
@@ -105,12 +225,12 @@ enum BobPluginWorker {
                 guard bytes.count + chunk.count <= 24 * 1024 * 1024 else { throw BobPluginFailure("Plugin request is too large.") }
                 bytes.append(chunk)
             }
-            let job = try JSONDecoder().decode(BobJob.self, from: bytes)
+            let request = try JSONDecoder().decode(BobWorkerInput.self, from: bytes)
             let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
             let progress = CommandLine.arguments.dropFirst(2).first == "--stream-progress" ? BobProgressFile(directory: directory) : nil
             let mode = CommandLine.arguments.dropFirst(2).first
             let marker = directory.appendingPathComponent("cancelled")
-            result = try evaluate(job, cancelled: {
+            result = try evaluate(request.job, serviceProxy: request.proxy, cancelled: {
                 (mode == "--stream-progress" || mode == "--job-lifecycle") && FileManager.default.fileExists(atPath:marker.path)
             }, onTimeout: { seconds in
                 guard mode == "--stream-progress" || mode == "--job-lifecycle" else { return }
@@ -122,6 +242,7 @@ enum BobPluginWorker {
     }
 
     static func evaluate(_ job: BobJob, protocols: [AnyClass]? = nil, socketConnect: BobWebSockets.Connect? = nil,
+                         localCatalog: BobLocalModelCatalog? = nil, serviceProxy: TranslationServiceProxy? = nil,
                          cancelled: @escaping () -> Bool = { false }, onTimeout: ((Double) -> Void)? = nil, onProgress: ((TranslationComparisonPayload) -> Void)? = nil) throws -> BobReply {
         guard let context = JSContext() else { throw BobPluginFailure("JavaScriptCore is unavailable.") }
         var finished: BobReply?
@@ -148,7 +269,14 @@ enum BobPluginWorker {
             if value.isFinite, (30...300).contains(value), !job.inspect, job.validate != true { onTimeout?(value) }
         }
         context.setObject(deadline,forKeyedSubscript:"__bobDeadline" as NSString)
-        let http = BobPluginHTTP(hosts: job.inspect ? [] : job.service.hosts, protocols: protocols)
+        let localModel: BobLocalModelAccess?
+        if !job.inspect, BobLocalModelServer.allCases.contains(where: { $0.serviceID == job.service.id }) {
+            localModel = try (localCatalog ?? .bundled).access(for: job.service)
+        } else { localModel = nil }
+        let hosts = job.inspect || localModel != nil ? [] : job.service.hosts
+        let proxy = localModel == nil && !job.inspect ? serviceProxy : nil
+        let http = BobPluginHTTP(hosts: hosts, protocols: protocols, localModel: localModel, serviceProxy: proxy,
+                                 imageTranslation: job.service.package.info.category == .imageTranslate)
         let send: @convention(block) (String, JSValue) -> String = { spec, check in
             http.request(spec, cancelled: { check.call(withArguments:[])?.toBool() ?? false })
         }
@@ -180,7 +308,7 @@ enum BobPluginWorker {
         context.setObject(file, forKeyedSubscript: "__bobFile" as NSString)
         context.setObject(crypto, forKeyedSubscript: "__bobCryptoSource" as NSString)
         context.setObject(random, forKeyedSubscript: "__bobRandom" as NSString)
-        let sockets = BobWebSockets(hosts:job.inspect ? [] : job.service.hosts, connect:socketConnect)
+        let sockets = BobWebSockets(hosts: hosts, connect: socketConnect, serviceProxy: proxy)
         defer { sockets.shutdown() }
         let socketCommand: @convention(block) (String) -> String = { sockets.command($0) }
         let clock: @convention(block) () -> Double = { ProcessInfo.processInfo.systemUptime }

@@ -10,10 +10,15 @@ enum StartupLocation: String, CaseIterable, Identifiable, Sendable {
     var id: Self { self }
 }
 
+enum StartupIssue: Equatable, Sendable {
+    case invalidDefinition, unreadable, unspecifiedExecutable
+    case missing(String), inaccessible(String), notExecutable(String)
+}
+
 struct StartupFinding: Identifiable, Sendable {
     let file: InventoryItem
     let root: URL
-    let reason: String
+    let reason: StartupIssue
     var id: URL { file.url }
 }
 
@@ -55,9 +60,8 @@ struct StartupLocations: Sendable {
                     if let reason = agent.executableIssue { findings.append(.init(file: file, root: root, reason: reason)) }
                 } catch {
                     skipped += 1
-                    let reason = (error as NSError).code == CocoaError.propertyListReadCorrupt.rawValue
-                        ? "Unreadable property list, invalid label or oversized definition."
-                        : "This configuration could not be read or changed while being inspected."
+                    let reason: StartupIssue = (error as? CocoaError)?.code == .propertyListReadCorrupt
+                        ? .invalidDefinition : .unreadable
                     findings.append(.init(file: file, root: root, reason: reason))
                 }
             }
@@ -72,15 +76,17 @@ struct StartupLocations: Sendable {
             (info.st_mode & S_IFMT) == S_IFREG
     }
 
+    static let changedMessage = "The owner, label, registration or configuration changed. Use Login Items in System Settings for protected items."
+
     func prepareChange(_ agent: UserLaunchAgent, uid: uid_t, registrations: BackgroundRegistrationCatalog) throws -> StartupDefinition {
         let expected = home.appendingPathComponent("Library/LaunchAgents").resolvingSymlinksInPath().standardizedFileURL
         guard agent.root.path == expected.path else { throw CocoaError(.fileWriteNoPermission) }
         try agent.file.verify(in: expected, directory: false, unchanged: true)
         let matches = inventory().items.filter { $0.agent.label == agent.label }
-        guard matches.count == 1, let match = matches.first, match.agent.file == agent.file,
+        guard matches.count == 1, let match = matches.first, match.agent.file.url == agent.file.url,
+              match.agent.file.matchesVersion(of: agent.file),
               Self.mayChange(match, uid: uid, registrations: registrations) else {
-            throw CocoaError(.fileWriteNoPermission, userInfo: [NSLocalizedDescriptionKey:
-                "The owner, label, registration or configuration changed. Use Login Items in System Settings for protected items."])
+            throw CocoaError(.fileWriteNoPermission, userInfo: [NSLocalizedDescriptionKey: Self.changedMessage])
         }
         return match
     }

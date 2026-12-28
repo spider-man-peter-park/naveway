@@ -1,0 +1,49 @@
+{
+  "identifier": "io.github.naveway.bilibili.translation",
+  "version": "1.0.1",
+  "name": "bilibili Index-Translate",
+  "category": "translate",
+  "author": "Naveway contributors",
+  "homepage": "https://index-translate.bilibili.com/site/home.html",
+  "summary": "Translate through the public Index-Translate service.",
+  "minBobVersion": "1.21.0",
+  "navewayHost": "index-translate.bilibili.com",
+  "options": [
+    {
+      "identifier": "model",
+      "type": "menu",
+      "title": "Model ID",
+      "defaultValue": "Index-Translate-35B-A3B",
+      "menuValues": [
+        {
+          "title": "Index-Translate-2B",
+          "value": "Index-Translate-2B"
+        },
+        {
+          "title": "Index-Translate-9B",
+          "value": "Index-Translate-9B"
+        },
+        {
+          "title": "Index-Translate-35B-A3B",
+          "value": "Index-Translate-35B-A3B"
+        }
+      ]
+    },
+    {
+      "identifier": "responseMode",
+      "type": "menu",
+      "title": "Response Delivery",
+      "defaultValue": "complete",
+      "menuValues": [
+        {
+          "title": "Complete Response",
+          "value": "complete"
+        },
+        {
+          "title": "Stream Response",
+          "value": "stream"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,61 @@
+{
+  "identifier": "io.github.naveway.qwen.mt.beijing.translation",
+  "version": "1.0.1",
+  "name": "Qwen-MT (Beijing)",
+  "category": "translate",
+  "author": "Naveway contributors",
+  "homepage": "https://www.alibabacloud.com/help/en/model-studio/qwen-mt-api",
+  "summary": "Translate with your Beijing Model Studio API key and selected Qwen-MT model.",
+  "minBobVersion": "1.21.0",
+  "navewayHost": "dashscope.aliyuncs.com",
+  "options": [
+    {
+      "identifier": "key",
+      "type": "text",
+      "title": "API key",
+      "textConfig": {
+        "type": "secure"
+      }
+    },
+    {
+      "identifier": "model",
+      "type": "menu",
+      "title": "Model ID",
+      "defaultValue": "",
+      "menuValues": [
+        {
+          "title": "Select a Model",
+          "value": ""
+        },
+        {
+          "title": "qwen-mt-plus",
+          "value": "qwen-mt-plus"
+        },
+        {
+          "title": "qwen-mt-flash",
+          "value": "qwen-mt-flash"
+        },
+        {
+          "title": "qwen-mt-lite",
+          "value": "qwen-mt-lite"
+        }
+      ]
+    },
+    {
+      "identifier": "responseMode",
+      "type": "menu",
+      "title": "Response Delivery",
+      "defaultValue": "complete",
+      "menuValues": [
+        {
+          "title": "Complete Response",
+          "value": "complete"
+        },
+        {
+          "title": "Stream Response",
+          "value": "stream"
+        }
+      ]
+    }
+  ]
+}

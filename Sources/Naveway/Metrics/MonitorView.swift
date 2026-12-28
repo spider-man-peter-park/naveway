@@ -1,11 +1,12 @@
 import AppKit
-import Charts
 import CodexMeterCore
 import SwiftUI
 import UserNotifications
 
 struct CPUThreshold {
     private(set) var exceeded = false
+
+    static func resetBelow(limit: Int) -> Int { limit - 3 }
 
     mutating func update(_ value: Double?, limit: Int) -> Bool {
         guard let value, value.isFinite else { return false }
@@ -14,27 +15,105 @@ struct CPUThreshold {
             exceeded = true
             return true
         }
-        if value < Double(limit - 3) { exceeded = false }
+        if value < Double(Self.resetBelow(limit: limit)) { exceeded = false }
         return false
     }
 }
 
 struct MonitorDemand {
+    static let enabledKey = "monitor.hardwareMonitoringEnabled"
+
+    static func isEnabled(in defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: enabledKey) as? Bool ?? true
+    }
+
+    var enabled = true
     var page = false
+    var workspaceReadout: MonitorReadout?
+    var workspaceDetails = false
     var hud = false
     var projection = false
     var menu = false
+    var diskMenu = false
     var alerts = false
     var paused = false
+    var sleeping = false
+    private var detailPopovers: [UUID: MonitorReadout] = [:]
 
-    var samples: Bool { !paused && (page || hud || projection || menu || alerts) }
+    private var samplingAllowed: Bool { enabled && !paused && !sleeping }
+    private var allDetails: Bool { page && workspaceReadout == nil && workspaceDetails }
+
+    private func showing(_ readout: MonitorReadout) -> Bool {
+        (page && workspaceReadout == readout) || detailPopovers.values.contains(readout)
+    }
+
+    var samples: Bool {
+        samplingAllowed && ((page && workspaceReadout != .disk) || hud || projection || menu || alerts
+                            || detailPopovers.values.contains(where: { $0 != .disk }))
+    }
+    var samplesDisk: Bool {
+        samplingAllowed && ((page && workspaceReadout == nil) || diskMenu || showing(.disk))
+    }
+    var samplesApplicationMemory: Bool {
+        samplingAllowed && (allDetails || showing(.memory))
+    }
+
+    var detailDemand: SystemMetricsDetailDemand {
+        guard samplingAllowed else { return .init() }
+        if allDetails { return .all }
+        return .init(processes: showing(.cpu) || showing(.memory),
+                     networkProcesses: showing(.network), gpuHardware: showing(.gpu))
+    }
+
+    mutating func setDetailPopover(_ readout: MonitorReadout?, id: UUID) -> Bool {
+        guard detailPopovers[id] != readout else { return false }
+        detailPopovers[id] = readout
+        return true
+    }
 }
 
-enum MonitorReadout: String, CaseIterable, Identifiable {
+struct MonitorDetailSampling {
+    private static let fields: [WritableKeyPath<SystemMetricsDetailDemand, Bool>] = [
+        \.processes, \.networkProcesses, \.gpuHardware
+    ]
+
+    private(set) var requested = SystemMetricsDetailDemand()
+    private(set) var available = SystemMetricsDetailDemand()
+    private var pendingReset = SystemMetricsDetailDemand()
+
+    var needsReset: Bool { pendingReset != .init() }
+
+    mutating func update(_ demand: SystemMetricsDetailDemand) {
+        for field in Self.fields where requested[keyPath: field] && !demand[keyPath: field] {
+            pendingReset[keyPath: field] = true
+            available[keyPath: field] = false
+        }
+        requested = demand
+    }
+
+    mutating func takeDemand() -> SystemMetricsDetailDemand {
+        var demand = requested
+        for field in Self.fields where pendingReset[keyPath: field] {
+            demand[keyPath: field] = false
+        }
+        pendingReset = .init()
+        return demand
+    }
+
+    mutating func recordSample(_ demand: SystemMetricsDetailDemand) {
+        for field in Self.fields {
+            available[keyPath: field] = demand[keyPath: field]
+                && requested[keyPath: field] && !pendingReset[keyPath: field]
+        }
+    }
+}
+
+enum MonitorReadout: String, CaseIterable, Identifiable, Sendable {
     case cpu = "CPU"
     case gpu = "GPU"
     case memory = "Memory"
     case network = "Network"
+    case disk = "Startup Disk"
 
     var id: Self { self }
 
@@ -44,20 +123,23 @@ enum MonitorReadout: String, CaseIterable, Identifiable {
         case .gpu: "monitor.menuGPU"
         case .memory: "monitor.menuMemory"
         case .network: "monitor.menuNetwork"
+        case .disk: "monitor.menuDisk"
         }
     }
 
-    var metric: MenuBarMetric {
+    private var metric: MenuBarMetric? {
         switch self {
         case .cpu: .cpu
         case .gpu: .gpu
         case .memory: .ram
         case .network: .network
+        case .disk: nil
         }
     }
 
     func item(snapshot: SystemMetricsSnapshot?, appearance: DisplayOptions,
               now: Date = Date()) -> MenuBarItem? {
+        guard let metric else { return nil }
         var options = appearance
         options.showFiveHour = false
         options.showWeekly = false
@@ -76,10 +158,31 @@ enum MonitorReadout: String, CaseIterable, Identifiable {
 @MainActor
 @Observable
 final class MonitorModel: NSObject, NSWindowDelegate {
+    static let shared = MonitorModel()
+
     private(set) var snapshot: SystemMetricsSnapshot?
+    private var menuSnapshot: SystemMetricsSnapshot?
+    private(set) var applicationMemory: ApplicationMemorySnapshot?
+    private var diskSpace: StartupDiskSpace?
     private(set) var history: [Point] = []
-    private(set) var alert: String?
+    typealias CPUAlertSender = @MainActor (UNNotificationRequest, @escaping @MainActor (Bool) -> Void) -> Void
+    private let sendCPUAlert: CPUAlertSender
+    private var crossing: Double?
+    private(set) var cpuNotificationFailed = false
+    @ObservationIgnored private var currentAlertID: UUID?
+
+    var alert: String? {
+        guard let crossing else { return nil }
+        let preferences = NavewayPreferences.shared
+        return String(format: preferences.text("CPU reached %@ (threshold %lld%%)."), locale: preferences.locale,
+                      SystemMetricsFormatter.percent(crossing), Int64(cpuLimit))
+    }
     private var demand = MonitorDemand()
+    private var detailSampling = MonitorDetailSampling()
+    let deviceActivity: DeviceActivityObserver
+    let thermalMenu: ThermalMenu
+    private let defaults: UserDefaults
+    private let clearPendingCPUAlert: () -> Void
     @ObservationIgnored lazy var projection = ProjectionPreferences(hardware: self, codex: .shared, sources: .shared)
 
     func setProjectionVisible(_ visible: Bool) {
@@ -91,8 +194,37 @@ final class MonitorModel: NSObject, NSWindowDelegate {
         get { demand.paused }
         set { demand.paused = newValue; reconcile() }
     }
+    var monitoringEnabled: Bool {
+        get { demand.enabled }
+        set {
+            guard demand.enabled != newValue else { return }
+            demand.enabled = newValue
+            defaults.set(newValue, forKey: MonitorDemand.enabledKey)
+            deviceActivity.setMonitoringEnabled(newValue)
+            thermalMenu.setMonitoringEnabled(newValue)
+            if !newValue {
+                snapshot = nil
+                menuSnapshot = nil
+                history = []
+                clearAlert()
+            }
+            reconcile()
+        }
+    }
     private var enabledReadouts: Set<MonitorReadout> = []
     private(set) var menuAppearance = DisplayOptions(itemStyle: .plain)
+    private(set) var diskMenuAppearance = SystemMetricDisplayOptions()
+
+    var currentDiskSpace: StartupDiskSpace? { !monitoringEnabled || paused ? nil : diskSpace?.fresh() }
+
+    func readoutInserted(_ readout: MonitorReadout) -> Bool {
+        monitoringEnabled && readoutEnabled(readout)
+    }
+
+    func setReadoutInserted(_ readout: MonitorReadout, _ inserted: Bool) {
+        guard monitoringEnabled else { return }
+        setReadout(readout, enabled: inserted)
+    }
 
     func readoutEnabled(_ readout: MonitorReadout) -> Bool {
         guard enabledReadouts.contains(readout) else { return false }
@@ -100,22 +232,25 @@ final class MonitorModel: NSObject, NSWindowDelegate {
     }
 
     func setReadout(_ readout: MonitorReadout, enabled: Bool) {
+        let restoreNetworkDirections = enabled && readout == .network
+            && !menuAppearance.showNetworkUpload && !menuAppearance.showNetworkDownload
+        guard enabledReadouts.contains(readout) != enabled || restoreNetworkDirections else { return }
         if enabled { enabledReadouts.insert(readout) }
         else { enabledReadouts.remove(readout) }
-        if enabled, readout == .network, !menuAppearance.showNetworkUpload, !menuAppearance.showNetworkDownload {
+        if restoreNetworkDirections {
             menuAppearance.showNetworkUpload = true
             menuAppearance.showNetworkDownload = true
             persistMenuAppearance()
         }
-        demand.menu = enabledReadouts.contains(where: readoutEnabled)
-        UserDefaults.standard.set(enabled, forKey: readout.preferenceKey)
+        reconcileMenuDemand()
+        defaults.set(enabled, forKey: readout.preferenceKey)
         reconcile()
     }
 
     func updateMenuAppearance<Value>(_ keyPath: WritableKeyPath<DisplayOptions, Value>, to value: Value) {
         menuAppearance[keyPath: keyPath] = value
         persistMenuAppearance()
-        demand.menu = enabledReadouts.contains(where: readoutEnabled)
+        reconcileMenuDemand()
         reconcile()
     }
 
@@ -124,26 +259,41 @@ final class MonitorModel: NSObject, NSWindowDelegate {
         persistMenuAppearance()
     }
 
-    private func persistMenuAppearance() {
-        if let data = try? JSONEncoder().encode(menuAppearance) {
-            UserDefaults.standard.set(data, forKey: "monitor.menuAppearance")
+    func updateDiskMenuAppearance(_ appearance: SystemMetricDisplayOptions) {
+        guard diskMenuAppearance != appearance else { return }
+        diskMenuAppearance = appearance
+        if let data = try? JSONEncoder().encode(appearance) {
+            defaults.set(data, forKey: "monitor.diskMenuAppearance")
         }
     }
 
-    func menuItem(_ readout: MonitorReadout) -> MenuBarItem? {
-        guard !paused else { return nil }
-        return readout.item(snapshot: snapshot, appearance: menuAppearance)
+    private func persistMenuAppearance() {
+        if let data = try? JSONEncoder().encode(menuAppearance) {
+            defaults.set(data, forKey: "monitor.menuAppearance")
+        }
+    }
+
+    private func reconcileMenuDemand() {
+        demand.menu = enabledReadouts.contains { $0 != .disk && readoutEnabled($0) }
+        demand.diskMenu = readoutEnabled(.disk)
+    }
+
+    func menuItem(_ readout: MonitorReadout, language: AppLanguage) -> MenuBarItem? {
+        guard monitoringEnabled, !paused else { return nil }
+        return L10n.$languageOverride.withValue(language) {
+            readout.item(snapshot: menuSnapshot, appearance: menuAppearance)
+        }
     }
 
     func menuTitle(_ readout: MonitorReadout) -> String {
-        if paused { return "\(readout.rawValue) paused" }
         switch readout {
-        case .cpu: return "CPU " + SystemMetricsFormatter.percent(snapshot?.cpuUsagePercent)
-        case .gpu: return "GPU " + SystemMetricsFormatter.percent(snapshot?.gpuUsagePercent)
-        case .memory: return "RAM " + SystemMetricsFormatter.percent(snapshot?.memoryUsagePercent)
+        case .cpu: return "CPU " + SystemMetricsFormatter.percent(menuSnapshot?.cpuUsagePercent)
+        case .gpu: return "GPU " + SystemMetricsFormatter.percent(menuSnapshot?.gpuUsagePercent)
+        case .memory: return "RAM " + SystemMetricsFormatter.percent(menuSnapshot?.memoryUsagePercent)
         case .network:
-            return "↑ " + SystemMetricsFormatter.rate(snapshot?.networkUploadBytesPerSecond)
-                + " ↓ " + SystemMetricsFormatter.rate(snapshot?.networkDownloadBytesPerSecond)
+            return "↑ " + SystemMetricsFormatter.rate(menuSnapshot?.networkUploadBytesPerSecond)
+                + " ↓ " + SystemMetricsFormatter.rate(menuSnapshot?.networkDownloadBytesPerSecond)
+        case .disk: return SystemMetricsFormatter.bytes(currentDiskSpace?.availableBytes)
         }
     }
 
@@ -151,80 +301,232 @@ final class MonitorModel: NSObject, NSWindowDelegate {
         get { demand.alerts }
         set {
             demand.alerts = newValue
-            UserDefaults.standard.set(newValue, forKey: "monitor.cpuNotifications")
+            defaults.set(newValue, forKey: "monitor.cpuNotifications")
             if !newValue { clearAlert() }
             reconcile()
         }
     }
     var cpuLimit: Int {
         didSet {
-            UserDefaults.standard.set(cpuLimit, forKey: "monitor.cpuLimit")
+            defaults.set(cpuLimit, forKey: "monitor.cpuLimit")
             clearAlert()
         }
     }
-    private var showDetails = false
     private var threshold = CPUThreshold()
     private var hud: NSPanel?
     private(set) var hudPreferences = MonitorHUDPreferences()
     @ObservationIgnored private var hudSnap: Task<Void, Never>?
     @ObservationIgnored private var sampling: Task<Void, Never>?
+    @ObservationIgnored private var sampleDelay: Task<Void, Never>?
+    @ObservationIgnored private var diskSampling: Task<Void, Never>?
+    @ObservationIgnored private var applicationMemorySampling: Task<Void, Never>?
+    private let workspaceNotifications = NSWorkspace.shared.notificationCenter
+    @ObservationIgnored private var sleepObservers: [NSObjectProtocol] = []
 
-    override init() {
-        let defaults = UserDefaults.standard
+    override convenience init() {
+        self.init(defaults: .standard, deviceActivity: .shared, thermalMenu: .shared)
+    }
+
+    init(defaults: UserDefaults, deviceActivity: DeviceActivityObserver, thermalMenu: ThermalMenu,
+         sendCPUAlert: @escaping CPUAlertSender = { request, finish in
+             UNUserNotificationCenter.current().add(request) { error in
+                 let success = error == nil
+                 Task { @MainActor in finish(success) }
+             }
+         },
+         clearPendingCPUAlert: @escaping () -> Void = {
+             UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [NavewayNotificationRoute.cpuIdentifier])
+         }) {
+        self.defaults = defaults
+        self.deviceActivity = deviceActivity
+        self.thermalMenu = thermalMenu
+        self.sendCPUAlert = sendCPUAlert
+        self.clearPendingCPUAlert = clearPendingCPUAlert
         cpuLimit = min(100, max(5, defaults.object(forKey: "monitor.cpuLimit") as? Int ?? 85))
         super.init()
+        demand.enabled = MonitorDemand.isEnabled(in: defaults)
+        deviceActivity.setMonitoringEnabled(demand.enabled)
+        thermalMenu.setMonitoringEnabled(demand.enabled)
         if let data = defaults.data(forKey: "monitor.menuAppearance"),
            let appearance = try? JSONDecoder().decode(DisplayOptions.self, from: data) {
             menuAppearance = appearance
+        }
+        if let data = defaults.data(forKey: "monitor.diskMenuAppearance"),
+           let appearance = try? JSONDecoder().decode(SystemMetricDisplayOptions.self, from: data) {
+            diskMenuAppearance = appearance
         }
         if let data = defaults.data(forKey: "monitor.hudPreferences"),
            let settings = try? JSONDecoder().decode(MonitorHUDPreferences.self, from: data) {
             hudPreferences = settings.normalized
         }
         enabledReadouts = Set(MonitorReadout.allCases.filter { defaults.bool(forKey: $0.preferenceKey) })
-        demand.menu = enabledReadouts.contains(where: readoutEnabled)
+        reconcileMenuDemand()
         demand.alerts = defaults.bool(forKey: "monitor.cpuNotifications")
+        sleepObservers = [
+            workspaceNotifications.addObserver(forName: NSWorkspace.willSleepNotification, object: nil,
+                                               queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.setSleeping(true) }
+            },
+            workspaceNotifications.addObserver(forName: NSWorkspace.didWakeNotification, object: nil,
+                                               queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.setSleeping(false) }
+            }
+        ]
     }
 
-    func setPageVisible(_ visible: Bool) {
+    deinit {
+        sleepObservers.forEach(workspaceNotifications.removeObserver)
+        sampling?.cancel()
+        diskSampling?.cancel()
+        applicationMemorySampling?.cancel()
+    }
+
+    private func setSleeping(_ sleeping: Bool) {
+        guard demand.sleeping != sleeping else { return }
+        demand.sleeping = sleeping
+        if sleeping, demand.alerts { clearAlert() }
+        reconcile()
+    }
+
+    var workspaceReadout: MonitorReadout? {
+        get { demand.workspaceReadout }
+        set {
+            guard demand.workspaceReadout != newValue else { return }
+            demand.workspaceReadout = newValue
+            demand.workspaceDetails = false
+            reconcile()
+        }
+    }
+
+    func setPageVisible(_ visible: Bool, detailsExpanded: Bool) {
+        let showDetails = visible && detailsExpanded && workspaceReadout == nil
+        guard demand.page != visible || demand.workspaceDetails != showDetails else { return }
         demand.page = visible
-        if !visible { showDetails = false }
+        demand.workspaceDetails = showDetails
         reconcile()
     }
 
     func setDetailsVisible(_ visible: Bool) {
-        showDetails = visible
+        setPageVisible(demand.page, detailsExpanded: visible)
+    }
+
+    func setDetailPopover(_ readout: MonitorReadout?, id: UUID) {
+        var nextDemand = demand
+        guard nextDemand.setDetailPopover(readout, id: id) else { return }
+        demand = nextDemand
+        reconcile()
+    }
+
+    func detailsAvailable(for readout: MonitorReadout) -> Bool {
+        switch readout {
+        case .cpu, .memory: detailSampling.available.processes
+        case .gpu: detailSampling.available.gpuHardware
+        case .network: detailSampling.available.networkProcesses
+        case .disk: false
+        }
     }
 
     func reconcile() {
+        reconcileDiskSampling()
+        reconcileApplicationMemorySampling()
+        let details = demand.detailDemand
+        if details != detailSampling.requested {
+            detailSampling.update(details)
+            if detailSampling.needsReset { sampleDelay?.cancel() }
+        }
         guard demand.samples else {
             sampling?.cancel()
-            sampling = nil
-            if !demand.paused, snapshot != nil {
+            if (demand.sleeping || !demand.paused), snapshot != nil {
                 snapshot = nil
+                menuSnapshot = nil
                 history = []
             }
             return
         }
         guard sampling == nil else { return }
-        if demand.alerts { UNUserNotificationCenter.current().delegate = NavewayNotifications.shared }
+        if demand.alerts { NavewayNotifications.shared.start() }
         sampling = Task { [weak self] in
             let monitor = SystemMetricsMonitor()
-            while !Task.isCancelled, let details = self.map({ $0.demand.page && $0.showDetails }) {
-                let next = await monitor.sample(demand: SystemMetricsDetailDemand(
-                    processes: details, networkProcesses: details, gpuHardware: details
-                ))
-                guard !Task.isCancelled else { return }
-                self?.accept(next)
-                try? await Task.sleep(for: .seconds(2))
+            let clock = ContinuousClock()
+            var deadline = clock.now
+            while !Task.isCancelled, let needsReset = self?.detailSampling.needsReset {
+                let timeForReading = clock.now >= deadline
+                if timeForReading || needsReset {
+                    guard let details = self?.detailSampling.takeDemand() else { break }
+                    // CodexMeterCore clears disabled collectors during a sample, even between history readings.
+                    let next = await monitor.sample(demand: details)
+                    guard !Task.isCancelled else { break }
+                    if timeForReading {
+                        self?.detailSampling.recordSample(details)
+                        self?.accept(next, screenLocked: DesktopSession.current.screenLocked)
+                        deadline = clock.now + .seconds(2)
+                    }
+                } else {
+                    let nextReading = deadline
+                    let delay = Task<Void, Never> { try? await clock.sleep(until: nextReading) }
+                    self?.sampleDelay = delay
+                    await withTaskCancellationHandler { await delay.value } onCancel: { delay.cancel() }
+                    self?.sampleDelay = nil
+                }
             }
+            // Reset the subprocess and baselines before a demand change can start a replacement loop.
+            await monitor.reset()
+            self?.detailSampling = MonitorDetailSampling()
+            self?.sampling = nil
+            self?.reconcile()
+        }
+    }
+
+    private func reconcileDiskSampling() {
+        guard demand.samplesDisk else {
+            diskSampling?.cancel()
+            if diskSpace != nil { diskSpace = nil }
+            return
+        }
+        guard diskSampling == nil else { return }
+        diskSampling = Task { [weak self] in
+            while !Task.isCancelled, self != nil {
+                let reading = await Task.detached(priority: .utility) { StartupDiskSpace.read() }.value
+                guard !Task.isCancelled else { break }
+                self?.diskSpace = reading
+                try? await Task.sleep(for: .seconds(15))
+            }
+            self?.diskSampling = nil
+            self?.reconcileDiskSampling()
+        }
+    }
+
+    private func reconcileApplicationMemorySampling() {
+        guard demand.samplesApplicationMemory else {
+            applicationMemorySampling?.cancel()
+            if applicationMemory != nil { applicationMemory = nil }
+            return
+        }
+        guard applicationMemorySampling == nil else { return }
+        applicationMemorySampling = Task { [weak self] in
+            while !Task.isCancelled, self != nil {
+                let apps = ApplicationMemoryReader.runningApplications()
+                let reader = Task.detached(priority: .utility) { ApplicationMemoryReader.read(applications: apps) }
+                let reading = await withTaskCancellationHandler { await reader.value } onCancel: { reader.cancel() }
+                guard !Task.isCancelled else { break }
+                self?.applicationMemory = reading
+                try? await Task.sleep(for: .seconds(5))
+            }
+            self?.applicationMemorySampling = nil
+            self?.reconcileApplicationMemorySampling()
         }
     }
 
     private func clearAlert() {
-        alert = nil
+        clearCrossing()
         threshold = CPUThreshold()
-        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["naveway.cpu"])
+        clearPendingCPUAlert()
+    }
+
+    private func clearCrossing() {
+        crossing = nil
+        currentAlertID = nil
+        cpuNotificationFailed = false
     }
 
     struct Point: Identifiable {
@@ -235,26 +537,41 @@ final class MonitorModel: NSObject, NSWindowDelegate {
         var id: Date { date }
     }
 
-    private func accept(_ next: SystemMetricsSnapshot) {
+    func accept(_ next: SystemMetricsSnapshot, screenLocked: Bool) {
         snapshot = next
-        history.removeAll { next.sampledAt.timeIntervalSince($0.date) > 120 }
-        history.append(Point(date: next.sampledAt, cpu: next.cpuUsagePercent,
+        // Avoid redrawing status items behind the lock screen. History and alerts
+        // still consume every sample, and the next unlocked sample restores the labels.
+        if !screenLocked {
+            menuSnapshot = next
+        } else if menuSnapshot != nil {
+            menuSnapshot = nil
+        }
+        var updated = history
+        if let previous = updated.last, previous.date > next.sampledAt { updated = [] }
+        updated.removeAll { next.sampledAt.timeIntervalSince($0.date) > MonitorHistorySeries.duration }
+        updated.append(Point(date: next.sampledAt, cpu: next.cpuUsagePercent,
                              gpu: next.gpuUsagePercent, memory: next.memoryUsagePercent))
+        history = Array(updated.suffix(MonitorHistorySeries.maximumSamples))
 
-        guard demand.alerts else { return }
+        guard demand.alerts, demand.samples else { return }
         if threshold.update(next.cpuUsagePercent, limit: cpuLimit) {
-            let detail = "CPU reached \(SystemMetricsFormatter.percent(next.cpuUsagePercent)) (threshold \(cpuLimit)%)."
-            alert = detail
+            crossing = next.cpuUsagePercent
+            guard let detail = alert else { return }
+            let id = UUID()
+            currentAlertID = id
             let content = UNMutableNotificationContent()
-            content.title = "Naveway CPU Alert"
+            content.title = NavewayPreferences.shared.text("Naveway CPU Alert")
             content.body = detail
             content.sound = .default
-            UNUserNotificationCenter.current().add(
-                UNNotificationRequest(identifier: "naveway.cpu", content: content, trigger: nil),
-                withCompletionHandler: nil
-            )
+            let request = UNNotificationRequest(identifier: NavewayNotificationRoute.cpuIdentifier, content: content, trigger: nil)
+            sendCPUAlert(request) { [weak self] success in
+                guard let self, self.currentAlertID == id else { return }
+                self.currentAlertID = nil
+                self.cpuNotificationFailed = !success
+            }
+        } else if !threshold.exceeded && crossing != nil {
+            clearCrossing()
         }
-        if !threshold.exceeded { alert = nil }
     }
 
     func showHUD() {
@@ -268,7 +585,7 @@ final class MonitorModel: NSObject, NSWindowDelegate {
                             backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
         panel.level = .floating
-        panel.title = "Naveway Monitor"
+        panel.title = NavewayPreferences.shared.text("Naveway Monitor")
         panel.delegate = self
         panel.hidesOnDeactivate = false
         panel.isMovableByWindowBackground = true
@@ -280,12 +597,16 @@ final class MonitorModel: NSObject, NSWindowDelegate {
         panel.orderFrontRegardless()
     }
 
+    fileprivate func refreshHUDTitle() {
+        hud?.title = NavewayPreferences.shared.text("Naveway Monitor")
+    }
+
     func updateHUDPreferences<Value>(_ keyPath: WritableKeyPath<MonitorHUDPreferences, Value>, to value: Value) {
         var settings = hudPreferences
         settings[keyPath: keyPath] = value
         hudPreferences = settings.normalized
         if let data = try? JSONEncoder().encode(hudPreferences) {
-            UserDefaults.standard.set(data, forKey: "monitor.hudPreferences")
+            defaults.set(data, forKey: "monitor.hudPreferences")
         }
         applyHUDPreferences()
     }
@@ -337,6 +658,7 @@ final class MonitorModel: NSObject, NSWindowDelegate {
 private struct MonitorHUD: View {
     let model: MonitorModel
     let usage: CodexMetricsModel
+    @ObservedObject private var preferences = NavewayPreferences.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -345,7 +667,8 @@ private struct MonitorHUD: View {
                 LabeledContent("CPU", value: SystemMetricsFormatter.percent(model.snapshot?.cpuUsagePercent))
                 LabeledContent("GPU", value: SystemMetricsFormatter.percent(model.snapshot?.gpuUsagePercent))
                 LabeledContent("Memory", value: SystemMetricsFormatter.bytes(model.snapshot?.memoryUsedBytes))
-                if model.paused { Text("Hardware sampling paused").foregroundStyle(.secondary) }
+                if !model.monitoringEnabled { Text("Hardware monitoring stopped").foregroundStyle(.secondary) }
+                else if model.paused { Text("Hardware sampling paused").foregroundStyle(.secondary) }
                 if let alert = model.alert { Text(alert).foregroundStyle(.orange) }
             }
             if model.hudPreferences.hardware && model.hudPreferences.codex { Divider() }
@@ -353,127 +676,189 @@ private struct MonitorHUD: View {
         }
         .monospacedDigit()
         .padding()
+        .environment(\.locale, preferences.locale)
+        .onChange(of: preferences.language) { model.refreshHUDTitle() }
+    }
+}
+
+struct CPUAlertControls: View {
+    @Bindable var model: MonitorModel
+    var permission: NavewayPermissionState = NavewayPermission.notifications.state
+    @ObservedObject private var preferences = NavewayPreferences.shared
+    @ViewState private var requesting = false
+    @ViewState private var denied = false
+    @ViewState private var requestFailed = false
+
+    var body: some View {
+        Toggle("Notify on high CPU usage", isOn: Binding(get: { model.cpuAlerts }, set: setEnabled))
+            .disabled(requesting)
+        let limit = "\(model.cpuLimit)%"
+        Stepper("CPU threshold: \(limit)", value: $model.cpuLimit, in: 5...100)
+            .disabled(!model.cpuAlerts)
+        if model.cpuAlerts {
+            if !model.monitoringEnabled {
+                Text("CPU alerts resume when hardware monitoring is on.").foregroundStyle(.secondary)
+            } else if model.paused {
+                Text("CPU alerts resume when sampling continues.").foregroundStyle(.secondary)
+            } else {
+                let reset = "\(CPUThreshold.resetBelow(limit: model.cpuLimit))%"
+                Text("After an alert, usage must drop below \(reset) before the next one.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            if let alert = model.alert { Text(verbatim: alert).foregroundStyle(.orange) }
+            if model.cpuNotificationFailed {
+                Label("macOS could not post this CPU alert. Check notification settings for Naveway.", systemImage: "bell.slash")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        if model.cpuAlerts || denied || requestFailed {
+            NavewayPermissionNotice(state: permission)
+        }
+        if requestFailed {
+            Text("Couldn’t check access to notifications. Try again or open System Settings.")
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func setEnabled(_ enabled: Bool) {
+        guard !requesting else { return }
+        requestFailed = false
+        denied = false
+        guard enabled else { model.cpuAlerts = false; return }
+        requesting = true
+        Task {
+            defer { requesting = false }
+            do {
+                let authorized = try await permission.authorizeNotifications()
+                guard !Task.isCancelled else { return }
+                denied = !authorized
+                if authorized { model.cpuAlerts = true }
+            } catch { requestFailed = true }
+        }
     }
 }
 
 struct MonitorView: View {
     @Bindable var model: MonitorModel
+    @ObservedObject private var preferences = NavewayPreferences.shared
     @ViewState private var deviceHealth = false
     @ViewState private var details = false
-    @ViewState private var requesting = false
-    @ViewState private var notificationMessage: String?
+
+    private var sectionPicker: some View {
+        Picker("Monitor section", selection: $model.workspaceReadout) {
+            Text("Overview").tag(nil as MonitorReadout?)
+            ForEach(MonitorReadout.allCases) { readout in
+                Text(LocalizedStringKey(readout.rawValue)).tag(Optional(readout))
+            }
+        }
+    }
 
     var body: some View {
-        Form {
-            Section("This Mac") {
-                Button("Devices, Power and Network…", systemImage: "stethoscope") { deviceHealth = true }
+        VStack(spacing: 0) {
+            ViewThatFits(in: .horizontal) {
+                sectionPicker.pickerStyle(.segmented).labelsHidden().fixedSize()
+                sectionPicker.pickerStyle(.menu)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 20).padding(.vertical, 12)
+            Divider()
+            Form {
+                if let readout = model.workspaceReadout {
+                    Section(LocalizedStringKey(readout.rawValue)) {
+                        HardwareReadoutContent(model: model, readout: readout, chartHeight: 140)
+                    }
+                    Section {
+                        Toggle("Hardware monitoring", isOn: $model.monitoringEnabled)
+                        if model.monitoringEnabled { Toggle("Pause sampling", isOn: $model.paused) }
+                    }
+                } else {
+                    overview
+                }
+            }
+            .formStyle(.grouped)
+            .monospacedDigit()
+            .id(model.workspaceReadout)
+        }
+        .onChange(of: model.workspaceReadout) { details = false }
+        .navewaySheet(isPresented: $deviceHealth) { DeviceHealthView(activity: model.deviceActivity, thermalMenu: model.thermalMenu) }
+        .background {
+            MetricMenuPresentation { visibility in
+                model.setPageVisible(visibility.visible, detailsExpanded: details)
+            }
+        }
+    }
+
+    @ViewBuilder private var overview: some View {
+        Section("This Mac") {
+            Toggle("Hardware monitoring", isOn: $model.monitoringEnabled)
+            Button("Devices, Power and Network…", systemImage: "stethoscope") { deviceHealth = true }
+            if model.monitoringEnabled {
                 LabeledContent("CPU usage", value: SystemMetricsFormatter.percent(model.snapshot?.cpuUsagePercent))
                 LabeledContent("GPU usage", value: SystemMetricsFormatter.percent(model.snapshot?.gpuUsagePercent))
-                LabeledContent("Memory in use", value: SystemMetricsFormatter.bytes(model.snapshot?.memoryUsedBytes))
-                LabeledContent("Physical memory", value: SystemMetricsFormatter.bytes(model.snapshot?.memoryTotalBytes))
+                LabeledContent("Memory in use", value: HardwareDetailFormatting.memoryBytes(
+                    model.snapshot?.memoryUsedBytes, locale: preferences.locale))
+                LabeledContent("Physical memory", value: HardwareDetailFormatting.memoryBytes(
+                    model.snapshot?.memoryTotalBytes, locale: preferences.locale))
             }
-            Section("Usage · Last Two Minutes") {
-                let series: [(String, KeyPath<MonitorModel.Point, Double?>)] = [
-                    ("CPU", \.cpu), ("GPU", \.gpu), ("Memory", \.memory)
-                ]
-                if model.history.count < 2 {
-                    Text("Waiting for samples…").foregroundStyle(.secondary)
-                } else {
-                    Chart {
-                        ForEach(series, id: \.0) { name, keyPath in
-                            ForEach(model.history) { point in
-                                if let value = point[keyPath: keyPath] {
-                                    LineMark(x: .value("Time", point.date), y: .value("Usage %", value))
-                                        .foregroundStyle(by: .value("Metric", name))
-                                }
-                            }
-                        }
-                    }
-                    .chartYScale(domain: 0...100)
-                    .frame(height: 140)
-                    .accessibilityLabel("CPU, GPU and memory usage over time")
-                }
-            }
-            Section("Network transfer") {
-                LabeledContent("Upload", value: SystemMetricsFormatter.rate(model.snapshot?.networkUploadBytesPerSecond))
-                LabeledContent("Download", value: SystemMetricsFormatter.rate(model.snapshot?.networkDownloadBytesPerSecond))
-            }
-            Section("Details") {
-                DisclosureGroup("Hardware and Processes", isExpanded: $details) {
-                    if let snapshot = model.snapshot {
-                        if !snapshot.gpuDeviceNames.isEmpty {
-                            LabeledContent("GPU devices", value: snapshot.gpuDeviceNames.joined(separator: ", "))
-                        }
-                        if let cores = snapshot.logicalCoreCount {
-                            LabeledContent("Logical CPU cores", value: cores.formatted())
-                        }
-                        if !snapshot.cpuTopProcesses.isEmpty {
-                            Text("Top CPU processes").font(.headline)
-                            ForEach(snapshot.cpuTopProcesses) { process in
-                                LabeledContent(process.name, value: SystemMetricsFormatter.percent(process.cpuUsagePercent))
-                            }
-                        }
-                        if !snapshot.memoryTopProcesses.isEmpty {
-                            Text("Top memory processes").font(.headline)
-                            ForEach(snapshot.memoryTopProcesses) { process in
-                                LabeledContent(process.name, value: SystemMetricsFormatter.bytes(process.memoryBytes))
-                            }
-                        }
-                        if !snapshot.networkTopProcesses.isEmpty {
-                            Text("Top network processes").font(.headline)
-                            ForEach(snapshot.networkTopProcesses) { process in
-                                LabeledContent(process.name, value: "↑ " + SystemMetricsFormatter.rate(process.uploadBytesPerSecond)
-                                               + "  ↓ " + SystemMetricsFormatter.rate(process.downloadBytesPerSecond))
-                            }
-                        }
-                    } else { Text("Waiting for a sample…").foregroundStyle(.secondary) }
-                }
-                .onChange(of: details) { model.setDetailsVisible(details) }
-            }
-            Section("Displays and Alerts") {
-                ForEach(MonitorReadout.allCases) { readout in
-                    Toggle("Show \(readout.rawValue) in the menu bar", isOn: Binding(
-                        get: { model.readoutEnabled(readout) },
-                        set: { model.setReadout(readout, enabled: $0) }
-                    ))
-                }
-                HardwareMenuSettings(model: model)
-                Toggle("Notify on high CPU usage", isOn: Binding(
-                    get: { model.cpuAlerts },
-                    set: { enabled in
-                        if !enabled { model.cpuAlerts = false; notificationMessage = nil; return }
-                        requesting = true
-                        Task {
-                            defer { requesting = false }
-                            do {
-                                model.cpuAlerts = try await NavewayNotifications.shared.authorize()
-                                notificationMessage = model.cpuAlerts ? nil : "Allow notifications for Naveway in System Settings."
-                            } catch { notificationMessage = error.localizedDescription }
-                        }
-                    }
+        }
+        if model.monitoringEnabled { measurementSections }
+        Section("Displays and Alerts") {
+            ForEach(MonitorReadout.allCases) { readout in
+                Toggle("Show \(Text(LocalizedStringKey(readout.rawValue))) in the menu bar", isOn: Binding(
+                    get: { model.readoutEnabled(readout) },
+                    set: { model.setReadout(readout, enabled: $0) }
                 ))
-                .disabled(requesting)
-                Stepper("CPU threshold: \(model.cpuLimit)%", value: $model.cpuLimit, in: 5...100)
-                    .disabled(!model.cpuAlerts)
-                if let alert = model.alert { Text(alert).foregroundStyle(.orange) }
-                if let notificationMessage { Text(notificationMessage).foregroundStyle(.secondary) }
-                Button("Show Floating Monitor", systemImage: "macwindow") { model.showHUD() }
-                MonitorHUDSettings(model: model)
             }
-            ProjectionSettings(settings: model.projection)
+            HardwareMenuSettings(model: model)
+            CPUAlertControls(model: model)
+            Button("Show Floating Monitor", systemImage: "macwindow") { model.showHUD() }
+            MonitorHUDSettings(model: model)
+        }
+        ProjectionSettings(settings: model.projection)
+        if model.monitoringEnabled {
             Section {
                 if let date = model.snapshot?.sampledAt {
-                    LabeledContent("Last sample", value: date.formatted(date: .omitted, time: .standard))
+                    LabeledContent("Last sample", value: date.formatted(Date.FormatStyle(date: .omitted, time: .standard, locale: preferences.locale)))
                 }
                 Toggle("Pause sampling", isOn: $model.paused)
             } footer: {
                 Text("Samples every two seconds. A dash indicates that a reading is unavailable.")
             }
         }
-        .sheet(isPresented: $deviceHealth) { DeviceHealthView() }
-        .onAppear { model.setPageVisible(true) }
-        .onDisappear { model.setPageVisible(false) }
-        .formStyle(.grouped)
-        .monospacedDigit()
+    }
+
+    @ViewBuilder private var measurementSections: some View {
+        Section("Usage · Last Two Minutes") {
+            HardwareHistoryChart(history: model.history, readouts: [.cpu, .gpu, .memory], height: 140,
+                                 title: "CPU, GPU and memory usage over time")
+        }
+        Section("Network transfer") {
+            LabeledContent("Upload", value: SystemMetricsFormatter.rate(model.snapshot?.networkUploadBytesPerSecond))
+            LabeledContent("Download", value: SystemMetricsFormatter.rate(model.snapshot?.networkDownloadBytesPerSecond))
+        }
+        Section("Startup Disk") {
+            StartupDiskDetails(reading: model.currentDiskSpace)
+        }
+        Section("Details") {
+            DisclosureGroup("Hardware and Processes", isExpanded: $details) {
+                if model.paused {
+                    Text("Hardware sampling paused").foregroundStyle(.secondary)
+                } else if let snapshot = model.snapshot?.fresh() {
+                    ForEach(MonitorReadout.allCases.filter { $0 != .disk }) { readout in
+                        VStack(alignment: .leading, spacing: 7) {
+                            Text(LocalizedStringKey(readout.rawValue))
+                                .font(.headline).accessibilityAddTraits(.isHeader)
+                            HardwareDetailRows(readout: readout, snapshot: snapshot,
+                                               detailsAvailable: model.detailsAvailable(for: readout),
+                                               applicationMemory: readout == .memory ? model.applicationMemory : nil)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                } else {
+                    Text("Waiting for a sample…").foregroundStyle(.secondary)
+                }
+            }
+            .onChange(of: details) { model.setDetailsVisible(details) }
+        }
     }
 }

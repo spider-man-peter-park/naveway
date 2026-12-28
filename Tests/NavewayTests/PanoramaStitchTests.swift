@@ -10,11 +10,11 @@ struct PanoramaStitchTests {
         let diagonal = try #require(image.cropping(to: CGRect(x: 18, y: 20, width: 40, height: 40)))
         let back = try #require(image.cropping(to: CGRect(x: 7, y: 8, width: 40, height: 40)))
 
-        var panorama = try PanoramaStitch(first)
+        var panorama = try ScrollComposite(first)
         let firstOffset = try ScrollStitch.panoramaOffset(previous: first, next: diagonal)
         #expect(firstOffset == PanoramaOffset(x: 13, y: 11))
         let addedDiagonal = try panorama.append(diagonal)
-        #expect(addedDiagonal)
+        #expect(addedDiagonal == .extended)
         #expect(panorama.image.width == 53)
         #expect(panorama.image.height == 51)
         let topLeft = try #require(panorama.image.cropping(to: CGRect(x: 0, y: 0, width: 40, height: 40)))
@@ -24,11 +24,11 @@ struct PanoramaStitchTests {
         #expect(try pixels(right) == pixels(newRight))
 
         let addedBack = try panorama.append(back)
-        #expect(addedBack)
+        #expect(addedBack == .extended)
         #expect(panorama.image.width == 53)
         #expect(panorama.image.height == 52)
         let repeated = try panorama.append(back)
-        #expect(!repeated)
+        #expect(repeated == .unchanged)
     }
 
     @Test func rejectsAnchorMatchesWithDifferentOverlapPixels() throws {
@@ -36,13 +36,33 @@ struct PanoramaStitchTests {
         let altered = try fixture(changed: CGPoint(x: 25, y: 31))
         let left = try #require(initial.cropping(to: CGRect(x: 0, y: 0, width: 40, height: 40)))
         let right = try #require(altered.cropping(to: CGRect(x: 10, y: 12, width: 40, height: 40)))
-        var panorama = try PanoramaStitch(left)
+        var panorama = try ScrollComposite(left)
         #expect(throws: ScrollStitch.StitchError.overlap) {
             _ = try panorama.append(right)
         }
         #expect(panorama.image.width == 40)
         #expect(panorama.image.height == 40)
         #expect(try pixels(panorama.image) == pixels(left))
+    }
+
+    @Test func reverseFrameMustMatchEarlierCoverageBeforeItBecomesTheNextAnchor() throws {
+        let source = try fixture()
+        let changed = try fixture(changed: CGPoint(x: 10, y: 12))
+        let first = try #require(source.cropping(to: CGRect(x: 5, y: 9, width: 40, height: 40)))
+        let diagonal = try #require(source.cropping(to: CGRect(x: 18, y: 20, width: 40, height: 40)))
+        let reverseRect = CGRect(x: 7, y: 8, width: 40, height: 40)
+        let conflicting = try #require(changed.cropping(to: reverseRect))
+        let clean = try #require(source.cropping(to: reverseRect))
+
+        var panorama = try ScrollComposite(first)
+        #expect(try panorama.append(diagonal) == .extended)
+        let accepted = panorama.image
+        #expect(try ScrollStitch.panoramaOffset(previous: diagonal, next: conflicting) == PanoramaOffset(x: -11, y: -12))
+        #expect(throws: ScrollStitch.StitchError.overlap) { try panorama.append(conflicting) }
+        #expect(panorama.image === accepted && panorama.initialFrameOrigin == .zero)
+        #expect(try panorama.append(clean) == .extended)
+        #expect(panorama.initialFrameOrigin == CGPoint(x: 0, y: 1))
+        #expect(panorama.image.width == 53 && panorama.image.height == 52)
     }
 
     private func fixture(changed: CGPoint? = nil) throws -> CGImage {

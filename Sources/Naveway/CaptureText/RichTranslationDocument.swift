@@ -4,6 +4,7 @@ import WebKit
 
 struct RichTranslationDocument: View {
     let text: String
+    let markdownSource: BobMarkdownSource?
     @Environment(\.dismiss) private var dismiss
     @ViewState private var remoteImages = false
 
@@ -17,7 +18,8 @@ struct RichTranslationDocument: View {
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }.padding([.horizontal, .top])
             if let index = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "RichMarkdown") {
-                MarkdownWebDocument(text: text, index: index, remoteImages: remoteImages)
+                MarkdownWebDocument(text: text, index: index, remoteImages: remoteImages, markdownSource: markdownSource)
+                    .id(markdownSource)
                     .id(remoteImages)
             } else {
                 ScrollView { Text(text).textSelection(.enabled).padding() }
@@ -26,18 +28,26 @@ struct RichTranslationDocument: View {
     }
 }
 
-private struct MarkdownWebDocument: NSViewRepresentable {
+struct MarkdownWebDocument: NSViewRepresentable {
     let text: String
     let index: URL
     let remoteImages: Bool
+    let markdownSource: BobMarkdownSource?
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeNSView(context: Context) -> WKWebView {
+    static func configuration(markdownSource: BobMarkdownSource?, store: BobPluginStore = .shared) -> WKWebViewConfiguration {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
-        let view = WKWebView(frame: .zero, configuration: configuration)
+        if let markdownSource {
+            configuration.setURLSchemeHandler(BobMarkdownImageHandler(source: markdownSource, store: store), forURLScheme: "bob-plugin")
+        }
+        return configuration
+    }
+
+    func makeNSView(context: Context) -> WKWebView {
+        let view = WKWebView(frame: .zero, configuration: Self.configuration(markdownSource: markdownSource))
         let coordinator = context.coordinator
         coordinator.index = index
         coordinator.text = text
@@ -111,5 +121,57 @@ private struct MarkdownWebDocument: NSViewRepresentable {
                 }
             }
         }
+    }
+}
+
+@MainActor
+private final class BobMarkdownImageHandler: NSObject, WKURLSchemeHandler {
+    private let source: BobMarkdownSource
+    private let store: BobPluginStore
+    private var assets: Task<BobMarkdownAssets?, Never>?
+    private var loads: [ObjectIdentifier: Task<Void, Never>] = [:]
+
+    init(source: BobMarkdownSource, store: BobPluginStore) {
+        self.source = source
+        self.store = store
+    }
+
+    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        guard let url = urlSchemeTask.request.url, url.host == source.identifier else {
+            urlSchemeTask.didFailWithError(URLError(.unsupportedURL))
+            return
+        }
+        let key = ObjectIdentifier(urlSchemeTask)
+        let assets = loadAssets()
+        loads[key] = Task { [weak self] in
+            let image = await assets.value?.image(at: url)
+            guard !Task.isCancelled else { return }
+            self?.loads[key] = nil
+            guard let image else {
+                urlSchemeTask.didFailWithError(URLError(.resourceUnavailable))
+                return
+            }
+            let response = URLResponse(url: url, mimeType: image.mediaType,
+                                       expectedContentLength: image.data.count, textEncodingName: nil)
+            urlSchemeTask.didReceive(response)
+            urlSchemeTask.didReceive(image.data)
+            urlSchemeTask.didFinish()
+        }
+    }
+
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        loads.removeValue(forKey: ObjectIdentifier(urlSchemeTask))?.cancel()
+    }
+
+    private func loadAssets() -> Task<BobMarkdownAssets?, Never> {
+        if let assets { return assets }
+        let pending = Task { [store, source] in try? await store.markdownAssets(for: source) }
+        assets = pending
+        return pending
+    }
+
+    deinit {
+        assets?.cancel()
+        loads.values.forEach { $0.cancel() }
     }
 }

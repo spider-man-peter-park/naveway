@@ -3,7 +3,7 @@ import Foundation
 import IOKit
 import IOKit.ps
 
-struct CaptureDeviceActivity: Identifiable, Equatable {
+struct CaptureDeviceActivity: Identifiable, Equatable, Sendable {
     var id: String
     var name: String
     var kind: String

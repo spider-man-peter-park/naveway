@@ -1,9 +1,109 @@
-import Charts
 import CodexMeterCore
 import SwiftUI
 
+enum CodexLocalUsageReading {
+    case indexing
+    case unavailable
+    case measured(LocalDayUsage, total: Int)
+
+    init(logs: LogSnapshot?, now: Date) {
+        guard let logs else { self = .indexing; return }
+        guard let usage = logs.todayUsage, usage.matches(now) else { self = .unavailable; return }
+        if let total = usage.displayTotal(at: now) {
+            self = .measured(usage, total: total)
+        } else {
+            self = usage.isBackfilling ? .indexing : .unavailable
+        }
+    }
+}
+
+struct CodexLocalRefreshControl: View {
+    let model: CodexMetricsModel
+
+    var body: some View {
+        if !model.automaticLocalRefresh {
+            ViewThatFits(in: .horizontal) {
+                HStack { controls }
+                VStack(alignment: .leading, spacing: 6) { controls }
+            }
+        }
+    }
+
+    @ViewBuilder private var controls: some View {
+        Label("Local refresh paused", systemImage: "pause.circle").font(.caption).foregroundStyle(.secondary)
+        Button("Refresh local usage", systemImage: "arrow.clockwise") {
+            Task { await model.refreshLocal() }
+        }
+        .disabled(model.checkingLocal)
+    }
+}
+
+struct CodexLocalUsageSection: View {
+    let model: CodexMetricsModel
+    var inPopover = false
+    @Environment(\.locale) private var locale
+
+    var body: some View {
+        let reading = CodexLocalUsageReading(logs: model.readings.logs, now: model.now)
+        if inPopover {
+            VStack(alignment: .leading, spacing: 10) {
+                heading.font(.headline).accessibilityAddTraits(.isHeader)
+                rows(reading)
+                note(reading).font(.caption).foregroundStyle(.secondary)
+            }
+        } else {
+            Section {
+                rows(reading)
+            } header: {
+                heading
+            } footer: {
+                note(reading)
+            }
+        }
+    }
+
+    private var heading: some View {
+        Label("Today on this Mac", systemImage: DetailSection.today.symbol)
+    }
+
+    @ViewBuilder private func rows(_ reading: CodexLocalUsageReading) -> some View {
+        switch reading {
+        case .measured(let usage, let total):
+            LabeledContent("Total tokens") { CodexTokenValue(count: total) }
+            LabeledContent("Input tokens") { CodexTokenValue(count: usage.input) }
+            LabeledContent("Output tokens") { CodexTokenValue(count: usage.output) }
+            LabeledContent("Usage records", value: usage.responses.formatted(.number.locale(locale)))
+        case .indexing:
+            if model.automaticLocalRefresh || model.checkingLocal {
+                ProgressView("Reading local sessions…").controlSize(.small)
+            } else if model.readings.logs != nil {
+                Text("Local totals are incomplete. Refresh to continue.").foregroundStyle(.secondary)
+            }
+        case .unavailable:
+            Text("No readable Codex Desktop usage for today.").foregroundStyle(.secondary)
+        }
+        CodexLocalRefreshControl(model: model)
+    }
+
+    @ViewBuilder private func note(_ reading: CodexLocalUsageReading) -> some View {
+        switch reading {
+        case .measured(let usage, _) where usage.isBackfilling:
+            if model.automaticLocalRefresh || model.checkingLocal {
+                Text("Indexing recent sessions. Totals may increase as records are read.")
+            } else {
+                Text("Local totals are incomplete. Refresh to continue.")
+            }
+        case .measured(let usage, _) where usage.isPartial || !usage.logsAvailable:
+            Text("Some local records could not be included in the estimate.")
+        default:
+            Text("Estimated from Codex Desktop sessions in the current local day.")
+        }
+    }
+}
+
 struct CodexUsageSections: View {
     let model: CodexMetricsModel
+    @Environment(\.locale) private var locale
 
     nonisolated static var codexHome: URL {
         if let path = ProcessInfo.processInfo.environment["CODEX_HOME"], !path.isEmpty {
@@ -12,74 +112,42 @@ struct CodexUsageSections: View {
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
     }
 
-    private var logs: LogSnapshot? { model.readings.logs }
+    let section: UsageSection
+    let navigate: (UsageSection) -> Void
 
     var body: some View {
-        Section {
-            if let usage = logs?.todayUsage, let total = usage.displayTotal(at: Date()) {
-                LabeledContent("Total tokens", value: total.formatted())
-                LabeledContent("Input tokens", value: usage.input.formatted())
-                LabeledContent("Output tokens", value: usage.output.formatted())
-                LabeledContent("Responses", value: usage.responses.formatted())
-            } else if logs == nil || logs?.todayUsage?.isBackfilling == true {
-                ProgressView("Reading local sessions…").controlSize(.small)
-            } else {
-                Text("No readable Codex Desktop usage for today.").foregroundStyle(.secondary)
-            }
-        } header: {
-            Text("Today on this Mac")
-        } footer: {
-            if logs?.todayUsage?.isBackfilling == true {
-                Text("Indexing recent sessions. Totals may increase as records are read.")
-            } else if logs?.todayUsage?.isPartial == true {
-                Text("Some local records could not be included in the estimate.")
-            } else {
-                Text("Estimated from Codex Desktop sessions in the current local day.")
-            }
+        switch section {
+        case .overview:
+            CodexUsageOverview(model: model, navigate: navigate)
+        case .tokens:
+            CodexLocalUsageSection(model: model)
+            CodexAccountUsageSection(model: model)
+        case .responses:
+            Section("Last valid response in local logs") { CodexResponseDetails(model: model) }
+        case .limits:
+            limits
+        case .settings:
+            CodexMenuSettings(model: model)
+            QuotaReminderSettings(reminders: model.reminders)
         }
+    }
 
-        Section("Last valid response in local logs") {
-            if let sample = model.readings.lastValidResponse {
-                let speed = sample.tokensPerSecond.formatted(.number.precision(.fractionLength(1)))
-                LabeledContent("Effective output speed", value: "\(speed) tokens/s")
-                LabeledContent("Completed", value: sample.completedAt.formatted())
-                if logs?.hasUnmeasurableResponse == true {
-                    Text("A newer response has no measurable timing.").foregroundStyle(.secondary)
-                }
-                if logs?.historyIsUnattributed == true {
-                    Text("The session source is unknown and may be the Codex CLI.").foregroundStyle(.secondary)
-                }
-                DisclosureGroup("Recent measured responses") {
-                    responseChart(model.readings.validResponses)
-                    if logs?.historyBackfilling == true {
-                        Text("More measurable responses may appear while local logs are indexed.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            } else {
-                Text("No measurable response timing is available.").foregroundStyle(.secondary)
-            }
-        }
-
+    @ViewBuilder private var limits: some View {
         Section {
+            CodexSubscriptionSummary(account: model.accountInfo, checking: model.checkingAccount)
             if let quota = model.readings.displayQuota {
+                CodexQuotaStatus(summary: model.quotaFocus())
                 if let window = quota.fiveHour { quotaRow("5-hour window", window: window) }
-                if let window = quota.weekly { quotaRow("Weekly window", window: window) }
-                LabeledContent(model.quotaIsCached ? "Cached reading" : "Account checked", value: quota.updatedAt.formatted())
+                if let window = quota.weekly { quotaRow("7-day window", window: window) }
+                CodexQuotaReadingDate(snapshot: quota, cached: model.quotaIsCached)
+            } else if model.checkingQuota {
+                Text("Checking plan limits…").foregroundStyle(.secondary)
+            } else {
+                Text("Quota is unavailable. Refresh to check the account.").foregroundStyle(.secondary)
             }
-            if let credits = (model.readings.accountQuota ?? logs?.cachedQuota)?.resetCredits {
-                LabeledContent("Available reset credits", value: credits.availableCount.formatted())
-                if let available = credits.credits?.filter({ $0.status.lowercased() == "available" }) {
-                    ForEach(available) { credit in
-                        if let expiry = credit.expiresAt {
-                            LabeledContent(credit.title ?? credit.resetType, value: expiry.formatted())
-                        }
-                    }
-                }
-            }
-            if let error = model.quotaError { Text(error).foregroundStyle(.secondary) }
-            Button(model.checkingQuota ? "Checking account…" : "Check Codex account quota", systemImage: "arrow.clockwise") {
+            if !model.checkingQuota, let error = model.quotaError { Text(LocalizedStringKey(error)).foregroundStyle(.secondary) }
+            Button(LocalizedStringKey(model.checkingQuota ? "Checking account…" : "Check Codex account quota"),
+                   systemImage: "arrow.clockwise") {
                 Task { await model.refresh(.weekly) }
             }
             .disabled(model.checkingQuota)
@@ -89,73 +157,21 @@ struct CodexUsageSections: View {
             Text("Check the account to request current limits using your Codex sign-in.")
         }
 
-        Section("Account usage") {
-            if let account = model.accountInfo {
-                if let plan = account.planType { LabeledContent("Plan", value: plan) }
-                if let summary = account.summary {
-                    statsRow("Lifetime tokens", summary.lifetimeTokens)
-                    statsRow("Peak daily tokens", summary.peakDailyTokens)
-                    statsRow("Current streak (days)", summary.currentStreakDays)
-                    statsRow("Longest streak (days)", summary.longestStreakDays)
-                    statsRow("Longest turn (seconds)", summary.longestRunningTurnSec)
-                }
-                if let buckets = account.dailyUsageBuckets, let series = TokenUsageSeries(buckets: buckets) {
-                    chart(series)
-                    DisclosureGroup("Reported daily history") {
-                        ForEach(buckets.sorted { $0.startDate > $1.startDate }) { bucket in
-                            LabeledContent(bucket.startDate, value: bucket.tokens.formatted())
-                        }
-                    }
-                }
-                LabeledContent(account.isStale ? "Last successful account check" : "Account checked",
-                               value: account.updatedAt.formatted())
-            }
-            if let error = model.accountError { Text(error).foregroundStyle(.secondary) }
-            Button(model.checkingAccount ? "Checking account history…" : "Check account usage", systemImage: "arrow.clockwise") {
-                Task { await model.refreshAccount() }
-            }
-            .disabled(model.checkingAccount)
+        Section("Reset credits") {
+            CodexResetCreditsDetails(model: model)
         }
     }
 
-    private func quotaRow(_ title: String, window: QuotaWindow) -> some View {
+    private func quotaRow(_ title: LocalizedStringKey, window: QuotaWindow) -> some View {
         LabeledContent(title) {
             VStack(alignment: .trailing) {
-                Text("\(SystemMetricsFormatter.percent(window.remainingPercent)) remaining")
+                Text("\(window.remainingPercentLabel) remaining")
                 if let reset = window.resetsAt {
-                    Text("Reset time · \(reset.formatted())").font(.caption).foregroundStyle(.secondary)
+                    let timestamp = reset.formatted(.dateTime.year().month().day().hour().minute().locale(locale))
+                    Text("Reset time · \(timestamp)").font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
     }
 
-    @ViewBuilder private func statsRow(_ title: String, _ value: Int?) -> some View {
-        if let value { LabeledContent(title, value: value.formatted()) }
-    }
-
-    private func chart(_ series: TokenUsageSeries) -> some View {
-        Chart(series.days) { day in
-            if let tokens = day.tokens {
-                BarMark(x: .value("Account date", day.shortLabel), y: .value("Tokens", tokens))
-            }
-        }
-        .chartXScale(domain: series.days.map(\.shortLabel))
-        .frame(height: 150)
-        .chartYAxis { AxisMarks(position: .leading) }
-        .accessibilityLabel("Account token usage by reported day")
-    }
-
-    private func responseChart(_ samples: [TPSSample]) -> some View {
-        Chart(samples) { sample in
-            LineMark(x: .value("Completed", sample.completedAt),
-                     y: .value("Tokens per second", sample.tokensPerSecond))
-            PointMark(x: .value("Completed", sample.completedAt),
-                      y: .value("Tokens per second", sample.tokensPerSecond))
-                .accessibilityLabel(Text(sample.completedAt.formatted()))
-                .accessibilityValue(Text(sample.tokensPerSecond.formatted(.number.precision(.fractionLength(1))) + " TPS"))
-        }
-        .frame(height: 140)
-        .chartYAxis { AxisMarks(position: .leading) }
-        .accessibilityLabel("Measured local Codex response speeds")
-    }
 }

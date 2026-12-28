@@ -1,6 +1,6 @@
 {
   "identifier": "io.github.naveway.google.translation",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "name": "Google Cloud Translation",
   "category": "translate",
   "author": "Naveway contributors",

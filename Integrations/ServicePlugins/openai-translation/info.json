@@ -1,13 +1,14 @@
 {
   "identifier": "io.github.naveway.openai.translation",
-  "version": "1.0.0",
+  "version": "1.1.4",
   "name": "OpenAI",
   "category": "translate",
   "author": "Naveway contributors",
-  "homepage": "https://platform.openai.com/docs/api-reference/chat/create",
+  "homepage": "https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create",
   "summary": "Translate with your OpenAI account and selected model.",
   "minBobVersion": "1.21.0",
   "navewayHost": "api.openai.com",
+  "navewayGeneration": "openAI",
   "options": [
     {
       "identifier": "key",
@@ -24,6 +25,60 @@
       "textConfig": {
         "type": "visible"
       }
-    }
+    },
+    {
+      "identifier": "reasoningEffort",
+      "type": "menu",
+      "title": "Reasoning Effort",
+      "defaultValue": "default",
+      "menuValues": [
+        {"title": "Provider Default", "value": "default"},
+        {"title": "Off", "value": "none"},
+        {"title": "Minimal", "value": "minimal"},
+        {"title": "Low", "value": "low"},
+        {"title": "Medium", "value": "medium"},
+        {"title": "High", "value": "high"},
+        {"title": "Extra High", "value": "xhigh"},
+        {"title": "Maximum", "value": "max"}
+      ],
+      "navewayMenuByModel": [
+        {
+          "models": ["gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"],
+          "values": ["none", "low", "medium", "high", "xhigh", "max"]
+        },
+        {
+          "models": ["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"],
+          "values": ["low", "medium", "high", "xhigh", "max"]
+        },
+        {
+          "models": ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.2"],
+          "values": ["none", "low", "medium", "high", "xhigh"]
+        },
+        {"models": ["gpt-5.1"], "values": ["none", "low", "medium", "high"]},
+        {"models": ["gpt-5", "gpt-5-mini", "gpt-5-nano"], "values": ["minimal", "low", "medium", "high"]},
+        {"models": ["o1", "o3", "o3-mini", "o4-mini"], "values": ["low", "medium", "high"]},
+        {
+          "models": ["gpt-4.1", "gpt-4.1-mini", "gpt-4.1-nano", "gpt-4o", "gpt-4o-mini", "gpt-4-turbo", "gpt-4", "gpt-3.5-turbo"],
+          "values": []
+        }
+      ]
+    },
+    {
+      "identifier": "responseMode",
+      "type": "menu",
+      "title": "Response Delivery",
+      "defaultValue": "complete",
+      "menuValues": [
+        {"title": "Complete Response", "value": "complete"},
+        {"title": "Stream Response", "value": "stream"}
+      ]
+    },
+    {"identifier": "promptMode", "type": "menu", "title": "Prompt Mode", "defaultValue": "translation", "menuValues": [
+      {"title": "Default Translation", "value": "translation"}, {"title": "Custom Prompt", "value": "custom"}
+    ]},
+    {"identifier": "rolePrompt", "type": "text", "title": "Role Instructions", "textConfig": {"type": "visible"}},
+    {"identifier": "userPrompt", "type": "text", "title": "User Instructions", "textConfig": {"type": "visible"}},
+    {"identifier": "maxOutputTokens", "type": "text", "title": "Maximum Output Tokens", "textConfig": {"type": "visible"}},
+    {"identifier": "temperature", "type": "text", "title": "Temperature", "textConfig": {"type": "visible"}}
   ]
 }

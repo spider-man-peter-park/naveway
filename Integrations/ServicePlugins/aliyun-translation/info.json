@@ -1,0 +1,47 @@
+{
+  "identifier": "io.github.naveway.aliyun.translation",
+  "version": "1.0.0",
+  "name": "Alibaba Cloud Machine Translation",
+  "category": "translate",
+  "author": "Naveway contributors",
+  "homepage": "https://help.aliyun.com/en/machine-translation/developer-reference/api-reference-machine-translation-universal-version-call-guide",
+  "summary": "Translate with Alibaba Cloud Machine Translation General Edition.",
+  "minBobVersion": "1.21.0",
+  "navewayHost": "mt.cn-hangzhou.aliyuncs.com",
+  "options": [
+    {
+      "identifier": "region",
+      "type": "menu",
+      "title": "Alibaba Cloud Region",
+      "defaultValue": "cn-hangzhou",
+      "menuValues": [
+        {"title": "Hangzhou", "value": "cn-hangzhou"},
+        {"title": "Singapore", "value": "ap-southeast-1"}
+      ]
+    },
+    {
+      "identifier": "key",
+      "type": "text",
+      "title": "Alibaba Cloud AccessKey ID",
+      "textConfig": {
+        "type": "secure"
+      }
+    },
+    {
+      "identifier": "secret",
+      "type": "text",
+      "title": "Alibaba Cloud AccessKey Secret",
+      "textConfig": {
+        "type": "secure"
+      }
+    },
+    {
+      "identifier": "token",
+      "type": "text",
+      "title": "Alibaba Cloud Security Token (optional)",
+      "textConfig": {
+        "type": "secure"
+      }
+    }
+  ]
+}

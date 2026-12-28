@@ -1,0 +1,43 @@
+{
+  "identifier": "io.github.naveway.openrouter.translation",
+  "version": "1.0.4",
+  "name": "OpenRouter",
+  "category": "translate",
+  "author": "Naveway contributors",
+  "homepage": "https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion",
+  "summary": "Translate with your OpenRouter account and selected model.",
+  "minBobVersion": "1.21.0",
+  "navewayHost": "openrouter.ai",
+  "navewayGeneration": "chat",
+  "options": [
+    {
+      "identifier": "key",
+      "type": "text",
+      "title": "API key",
+      "textConfig": {"type": "secure"}
+    },
+    {
+      "identifier": "model",
+      "type": "text",
+      "title": "Model ID",
+      "textConfig": {"type": "visible"}
+    },
+    {
+      "identifier": "responseMode",
+      "type": "menu",
+      "title": "Response Delivery",
+      "defaultValue": "complete",
+      "menuValues": [
+        {"title": "Complete Response", "value": "complete"},
+        {"title": "Stream Response", "value": "stream"}
+      ]
+    },
+    {"identifier": "promptMode", "type": "menu", "title": "Prompt Mode", "defaultValue": "translation", "menuValues": [
+      {"title": "Default Translation", "value": "translation"}, {"title": "Custom Prompt", "value": "custom"}
+    ]},
+    {"identifier": "rolePrompt", "type": "text", "title": "Role Instructions", "textConfig": {"type": "visible"}},
+    {"identifier": "userPrompt", "type": "text", "title": "User Instructions", "textConfig": {"type": "visible"}},
+    {"identifier": "maxOutputTokens", "type": "text", "title": "Maximum Output Tokens", "textConfig": {"type": "visible"}},
+    {"identifier": "temperature", "type": "text", "title": "Temperature", "textConfig": {"type": "visible"}}
+  ]
+}

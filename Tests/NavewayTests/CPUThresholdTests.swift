@@ -1,7 +1,103 @@
+import CodexMeterCore
+import Foundation
 import Testing
+import UserNotifications
 @testable import Naveway
 
 struct CPUThresholdTests {
+    @MainActor private final class Fixture {
+        let domain = "NavewayTests.CPUAlerts." + UUID().uuidString
+        var requests: [UNNotificationRequest] = []
+        var completions: [@MainActor (Bool) -> Void] = []
+        var cleared = 0
+
+        func makeModel() throws -> MonitorModel {
+            let defaults = try #require(UserDefaults(suiteName: domain))
+            defaults.set(true, forKey: "monitor.cpuNotifications")
+            defaults.set(85, forKey: "monitor.cpuLimit")
+            return MonitorModel(defaults: defaults, deviceActivity: DeviceActivityObserver(defaults: defaults, discover: { [] }),
+                                thermalMenu: ThermalMenu(defaults: defaults, read: { HardwareReadings() }),
+                                sendCPUAlert: { request, finish in
+                                    self.requests.append(request)
+                                    self.completions.append(finish)
+                                }, clearPendingCPUAlert: { self.cleared += 1 })
+        }
+
+        func cleanUp() { UserDefaults.standard.removePersistentDomain(forName: domain) }
+    }
+
+    @MainActor @Test func deduplicatesNotificationsUntilAFullRecoveryAndDiscardsALateFailure() throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        let model = try fixture.makeModel()
+        func sample(_ value: Double?) {
+            model.accept(SystemMetricsSnapshot(sampledAt: Date(), cpuUsagePercent: value), screenLocked: true)
+        }
+        sample(86)
+        sample(97)
+        sample(nil)
+        sample(82)
+        let request = try #require(fixture.requests.first)
+        #expect(fixture.requests.count == 1)
+        #expect(request.identifier == NavewayNotificationRoute.cpuIdentifier)
+        #expect(request.content.body == model.alert)
+        #expect(request.content.body.contains("86") && request.content.body.contains("85"))
+        sample(81)
+        #expect(model.alert == nil)
+        sample(86)
+        try #require(fixture.completions.count == 2)
+        fixture.completions[0](false)
+        #expect(!model.cpuNotificationFailed)
+        fixture.completions[1](false)
+        #expect(model.cpuNotificationFailed && model.alert != nil)
+        sample(95)
+        #expect(fixture.requests.count == 2)
+        sample(80)
+        #expect(!model.cpuNotificationFailed && model.alert == nil)
+        sample(89)
+        try #require(fixture.completions.count == 3)
+        fixture.completions[2](true)
+        #expect(!model.cpuNotificationFailed && model.alert != nil)
+    }
+
+    @MainActor @Test func thresholdEditsAndTurningOffWhilePausedDiscardOldNotificationCallbacks() throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        let model = try fixture.makeModel()
+        let high = SystemMetricsSnapshot(sampledAt: Date(), cpuUsagePercent: 93)
+        model.accept(high, screenLocked: false)
+        let first = try #require(fixture.completions.first)
+        model.cpuLimit = 90
+        first(false)
+        #expect(!model.cpuNotificationFailed && model.alert == nil)
+        model.accept(high, screenLocked: false)
+        try #require(fixture.completions.count == 2)
+        model.paused = true
+        #expect(model.alert != nil)
+        model.cpuAlerts = false
+        fixture.completions[1](false)
+        #expect(!model.cpuNotificationFailed && model.alert == nil)
+        #expect(fixture.cleared == 2)
+        model.cpuAlerts = true
+        model.accept(high, screenLocked: false)
+        #expect(fixture.requests.count == 2 && model.alert == nil)
+    }
+
+    @MainActor @Test func switchingOffHardwareMonitoringClearsAFailedAlertButKeepsOptIn() throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        let model = try fixture.makeModel()
+        let high = SystemMetricsSnapshot(sampledAt: Date(), cpuUsagePercent: 91)
+        model.accept(high, screenLocked: false)
+        let finish = try #require(fixture.completions.first)
+        finish(false)
+        #expect(model.cpuNotificationFailed)
+        model.monitoringEnabled = false
+        model.accept(high, screenLocked: false)
+        #expect(model.cpuAlerts && !model.cpuNotificationFailed && model.alert == nil)
+        #expect(fixture.requests.count == 1)
+    }
+
     @Test func alertsOnceUntilUsageDropsBelowHysteresis() {
         var threshold = CPUThreshold()
         let sequence: [(Double?, Bool)] = [

@@ -1,9 +1,57 @@
+import Darwin
 import Foundation
 import NavewaySensors
 
 struct HardwareReadings {
     var temperatures: [String: Double] = [:]
     var fans: [Int: Double] = [:]
+
+    var hottest: (key: String, value: Double)? {
+        temperatures.max { lhs, rhs in
+            lhs.value == rhs.value ? lhs.key > rhs.key : lhs.value < rhs.value
+        }
+    }
+}
+
+enum CPUTemperatureKeys {
+    static let current = keys(for: processorName())
+
+    private static func processorName() -> String {
+        var size = 128
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctlbyname("machdep.cpu.brand_string", &buffer, &size, nil, 0) == 0 else { return "" }
+        return String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
+    }
+
+    static func keys(for processor: String) -> [String] {
+        // AppleSMC uses case-sensitive probe identifiers. Several probes can belong to one core.
+        // Hardware references: github.com/dkorunic/iSMC/blob/master/src/temp.txt and
+        // github.com/sebhildebrandt/macos-smc/blob/main/docs/smc-keys.md.
+        func bank(_ prefix: String, _ suffixes: String) -> [String] {
+            suffixes.map { prefix + String($0) }
+        }
+        let parts = processor.split(separator: " ")
+        guard parts.first == "Apple", parts.count >= 2 else { return legacy }
+        switch parts[1] {
+        case "M1":
+            let probes = "01245689ACDEGHIKLMOPQSTUWXYabc"
+            return bank("Tp0", probes) + (parts.last == "Ultra" ? bank("Tp2", probes) : [])
+        case "M2":
+            return bank("Tp0", "01245689ACDEWXYabcefgijkmnoqrs") +
+                bank("Tp1", "678ABCEFGIJKMNOghiklmopqstu") + bank("Te0", "456")
+        case "M3":
+            return bank("Tp0", "01245689ACDEGHIKLMOPQSTUVWXYabcefghijkmnoqrsuvwyz") +
+                bank("Tp1", "0678EFGIJKQRS") + bank("Te0", "456GHIKLMPQRST")
+        case "M4":
+            return bank("Tp0", "01245689ACDEGHIKLMOPQSTUVWXYZabcdefgik") + bank("Te0", "45689AGHIRST")
+        case "M5":
+            return bank("Tp0", "048CGKORUXadgjmpuy")
+        default:
+            return legacy
+        }
+    }
+
+    private static let legacy = ["TC0P", "TC0D", "TC0E"] + (0...16).map { String(format: "Tp%02d", $0) }
 }
 
 enum HardwareSensorValue {
@@ -34,8 +82,7 @@ actor HardwareSensors {
         guard SMCOpen() == 0 else { return HardwareReadings() }
         defer { _ = SMCClose() }
         var temperatures: [String: Double] = [:], fans: [Int: Double] = [:]
-        let temperatureKeys = ["TC0P", "TC0D", "TC0E"] + (0...16).map { String(format: "Tp%02d", $0) }
-        for key in temperatureKeys {
+        for key in CPUTemperatureKeys.current {
             if let value = readKey(key) { temperatures[key] = value }
         }
         for index in 0...9 {

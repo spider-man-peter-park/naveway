@@ -2,27 +2,119 @@ import Foundation
 import Security
 import SwiftUI
 import Translation
-import UniformTypeIdentifiers
 
-private enum TranslationProviderError: LocalizedError {
+enum TranslationProviderError: LocalizedError {
     case credential(OSStatus)
     case missingKey
+    case invalidKey
     case requestFailed(Int)
     case emptyResponse
     case unsupportedProvider
+    case unsupportedLanguage(String)
+    case unexpectedTranslationCount
+    case textExceedsRequestLimit
 
-    var errorDescription: String? {
+    var errorDescription: String? { String(localized: localizedMessage) }
+
+    var localizedMessage: LocalizedStringResource {
         switch self {
-        case .credential(let status): "Could not access the translation key in Keychain (\(status))."
+        case .credential(let status): "Could not access the translation key in Keychain (\(String(status)))."
         case .missingKey: "Save a DeepL API key before translating with this service."
-        case .requestFailed(let code): "DeepL returned HTTP \(code). Check your key and plan."
+        case .invalidKey: "The DeepL API key contains spaces, line breaks or control characters. Paste a single key."
+        case .requestFailed(let code): "DeepL returned HTTP \(String(code)). Check your key and plan."
         case .emptyResponse: "The service returned no translated text."
         case .unsupportedProvider: "This provider does not use the DeepL API."
+        case .unsupportedLanguage(let code): "This service does not support \(code)."
+        case .unexpectedTranslationCount: "DeepL returned an unexpected number of translations."
+        case .textExceedsRequestLimit: "A recognized text block exceeds the DeepL request size limit."
         }
     }
 }
 
-private enum TranslationKeychain {
+struct DeepLKeyDraft {
+    private var plan: TranslationProvider?
+    private var value = ""
+
+    var hasChanges: Bool { !value.isEmpty }
+
+    mutating func edit(_ input: String, for provider: TranslationProvider) {
+        guard provider != .apple, !input.isEmpty else { self = Self(); return }
+        plan = provider
+        value = input
+    }
+
+    func text(for provider: TranslationProvider) -> String {
+        plan == provider ? value : ""
+    }
+
+    mutating func select(_ provider: TranslationProvider, externalID: String?) {
+        if externalID != nil || plan != provider { self = Self() }
+    }
+
+    static func normalized(_ value: String, for provider: TranslationProvider) throws -> String {
+        guard provider != .apple else { throw TranslationProviderError.unsupportedProvider }
+        let key = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { throw TranslationProviderError.missingKey }
+        guard key.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.union(.controlCharacters)) == nil else {
+            throw TranslationProviderError.invalidKey
+        }
+        return key
+    }
+
+    mutating func save(for provider: TranslationProvider, write: (String, TranslationProvider) throws -> Void) throws {
+        let key = try Self.normalized(text(for: provider), for: provider)
+        try write(key, provider)
+        self = Self()
+    }
+}
+
+struct DeepLKeyEditor: View {
+    let provider: TranslationProvider
+    @Binding var draft: DeepLKeyDraft
+    @Binding var model: DeepLModel
+    @Binding var message: LocalizedStringResource?
+    var write: (String, TranslationProvider) throws -> Void = TranslationKeychain.save
+
+    var body: some View {
+        let key = draft.text(for: provider)
+        let valid = (try? DeepLKeyDraft.normalized(key, for: provider)) != nil
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                SecureField("\(provider.rawValue) API key", text: Binding(get: { draft.text(for: provider) }, set: {
+                    draft.edit($0, for: provider)
+                    message = nil
+                }))
+                .id(provider)
+                Button("Save Key") {
+                    do {
+                        try draft.save(for: provider, write: write)
+                        message = "Saved the \(provider.rawValue) key in Keychain."
+                    } catch { message = LocalizedStringResource(translationError: error) }
+                }
+                .disabled(!valid)
+                Button("Clear Field") {
+                    draft = DeepLKeyDraft()
+                    message = nil
+                }
+                .disabled(key.isEmpty)
+            }
+            if !key.isEmpty && !valid {
+                TranslationMessageView(message: TranslationProviderError.invalidKey.localizedMessage)
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else if !key.isEmpty {
+                Text("Save the new \(provider.rawValue) key or clear the field before translating. Clearing the field keeps the saved key.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("DeepL receives the text when you press Translate.").foregroundStyle(.secondary)
+            }
+            Picker("DeepL Model", selection: $model) {
+                ForEach(DeepLModel.allCases) { model in Text(LocalizedStringKey(model.title)).tag(model) }
+            }
+        }
+    }
+}
+
+enum TranslationKeychain {
     private static func query(for provider: TranslationProvider) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
@@ -32,6 +124,7 @@ private enum TranslationKeychain {
     }
 
     static func save(_ key: String, for provider: TranslationProvider) throws {
+        let key = try DeepLKeyDraft.normalized(key, for: provider)
         let query = query(for: provider)
         let value = [kSecValueData as String: Data(key.utf8)]
         var status = SecItemUpdate(query as CFDictionary, value as CFDictionary)
@@ -42,14 +135,69 @@ private enum TranslationKeychain {
     }
 
     static func read(for provider: TranslationProvider) throws -> String {
+        guard provider != .apple else { throw TranslationProviderError.unsupportedProvider }
+        guard let key = try readIfPresent(for: provider) else { throw TranslationProviderError.missingKey }
+        return key
+    }
+
+    private static func readIfPresent(for provider: TranslationProvider) throws -> String? {
         var lookup = query(for: provider)
         lookup[kSecReturnData as String] = true
         var value: CFTypeRef?
         let status = SecItemCopyMatching(lookup as CFDictionary, &value)
-        if status == errSecItemNotFound { throw TranslationProviderError.missingKey }
+        if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = value as? Data,
               let key = String(data: data, encoding: .utf8) else { throw TranslationProviderError.credential(status) }
         return key
+    }
+
+    static func backupKeys() throws -> [String: String] {
+        var keys: [String: String] = [:]
+        for provider in [TranslationProvider.deepLFree, .deepLPro] {
+            if let key = try readIfPresent(for: provider), !key.isEmpty { keys[provider.rawValue] = key }
+        }
+        return keys
+    }
+
+    static func restoreMissingKeys(_ keys: [String: String]) -> Int {
+        var failures = 0
+        for provider in [TranslationProvider.deepLFree, .deepLPro] {
+            guard let value = keys[provider.rawValue] else { continue }
+            guard let key = try? DeepLKeyDraft.normalized(value, for: provider) else { failures += 1; continue }
+            var item = query(for: provider)
+            item[kSecValueData as String] = Data(key.utf8)
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            let status = SecItemAdd(item as CFDictionary, nil)
+            if status != errSecSuccess && status != errSecDuplicateItem { failures += 1 }
+        }
+        return failures
+    }
+}
+
+enum DeepLModel: String, CaseIterable, Identifiable, Sendable {
+    case serviceDefault = "default"
+    case preferQuality = "prefer_quality_optimized"
+    case quality = "quality_optimized"
+    case latency = "latency_optimized"
+
+    static let freeKey = "translation.deepL.freeModel"
+    static let proKey = "translation.deepL.proModel"
+    var id: Self { self }
+    var requestValue: String? { self == .serviceDefault ? nil : rawValue }
+
+    var title: String {
+        switch self {
+        case .serviceDefault: "Service Default"
+        case .preferQuality: "Prefer Quality"
+        case .quality: "Quality Optimized"
+        case .latency: "Latency Optimized"
+        }
+    }
+
+    static func selected(for provider: TranslationProvider, defaults: UserDefaults = .standard) -> Self {
+        guard provider != .apple else { return .serviceDefault }
+        let key = provider == .deepLFree ? freeKey : proKey
+        return defaults.string(forKey: key).flatMap(Self.init(rawValue:)) ?? .serviceDefault
     }
 }
 
@@ -57,6 +205,7 @@ struct DeepLRequest: Encodable {
     let text: [String]
     let target_lang: String
     let source_lang: String?
+    let model_type: String?
 
     struct Response: Decodable {
         struct Result: Decodable {
@@ -66,56 +215,123 @@ struct DeepLRequest: Encodable {
         let translations: [Result]
     }
 
-    static func request(for context: TranslationContext, key: String) throws -> URLRequest {
-        guard context.provider != .apple else { throw TranslationProviderError.unsupportedProvider }
+    static func request(for context: TranslationContext, key: String, model: DeepLModel = .serviceDefault) throws -> URLRequest {
+        try request(text: [context.text], for: context, key: key, model: model)
+    }
+
+    private static func request(text: [String], for context: TranslationContext, key: String, model: DeepLModel) throws -> URLRequest {
+        let key = try DeepLKeyDraft.normalized(key, for: context.provider)
         guard let url = URL(string: "https://\(context.provider.host)/v2/translate") else { throw URLError(.badURL) }
         var request = URLRequest(url: url, timeoutInterval: 25)
         request.httpMethod = "POST"
         request.setValue("DeepL-Auth-Key " + key, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(Self(
-            text: [context.text], target_lang: context.target.deepLCode, source_lang: context.sourceLanguage?.deepLSourceCode
+            text: text, target_lang: context.target.deepLCode, source_lang: context.sourceLanguage?.deepLSourceCode,
+            model_type: (context.deepLModel ?? model).requestValue
         ))
         return request
+    }
+
+    static func batchRequests(_ texts: [String], for context: TranslationContext, key: String,
+                              model: DeepLModel) throws -> [(request: URLRequest, count: Int)] {
+        var requests: [(request: URLRequest, count: Int)] = []
+        func append(_ batch: ArraySlice<String>) throws {
+            let request = try request(text: Array(batch), for: context, key: key, model: model)
+            if let body = request.httpBody, body.count <= 128 * 1024 {
+                requests.append((request, batch.count))
+            } else {
+                guard batch.count > 1 else { throw TranslationProviderError.textExceedsRequestLimit }
+                let middle = batch.startIndex + batch.count / 2
+                try append(batch[..<middle])
+                try append(batch[middle...])
+            }
+        }
+        for start in stride(from: 0, to: texts.count, by: 50) {
+            try append(texts[start..<min(start + 50, texts.count)])
+        }
+        return requests
+    }
+
+    static func batchTexts(from data: Data, expectedCount: Int) throws -> [String] {
+        let translations = try JSONDecoder().decode(Response.self, from: data).translations
+        guard translations.count == expectedCount else { throw TranslationProviderError.unexpectedTranslationCount }
+        return translations.map(\.text)
+    }
+
+    static func translateBatch(_ texts: [String], for context: TranslationContext) async throws -> [String] {
+        guard context.provider != .apple else { throw TranslationProviderError.unsupportedProvider }
+        let key = try TranslationKeychain.read(for: context.provider)
+        let batches = try batchRequests(texts, for: context, key: key, model: .selected(for: context.provider))
+        var translations: [String] = []
+        for batch in batches {
+            try Task.checkCancellation()
+            let data = try await response(to: batch.request)
+            try Task.checkCancellation()
+            translations.append(contentsOf: try batchTexts(from: data, expectedCount: batch.count))
+        }
+        return translations
     }
 
     static func translate(_ context: TranslationContext) async throws -> TranslationComparisonPayload {
         guard context.provider != .apple else { throw TranslationProviderError.unsupportedProvider }
         let key = try TranslationKeychain.read(for: context.provider)
-        let request = try request(for: context, key: key)
-        let (data, response) = try await URLSession.shared.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200 else { throw TranslationProviderError.requestFailed(status) }
+        let request = try request(for: context, key: key, model: .selected(for: context.provider))
+        let data = try await response(to: request)
         let decoded = try JSONDecoder().decode(Response.self, from: data)
         guard let result = decoded.translations.first, !result.text.isEmpty else {
             throw TranslationProviderError.emptyResponse
         }
         return TranslationComparisonPayload(text: result.text, detectedSourceLanguage: result.detected_source_language)
     }
+
+    private static func response(to request: URLRequest) async throws -> Data {
+        let proxy = try TranslationServiceProxy.current()
+        let session: URLSession
+        if let proxy {
+            let config = URLSessionConfiguration.ephemeral
+            config.urlCredentialStorage = nil
+            config.httpCookieStorage = nil
+            config.urlCache = nil
+            proxy.apply(to: config)
+            session = URLSession(configuration: config)
+        } else {
+            session = .shared
+        }
+        defer { if proxy != nil { session.finishTasksAndInvalidate() } }
+        let (data, response) = try await session.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else { throw TranslationProviderError.requestFailed(status) }
+        return data
+    }
 }
 
 @available(macOS 15.0, *)
 struct TranslationWorkspace: View {
-    let text: String
+    @Binding var text: String
+    @FocusState private var editing: Bool
+    @AppStorage(QuickTranslationTextSize.key) private var textSize = QuickTranslationTextSize.standard
     @Environment(\.dismiss) private var dismiss
-    @AppStorage("translation.saveHistory") private var saveHistory = false
-    @AppStorage("translation.history") private var savedHistory = Data()
-    @AppStorage("translation.recentHistoryLimit") private var recentLimit = 50
+    @Environment(\.locale) private var locale
+    @ObservedObject private var library = TranslationHistoryStore.shared
     @AppStorage("translation.singleProvider") private var provider: TranslationProvider = .apple
     @AppStorage("bob.workflow.single") private var externalID: String?
+    @AppStorage(DeepLModel.freeKey) private var deepLFreeModel = DeepLModel.serviceDefault
+    @AppStorage(DeepLModel.proKey) private var deepLProModel = DeepLModel.serviceDefault
     @ViewState private var plugins: [TranslationComparisonService] = []
     @ViewState private var revision = 0
     @ViewState private var comparing = false
-    @ViewState private var language: TranslationLanguage = .english
+    @AppStorage("translation.workspaceTarget") private var targetID = TranslationLanguage.english.rawValue
+    private var preferredLanguages = PreferredTranslationLanguages()
     @ViewState private var sourceLanguage: TranslationLanguage?
     @ViewState private var config: TranslationSession.Configuration?
     @ViewState private var activity = TranslationActivity()
     private var submitted: TranslationRequest? { activity.request }
     @ViewState private var presentation: TranslationPresentation?
-    @ViewState private var key = ""
-    @ViewState private var message: String?
-    @ViewState private var favoritesOnly = false
+    @ViewState private var keyDraft = DeepLKeyDraft()
+    @ViewState private var message: LocalizedStringResource?
     @ViewState private var networkTask: Task<Void, Never>?
+    @ViewState private var speechSource = SpeechPlayback.Source.translation(UUID())
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -124,88 +340,55 @@ struct TranslationWorkspace: View {
                     if let native = TranslationProvider(rawValue: id) { provider = native; externalID = nil }
                     else { externalID = id }
                 })) {
-                    ForEach(TranslationProvider.allCases) { Text($0.rawValue).tag($0.rawValue) }
-                    ForEach(plugins, id: \.identity.id) { Text($0.identity.title).tag($0.identity.id) }
+                    TranslationServicePickerItems(plugins: plugins)
+                    if let externalID, !plugins.contains(where: { $0.identity.id == externalID }) {
+                        Text("Unavailable").tag(externalID)
+                    }
                 }
                 Picker("Source", selection: $sourceLanguage) {
                     Text("Automatic").tag(nil as TranslationLanguage?)
-                    ForEach(TranslationLanguage.allCases) { Text($0.title).tag(Optional($0)) }
+                    ForEach(TranslationLanguage.allCases) { Text($0.title(in: locale)).tag(Optional($0)) }
                 }
-                Picker("Target", selection: $language) {
-                    ForEach(TranslationLanguage.allCases) { Text($0.title).tag($0) }
-                }
+                TranslationTargetPicker(selection: $targetID, resolved: context.target)
                 Button("Translate", action: submit)
                     .disabled(context.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                              || sourceLanguage == language || busy)
+                              || sourceLanguage == context.target || busy || keyDraft.hasChanges)
                 if busy { ProgressView().controlSize(.small) }
             }
             .disabled(busy)
+            QuickTranslationInputField(text: $text, pointSize: CGFloat(QuickTranslationTextSize.normalized(textSize)),
+                                       lines: 2...4, focused: $editing)
+                .disabled(busy)
+                .onAppear { if text.isEmpty { editing = true } }
             HStack {
-                Button("Compare Services…") { comparing = true }.disabled(busy)
-                if busy { Button("Cancel Translation") { networkTask?.cancel(); submittedTranslationEnded() } }
+                ReadOriginalButton(text: context.text, language: context.sourceLanguage, source: speechSource)
+                Button("Compare Services…") { comparing = true }.disabled(busy || keyDraft.hasChanges)
+                if busy {
+                    Button("Cancel Translation") {
+                        SpeechPlayback.shared.stop(speechSource)
+                        networkTask?.cancel()
+                        submittedTranslationEnded()
+                    }
+                }
             }
             if externalID == nil && provider != .apple {
-                HStack {
-                    SecureField("DeepL API key", text: $key)
-                    Button("Save Key") {
-                        do {
-                            try TranslationKeychain.save(key.trimmingCharacters(in: .whitespacesAndNewlines), for: provider)
-                            key = ""
-                            message = "Key saved in Keychain."
-                        } catch { message = error.localizedDescription }
-                    }
-                    .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-                .disabled(busy)
-                Text("DeepL receives the text when you press Translate.").foregroundStyle(.secondary)
+                DeepLKeyEditor(provider: provider, draft: $keyDraft,
+                               model: provider == .deepLFree ? $deepLFreeModel : $deepLProModel, message: $message)
+                    .disabled(busy)
             }
             if let partial = activity.preview, let submitted, submitted.context == context {
-                ScrollView { TranslationResultText(text: partial.text, format: partial.format) }
+                ScrollView {
+                    TranslationResultText(text: partial.text, format: partial.format, dictionary: partial.dictionary,
+                                          reasoning: partial.reasoning, reasoningServiceID: submitted.context.externalService?.id,
+                                          markdownSource: partial.markdownSource)
+                }
                     .frame(maxHeight: 135)
                     .accessibilityLabel("Translation in progress")
-            } else if let displayed = presentation?.visible(for: context) {
-                resultView(displayed).id(displayed.entry.id)
+            } else if let displayed = presentation?.visible(for: context), !displayed.historical {
+                TranslationReview(displayed: displayed, library: library).id(displayed.entry.id)
             }
-            if let message { Text(message).foregroundStyle(.secondary) }
-            HStack {
-                Toggle("Save history on this Mac", isOn: $saveHistory)
-                Toggle("Favorites only", isOn: $favoritesOnly)
-                Spacer()
-                Menu("Export…") {
-                    Button("Export History as Markdown…") { export(.history) }.disabled(history.entries.isEmpty)
-                    Button("Export Favorites as Markdown…") { export(.favorites) }
-                        .disabled(!history.entries.contains(where: \.favorite))
-                }
-            }
-            .toggleStyle(.checkbox)
-            Picker("Recent history capacity", selection: $recentLimit) {
-                ForEach([25, 50, 100, 250, 500], id: \.self) { limit in Text("\(limit)").tag(limit) }
-            }
-            .fixedSize()
-            let entries = history.entries.filter { !favoritesOnly || $0.favorite }
-            if entries.isEmpty {
-                ContentUnavailableView("No saved translations", systemImage: "clock")
-            } else {
-                List(entries) { entry in
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(entry.source).lineLimit(1)
-                            Text(entry.result).lineLimit(2).foregroundStyle(.secondary)
-                            Text(provenance(entry)).font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button(entry.favorite ? "Remove Favorite" : "Favorite",
-                               systemImage: entry.favorite ? "star.fill" : "star") {
-                            var updated = history
-                            updated.toggleFavorite(entry.id, recentLimit: recentLimit)
-                            store(updated)
-                        }
-                        .labelStyle(.iconOnly)
-                        Button("Show Saved Result") { presentation = .history(entry) }
-                            .disabled(busy)
-                    }
-                }
-            }
+            if let message { TranslationMessageView(message: message).foregroundStyle(.secondary) }
+            TranslationLibraryView(library: library, presentation: $presentation, busy: busy)
             HStack {
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -218,21 +401,24 @@ struct TranslationWorkspace: View {
             do {
                 let response = try await session.translate(request.context.text)
                 guard !Task.isCancelled else { return }
-                complete(response.targetText, for: request, detectedSource: response.sourceLanguage.minimalIdentifier)
+                complete(.init(text: response.targetText, detectedSourceLanguage: response.sourceLanguage.minimalIdentifier), for: request)
             } catch {
                 guard !Task.isCancelled else { return }
                 fail(error, for: request)
             }
         }
-        .sheet(isPresented: $comparing) { ComparisonWorkspace(text: text) }
+        .navewaySheet(isPresented: $comparing) {
+            let current = context
+            ComparisonWorkspace(text: text, source: sourceLanguage, target: current.automaticallySelectedTarget ? nil : current.target)
+        }
         .task(id: revision) {
             do {
                 plugins = try await BobWorkflowServices.translationAdapters()
-                if let externalID, !plugins.contains(where: { $0.identity.id == externalID }) { self.externalID = nil }
-            } catch { message = error.localizedDescription }
+            } catch { message = LocalizedStringResource(translationError: error) }
         }
         .onReceive(NotificationCenter.default.publisher(for: BobPluginStore.didChange).receive(on: RunLoop.main)) { _ in revision += 1 }
-        .onChange(of: provider) { key = "" }
+        .onChange(of: provider) { keyDraft.select(provider, externalID: externalID) }
+        .onChange(of: externalID) { keyDraft.select(provider, externalID: externalID) }
         .onChange(of: context) {
             message = nil
             if let presentation, !presentation.historical { self.presentation = nil }
@@ -241,75 +427,31 @@ struct TranslationWorkspace: View {
                 submittedTranslationEnded()
             }
         }
-        .onChange(of: recentLimit) {
-            var updated = history
-            updated.trimRecent(to: recentLimit)
-            store(updated)
+        .onDisappear {
+            keyDraft = DeepLKeyDraft()
+            networkTask?.cancel()
+            submittedTranslationEnded()
         }
-        .onDisappear { networkTask?.cancel(); submittedTranslationEnded() }
-    }
-
-    private var history: TranslationHistory {
-        (try? JSONDecoder().decode(TranslationHistory.self, from: savedHistory)) ?? TranslationHistory()
-    }
-
-    private func store(_ updated: TranslationHistory) {
-        if let data = try? JSONEncoder().encode(updated) { savedHistory = data }
     }
 
     private var context: TranslationContext {
-        TranslationContext(text: text, provider: provider, sourceLanguage: sourceLanguage, target: language,
-                           externalService: plugins.first { $0.identity.id == externalID }?.identity)
+        let model = provider == .deepLFree ? deepLFreeModel : deepLProModel
+        let direction = preferredLanguages.pair.direction(text: text, source: sourceLanguage, targetID: targetID)
+        return TranslationContext(text: text, provider: provider, sourceLanguage: direction.source, target: direction.target,
+                                  externalService: plugins.first { $0.identity.id == externalID }?.identity,
+                                  deepLModel: externalID == nil && provider != .apple ? model : nil,
+                                  automaticallySelectedTarget: direction.automaticallySelectedTarget)
     }
 
     private var busy: Bool { submitted != nil }
-
-    private func provenance(_ entry: SavedTranslation) -> String {
-        let source = entry.sourceLanguage.flatMap { Locale.current.localizedString(forIdentifier: $0) }
-            ?? entry.sourceLanguage ?? "Automatic"
-        let target = Locale.current.localizedString(forIdentifier: entry.language) ?? entry.language
-        return "\(entry.provider) · \(source) → \(target)"
-    }
-
-    private func resultView(_ displayed: TranslationPresentation) -> some View {
-        let entry = displayed.entry
-        return VStack(alignment: .leading, spacing: 8) {
-            Text(displayed.historical ? "Saved Result · \(provenance(entry))" : provenance(entry))
-                .font(.callout.weight(.medium))
-            ScrollView {
-                TranslationResultText(text: entry.result, format: entry.format ?? .plain, dictionary: entry.dictionary)
-            }
-            .frame(maxHeight: 135)
-            HStack {
-                SpeechActions(text: entry.result, language: entry.language,
-                              title: displayed.historical ? "Read Saved Result" : "Read Translation",
-                              original: .init(text: entry.source, language: entry.sourceLanguage,
-                                              title: displayed.historical ? "Read Saved Original" : "Read Original"))
-                TranslationCopyMenu(text: entry.result)
-                Button(displayed.historical ? "Copy Saved Result" : "Copy Result") {
-                    copyToClipboard(entry.result)
-                }
-            }
-        }
-    }
-
-    private func export(_ selection: TranslationHistory.Export) {
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
-        panel.nameFieldStringValue = selection == .history ? "Translation History.md" : "Favorite Translations.md"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            try history.exportMarkdown(selection).write(to: url, atomically: true, encoding: .utf8)
-        } catch {
-            message = error.localizedDescription
-        }
-    }
 
     private func submit() {
         let request = TranslationRequest(context: context)
         message = nil
         presentation = nil
         activity.start(request)
+        SpeechPlayback.shared.readOriginalAutomatically(request.context.text, in: speechSource,
+                                                        language: request.context.sourceLanguage)
         if let externalID {
             guard let plugin = plugins.first(where: { $0.identity.id == externalID }) else {
                 fail(BobPluginFailure("The selected plugin is unavailable."), for: request)
@@ -317,15 +459,13 @@ struct TranslationWorkspace: View {
             }
             networkTask = Task {
                 do {
-                    let reply = try await plugin.translate(.init(text: request.context.text,
-                        sourceLanguage: request.context.sourceLanguage?.rawValue, targetLanguage: request.context.target.rawValue)) { update in
+                    let reply = try await plugin.translate(request.context.serviceRequest) { update in
                         await MainActor.run {
                             activity.receive(update, for: request, in: context)
                         }
                     }
                     try Task.checkCancellation()
-                    complete(reply.text, for: request, detectedSource: reply.detectedSourceLanguage,
-                             reportedTarget: reply.reportedTargetLanguage, format: reply.format, dictionary: reply.dictionary)
+                    complete(reply, for: request)
                 } catch { if !Task.isCancelled { fail(error, for: request) } }
             }
         } else if request.context.provider == .apple {
@@ -341,7 +481,7 @@ struct TranslationWorkspace: View {
                 do {
                     let output = try await DeepLRequest.translate(request.context)
                     guard !Task.isCancelled else { return }
-                    complete(output.text, for: request, detectedSource: output.detectedSourceLanguage)
+                    complete(output, for: request)
                 } catch {
                     guard !Task.isCancelled else { return }
                     fail(error, for: request)
@@ -358,21 +498,17 @@ struct TranslationWorkspace: View {
     private func fail(_ error: Error, for request: TranslationRequest) {
         guard activity.accepts(request, in: context) else { return }
         submittedTranslationEnded()
-        message = error.localizedDescription
+        message = LocalizedStringResource(translationError: error)
     }
 
-    private func complete(_ output: String, for request: TranslationRequest, detectedSource: String? = nil,
-                          reportedTarget: String? = nil, format: TranslationContentFormat = .plain, dictionary: TranslationDictionary? = nil) {
-        let payload = TranslationComparisonPayload(text: output, detectedSourceLanguage: detectedSource,
-                                                   reportedTargetLanguage: reportedTarget, format: format, dictionary: dictionary)
-        guard let entry = activity.finish(payload, for: request, in: context) else { return }
-        presentation = .current(entry, request.context)
-        networkTask = nil
-        if saveHistory {
-            var updated = history
-            updated.record(source: entry.source, result: entry.result, provider: entry.provider,
-                           language: entry.language, sourceLanguage: entry.sourceLanguage, format: format, dictionary: dictionary, recentLimit: recentLimit)
-            store(updated)
+    private func complete(_ payload: TranslationComparisonPayload, for request: TranslationRequest) {
+        guard payload.hasTranslation else {
+            fail(TranslationProviderError.emptyResponse, for: request)
+            return
         }
+        guard let entry = activity.finish(payload, for: request, in: context) else { return }
+        presentation = .current(entry, request.context, reasoning: payload.reasoning)
+        networkTask = nil
+        library.record(entry)
     }
 }

@@ -28,18 +28,21 @@
             <key>NSMenuItem</key><dict><key>default</key><string>Translate Text in Naveway</string></dict>
             <key>NSMessage</key><string>translateSelectedText</string>
             <key>NSPortName</key><string>Naveway</string>
+            <key>NSRequiredContext</key><dict/>
             <key>NSSendTypes</key><array><string>public.utf8-plain-text</string></array>
         </dict>
         <dict>
             <key>NSMenuItem</key><dict><key>default</key><string>Recognize Images in Naveway</string></dict>
             <key>NSMessage</key><string>recognizeSelectedImages</string>
             <key>NSPortName</key><string>Naveway</string>
+            <key>NSRequiredContext</key><dict/>
             <key>NSSendFileTypes</key><array><string>public.image</string></array>
         </dict>
         <dict>
             <key>NSMenuItem</key><dict><key>default</key><string>Pin Files in Naveway</string></dict>
             <key>NSMessage</key><string>pinSelectedFiles</string>
             <key>NSPortName</key><string>Naveway</string>
+            <key>NSRequiredContext</key><dict/>
             <key>NSSendFileTypes</key><array><string>public.image</string><string>public.movie</string><string>public.plain-text</string></array>
         </dict>
     </array>
@@ -47,6 +50,8 @@
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
     <key>NSPhotoLibraryUsageDescription</key><string>Naveway compares photos available on this Mac and asks before moving selected items to Recently Deleted.</string>
     <key>NSMicrophoneUsageDescription</key><string>Naveway uses your microphone when you start an audio recording or enable the microphone for screen recording.</string>
+    <key>NSDownloadsFolderUsageDescription</key><string>Naveway lists Downloads when you open its review and asks before moving selected items to Trash.</string>
+    <key>NSScreenCaptureUsageDescription</key><string>Naveway captures the screen or system audio when you start a screenshot, screen OCR or recording.</string>
     <key>NSCameraUseContinuityCameraDeviceType</key><true/>
     <key>NSHighResolutionCapable</key><true/>
 </dict>

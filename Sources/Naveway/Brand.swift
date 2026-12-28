@@ -38,7 +38,9 @@ enum Brand {
     }
 
     static func verifyResources() -> Bool {
-        let resources = ["en.lproj/Localizable.strings", "zh-Hans.lproj/Localizable.strings", "RichMarkdown/index.html", "RichMarkdown/render.js", "RichMarkdown/mermaid.js",
+        let resources = ["en.lproj/Localizable.strings", "zh-Hans.lproj/Localizable.strings", "en.lproj/InfoPlist.strings", "zh-Hans.lproj/InfoPlist.strings",
+                         "en.lproj/ServicesMenu.strings", "zh-Hans.lproj/ServicesMenu.strings",
+                         "RichMarkdown/index.html", "RichMarkdown/render.js", "RichMarkdown/mermaid.js",
                          "go-smc-LICENSE.txt", "Naveway.sdef", "AppIcon.icns", "Mark.png", "MenuBarTemplate.png", "MenuBarTemplate@2x.png",
                          "palette.json", "CodexMeter-LICENSE.txt", "LICENSE", "CodexMeter_CodexMeterCore.bundle"]
         guard let directory = Bundle.main.resourceURL,

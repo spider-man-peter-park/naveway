@@ -35,6 +35,59 @@ struct BrowserPrivacyManagerTests {
         #expect(throws: CocoaError.self) { try chosen.validate() }
     }
 
+    @Test func refreshingAReplacedProfileRequiresChoosingAgainEvenWithTheSamePath() throws {
+        let files = FileManager.default
+        let home = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: home) }
+        let path = home.appendingPathComponent("Library/Application Support/Google/Chrome/Default")
+        try files.createDirectory(at: path, withIntermediateDirectories: true)
+        var selection = BrowserProfileSelection()
+        func installed(_ id: String) -> Bool { ["com.google.Chrome", "com.apple.Safari"].contains(id) }
+        selection.refresh(home: home, installed: installed)
+        let initial = try #require(selection.selected)
+        #expect(initial.directory?.url.path == path.path)
+        try Data([17]).write(to: path.appendingPathComponent("Preferences"))
+        selection.refresh(home: home, installed: installed)
+        #expect(selection.selected?.id == initial.id)
+        try files.moveItem(at: path, to: home.appendingPathComponent("previous"))
+        try files.createDirectory(at: path, withIntermediateDirectories: false)
+        for _ in 0..<2 {
+            selection.refresh(home: home, installed: installed)
+            #expect(selection.selected == nil && selection.profiles.contains { $0.id == initial.id })
+        }
+        selection.selectedID = initial.id
+        let replacement = try #require(selection.selected)
+        #expect(replacement.directory?.identity != initial.directory?.identity)
+        try replacement.validate()
+        selection.refresh(home: home, installed: { $0 == "com.apple.Safari" })
+        #expect(selection.selected == nil && selection.profiles.count == 1)
+    }
+
+    @Test func unavailableProfileShowsAccessGuidanceAndDoesNotFallBackToAnotherAccount() throws {
+        guard geteuid() != 0 else { return }
+        let files = FileManager.default
+        let home = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: home) }
+        let path = home.appendingPathComponent("Library/Application Support/Microsoft Edge/Profile 3")
+        try files.createDirectory(at: path, withIntermediateDirectories: true)
+        let installed = { (id: String) in id == "com.microsoft.edgemac" }
+        var selection = BrowserProfileSelection()
+        selection.refresh(home: home, installed: installed)
+        let chosen = try #require(selection.selected)
+        try files.setAttributes([.posixPermissions: 0o000], ofItemAtPath: path.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path.path) }
+        #expect(throws: (any Error).self) { try chosen.validate() }
+        selection.refresh(home: home, installed: installed)
+        #expect(selection.unreadable == 1 && selection.firstDeniedPath?.path == path.path)
+        #expect(selection.selected == nil && selection.profiles.count == 1)
+        let fallback = try #require(selection.profiles.first)
+        selection.selectedID = fallback.id
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path.path)
+        selection.refresh(home: home, installed: installed)
+        #expect(selection.firstDeniedPath == nil && selection.unreadable == 0 && selection.profiles.count == 2)
+        #expect(selection.selected?.id == fallback.id && selection.selected?.directory == nil)
+    }
+
     @Test func fallbackRoutesLeaveProfileSelectionAndAuthenticationToOwner() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let catalog = BrowserPrivacyProfile.discover(home: root, installed: { _ in true })

@@ -2,25 +2,97 @@ import AppKit
 import CoreServices
 import UserNotifications
 
+struct AppRemovalCheck {
+    private var previous: Set<String>?
+    private(set) var waitingForExit: Set<String> = []
+
+    mutating func update(scan: AppRootScan, history: InstallHistory, running: Set<String>,
+                         registered: (String) -> [URL]) -> Set<String> {
+        let installed = Set(scan.apps.keys)
+        let absent = (previous ?? installed).subtracting(installed)
+        var missing = Set<String>()
+        var waiting = Set<String>()
+        waitingForExit.removeAll()
+        for id in absent {
+            guard let spelling = history.known[id]?.last?.bundleID else { continue }
+            let blockers = running.filter { InstallHistory.protects(id, running: $0) }
+            if !blockers.isEmpty {
+                waitingForExit.formUnion(blockers)
+                waiting.insert(id)
+                continue
+            }
+            switch history.status(for: id, scan: scan, registered: registered(spelling), running: []) {
+            case .removed: missing.insert(id)
+            case .incomplete, .installed: waiting.insert(id)
+            case .untracked: break
+            }
+        }
+        previous = installed.union(waiting)
+        return missing
+    }
+}
+
+enum AppRemovalNotification {
+    static let identifier = "naveway.leftovers"
+    private static let bundleIDsKey = "removedAppBundleIDs"
+
+    static func request(_ filter: LeftoverReviewFilter, title: String) -> UNNotificationRequest {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = filter.display
+        content.userInfo = [bundleIDsKey: filter.bundleIDs.sorted()]
+        return UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+    }
+
+    static func identifiers(in content: UNNotificationContent) -> [String] {
+        content.userInfo[bundleIDsKey] as? [String] ?? []
+    }
+}
+
 @MainActor
 final class AppFootprintTracker: ObservableObject {
+    enum Notice {
+        case recorded(Int)
+        case removed(LeftoverReviewFilter)
+        case failure(String)
+    }
+
     static let shared = AppFootprintTracker()
-    private let store = UserDefaults.standard
+    private let store: UserDefaults?
+    private let isolatedRoot: URL?
+    private let deliver: @MainActor (UNNotificationRequest) async throws -> Void
+    var optionalRootPaths: Set<String> { isolatedRoot == nil ? history.optionalRootPaths : [] }
+    var roots: [URL] { isolatedRoot.map { [$0] } ?? history.roots }
     private let key = "appMaintenance.history.v1"
     private let watchKey = "appMaintenance.watch.v1"
     @Published private(set) var history: InstallHistory
     @Published private(set) var watching: Bool
     @Published private(set) var busy = false
-    @Published private(set) var notice: String?
+    @Published private(set) var notice: Notice?
+    @Published private(set) var watchUnavailable = false
     @Published private(set) var revision = 0
-    private var watcher: FSEventStreamRef?
+    private var watcher: AppFolderEvents?
     private var work: Task<Void, Never>?
     private var debounce: Task<Void, Never>?
-    private var lastSeen: Set<String>?
+    private var removalCheck = AppRemovalCheck()
+    private var exitObservers: [AppExitObservation] = []
 
     private init() {
-        history = store.data(forKey: key).flatMap { try? JSONDecoder().decode(InstallHistory.self, from: $0) } ?? InstallHistory()
-        watching = store.bool(forKey: watchKey)
+        let defaults = UserDefaults.standard
+        store = defaults
+        isolatedRoot = nil
+        deliver = { try await UNUserNotificationCenter.current().add($0) }
+        history = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(InstallHistory.self, from: $0) } ?? InstallHistory()
+        watching = defaults.bool(forKey: watchKey)
+    }
+
+    // The diagnostic uses one temporary root, in-memory history and a local notification receiver.
+    init(isolatedRoot: URL, deliver: @escaping @MainActor (UNNotificationRequest) async throws -> Void) {
+        self.isolatedRoot = isolatedRoot
+        self.deliver = deliver
+        store = nil
+        history = InstallHistory()
+        watching = false
     }
 
     func restore() {
@@ -46,8 +118,9 @@ final class AppFootprintTracker: ObservableObject {
 
     func setWatching(_ enabled: Bool) {
         watching = enabled
-        store.set(enabled, forKey: watchKey)
-        lastSeen = nil
+        store?.set(enabled, forKey: watchKey)
+        removalCheck = AppRemovalCheck()
+        exitObservers.removeAll()
         scheduleWatch()
         if enabled { refresh() }
     }
@@ -55,41 +128,43 @@ final class AppFootprintTracker: ObservableObject {
     func refresh() {
         work?.cancel()
         busy = true
-        let roots = history.roots, optional = history.optionalRootPaths
+        let roots = self.roots, optional = optionalRootPaths
         work = Task {
             let worker = Task.detached(priority: .utility) { try AppRootScan.read(roots: roots, optionalMissing: optional) }
             do {
                 let scan = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
                 guard !Task.isCancelled else { return }
-                let installed = Set(scan.apps.keys)
-                let previous = lastSeen ?? installed
                 history.record(scan)
                 save()
-                var missing = Set<String>(), waiting = Set<String>()
-                for id in previous.subtracting(installed) {
-                    guard let spelling = history.known[id]?.last?.bundleID else { continue }
-                    switch history.status(for: id, scan: scan, registered: registeredCopies(id: spelling), running: runningIDs) {
-                    case .removed: missing.insert(id)
-                    case .incomplete, .installed: waiting.insert(id)
-                    case .untracked: break
-                    }
-                }
-                lastSeen = installed.union(waiting)
-                if watching && !missing.isEmpty {
-                    let display = missing.sorted().joined(separator: ", ")
-                    notice = "Removed apps ready for leftover review: \(display)"
-                    let content = UNMutableNotificationContent()
-                    content.title = "Review app leftovers"
-                    content.body = display
-                    try? await UNUserNotificationCenter.current().add(.init(identifier: "naveway.leftovers", content: content, trigger: nil))
+                let missing = watching ? checkRemovals(in: scan) : []
+                if !missing.isEmpty {
+                    let filter = LeftoverReviewFilter(Array(missing))
+                    notice = .removed(filter)
+                    let title = NavewayPreferences.shared.text("Review app leftovers")
+                    try await deliver(AppRemovalNotification.request(filter, title: title))
+                } else if !scan.incomplete.isEmpty {
+                    notice = .failure(scan.firstDeniedPath == nil
+                        ? "Some installation folders could not be verified. Cleanup stays unavailable until a complete scan."
+                        : "Installation access is incomplete. Check the folder permissions and refresh before reviewing leftovers.")
                 } else {
-                    notice = "Recorded \(scan.apps.count) installed bundle identifiers."
+                    notice = .recorded(scan.apps.count)
                 }
-                busy = false
+                if !Task.isCancelled { busy = false }
             } catch {
-                if !Task.isCancelled { busy = false; notice = error.localizedDescription }
+                if !Task.isCancelled { busy = false; notice = .failure(error.localizedDescription) }
             }
         }
+    }
+
+    private func checkRemovals(in scan: AppRootScan) -> Set<String> {
+        let running = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
+        let ids = Set(running.compactMap(\.bundleIdentifier))
+        let missing = removalCheck.update(scan: scan, history: history, running: ids, registered: registeredCopies)
+        exitObservers = running.compactMap { app in
+            guard let id = app.bundleIdentifier, removalCheck.waitingForExit.contains(id) else { return nil }
+            return AppExitObservation(app) { [weak self] in self?.queueRefresh() }
+        }
+        return missing
     }
 
     var runningIDs: Set<String> { Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier)) }
@@ -100,30 +175,16 @@ final class AppFootprintTracker: ObservableObject {
     }
 
     private func save() {
-        if let data = try? JSONEncoder().encode(history) { store.set(data, forKey: key) }
+        if let store, let data = try? JSONEncoder().encode(history) { store.set(data, forKey: key) }
         revision += 1
     }
     private func scheduleWatch() {
         debounce?.cancel()
-        if let watcher {
-            FSEventStreamStop(watcher); FSEventStreamInvalidate(watcher); FSEventStreamRelease(watcher)
-            self.watcher = nil
-        }
+        watchUnavailable = false
+        watcher = nil
         guard watching else { return }
-        let roots = history.roots.map(\.path)
-        var context = FSEventStreamContext(version: 0, info: nil, retain: nil, release: nil, copyDescription: nil)
-        let callback: FSEventStreamCallback = { _, _, _, _, _, _ in
-            Task { @MainActor in AppFootprintTracker.shared.queueRefresh() }
-        }
-        watcher = FSEventStreamCreate(nil, callback, &context, roots as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
-                                      1.5, FSEventStreamCreateFlags(kFSEventStreamCreateFlagWatchRoot))
-        guard let watcher else { notice = "macOS could not start watching these application folders."; return }
-        FSEventStreamSetDispatchQueue(watcher, .main)
-        if !FSEventStreamStart(watcher) {
-            FSEventStreamInvalidate(watcher); FSEventStreamRelease(watcher)
-            self.watcher = nil
-            notice = "macOS could not start watching these application folders."
-        }
+        watcher = AppFolderEvents(roots: roots) { [weak self] in self?.queueRefresh() }
+        watchUnavailable = watcher == nil
     }
     private func queueRefresh() {
         guard watching else { return }
@@ -132,5 +193,69 @@ final class AppFootprintTracker: ObservableObject {
             try? await Task.sleep(for: .seconds(2))
             if !Task.isCancelled { refresh() }
         }
+    }
+}
+
+private final class AppExitObservation {
+    private let app: NSRunningApplication
+    private let observation: NSKeyValueObservation
+
+    init(_ app: NSRunningApplication, onExit: @escaping @MainActor () -> Void) {
+        self.app = app
+        // Initial delivery covers an exit between the inventory and observation.
+        observation = app.observe(\.isTerminated, options: [.initial, .new]) { _, change in
+            guard change.newValue == true else { return }
+            Task { @MainActor in onExit() }
+        }
+    }
+
+    deinit {
+        // The KVO token alone does not keep NSRunningApplication alive through removal.
+        withExtendedLifetime(app) { observation.invalidate() }
+    }
+}
+
+private final class AppFolderEvents {
+    private final class Callback {
+        let notify: @MainActor () -> Void
+        init(_ notify: @escaping @MainActor () -> Void) { self.notify = notify }
+    }
+
+    private let stream: FSEventStreamRef
+
+    init?(roots: [URL], changed: @escaping @MainActor () -> Void) {
+        let callback = Callback(changed)
+        var context = FSEventStreamContext(
+            version: 0, info: Unmanaged.passUnretained(callback).toOpaque(),
+            retain: { pointer in
+                if let pointer { _ = Unmanaged<Callback>.fromOpaque(pointer).retain() }
+                return pointer
+            }, release: { pointer in
+                if let pointer { Unmanaged<Callback>.fromOpaque(pointer).release() }
+            }, copyDescription: nil)
+        let receive: FSEventStreamCallback = { _, info, _, _, _, _ in
+            guard let info else { return }
+            let callback = Unmanaged<Callback>.fromOpaque(info).takeUnretainedValue()
+            Task { @MainActor in callback.notify() }
+        }
+        let created = withExtendedLifetime(callback) {
+            FSEventStreamCreate(nil, receive, &context, roots.map(\.path) as CFArray,
+                                FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 1.5,
+                                FSEventStreamCreateFlags(kFSEventStreamCreateFlagWatchRoot))
+        }
+        guard let created else { return nil }
+        FSEventStreamSetDispatchQueue(created, .main)
+        guard FSEventStreamStart(created) else {
+            FSEventStreamInvalidate(created)
+            FSEventStreamRelease(created)
+            return nil
+        }
+        stream = created
+    }
+
+    deinit {
+        FSEventStreamStop(stream)
+        FSEventStreamInvalidate(stream)
+        FSEventStreamRelease(stream)
     }
 }

@@ -7,5 +7,10 @@
             <direct-parameter type="text" description="A JSON object containing path and body."/>
             <result type="text" description="Recognized text, silent translation, or the status of an interactive request."/>
         </command>
+        <command name="translate" code="NWayNTrn" description="Open interactive translation for text.">
+            <cocoa class="NavewayRequestCommand"/>
+            <direct-parameter type="text" description="Text to translate."/>
+            <result type="text" description="The status of the interactive translation request."/>
+        </command>
     </suite>
 </dictionary>

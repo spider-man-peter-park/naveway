@@ -1,7 +1,7 @@
 import CodexMeterCore
 import Foundation
 
-enum DiagnosticFailure: String {
+enum DiagnosticFailure: String, Sendable {
     case executableMissing, launchFailed, timeout, invalidResponse, signInRequired, queryFailed, unsupported, cancelled, offline, unavailable
     init(_ error: Error) {
         if let server = error as? AppServerError {
@@ -22,6 +22,27 @@ enum DiagnosticFailure: String {
     }
 }
 
+enum DiagnosticJSON {
+    static var application: [String: String] {
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let rawVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        #if arch(arm64)
+        let arch = "arm64"
+        #elseif arch(x86_64)
+        let arch = "x86_64"
+        #else
+        let arch = "other"
+        #endif
+        return ["app": "Naveway", "version": AppReleaseVersion(rawVersion)?.description ?? "development",
+                "macOS": "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)", "architecture": arch]
+    }
+
+    static func text(_ object: [String: Any]) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        return String(decoding: data, as: UTF8.self)
+    }
+}
+
 enum DiagnosticGroup: String, CaseIterable, Identifiable {
     case system = "System information"
     case providers = "Usage sources"
@@ -38,17 +59,7 @@ struct DiagnosticReadings {
     @MainActor func make(groups: Set<DiagnosticGroup>) throws -> String {
         var sections: [String: Any] = [:]
         if groups.contains(.system) {
-            let os = ProcessInfo.processInfo.operatingSystemVersion
-            let rawVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-            #if arch(arm64)
-            let arch = "arm64"
-            #elseif arch(x86_64)
-            let arch = "x86_64"
-            #else
-            let arch = "other"
-            #endif
-            sections["system"] = ["app": "Naveway", "version": AppReleaseVersion(rawVersion)?.description ?? "development",
-                                  "macOS": "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)", "architecture": arch]
+            sections["system"] = DiagnosticJSON.application
         }
         if groups.contains(.providers) {
             var values: [String: Any] = [
@@ -72,6 +83,8 @@ struct DiagnosticReadings {
         if groups.contains(.refresh) {
             var codexState: [String: Any] = [
                 "automatic": codex.automaticRefresh, "quotaInProgress": codex.checkingQuota,
+                "automaticLocal": codex.automaticLocalRefresh, "localInProgress": codex.checkingLocal,
+                "localSeconds": codex.refresh.logSeconds,
                 "accountInProgress": codex.checkingAccount, "quotaFailed": codex.quotaError != nil,
                 "accountFailed": codex.accountError != nil, "quotaSeconds": codex.refresh.quotaSeconds,
                 "accountSeconds": codex.refresh.accountSeconds
@@ -86,7 +99,6 @@ struct DiagnosticReadings {
             }
             sections["refresh"] = value
         }
-        let data = try JSONSerialization.data(withJSONObject: sections, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        return String(decoding: data, as: UTF8.self)
+        return try DiagnosticJSON.text(sections)
     }
 }

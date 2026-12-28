@@ -9,61 +9,118 @@ struct InstallationReceipt: Codable, Equatable, Sendable {
 }
 
 struct AppRootScan: Sendable {
+    struct BundleInfo: Sendable { let identifier: String; let version: String? }
     struct RootIdentity: Equatable, Sendable { let device: Int64; let inode: UInt64 }
     var roots: [String: RootIdentity] = [:]
     var apps: [String: [InstallationReceipt]] = [:]
     var incomplete: Set<String> = []
+    var firstDeniedPath: URL?
 
-    static func read(roots configured: [URL], optionalMissing: Set<String> = []) throws -> Self {
+    static func read(roots configured: [URL], optionalMissing: Set<String> = [], recursive: Bool = true,
+                     visit: (URL, URL, BundleInfo?) -> Void = { _, _, _ in }) throws -> Self {
         var report = Self()
         let files = FileManager.default
-        for root in Set(configured.map { $0.resolvingSymlinksInPath().standardizedFileURL }) {
+        let roots = Set(configured.map { $0.resolvingSymlinksInPath().standardizedFileURL })
+        for root in roots.sorted(by: { $0.path < $1.path }) {
             try Task.checkCancellation()
-            guard let item = InventoryItem(url: root, directory: true) else {
-                if !optionalMissing.contains(root.path) || files.fileExists(atPath: root.path) { report.incomplete.insert(root.path) }
+            func failed(_ path: URL, _ error: Error) {
+                report.incomplete.insert(root.path)
+                if report.firstDeniedPath == nil, SharedStorageReading.failureState(error as NSError) == .permissionDenied {
+                    report.firstDeniedPath = path
+                }
+            }
+            let item: InventoryItem
+            do {
+                guard let folder = try InventoryItem(checking: root, directory: true) else {
+                    if try !optionalMissing.contains(root.path) || InventoryItem.attributes(at: root) != nil {
+                        report.incomplete.insert(root.path)
+                    }
+                    continue
+                }
+                item = folder
+            } catch {
+                failed(root, error)
                 continue
             }
             let stamp = RootIdentity(device: Int64(item.device), inode: UInt64(item.inode))
             report.roots[root.path] = stamp
-            var errors = false
             let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey]
+            let options: FileManager.DirectoryEnumerationOptions = recursive ? [.skipsHiddenFiles]
+                : [.skipsHiddenFiles, .skipsSubdirectoryDescendants]
             guard let walker = files.enumerator(at: root, includingPropertiesForKeys: keys,
-                                               options: [.skipsHiddenFiles], errorHandler: { _, _ in errors = true; return true }) else {
+                                               options: options, errorHandler: { path, error in
+                                                   failed(path, error)
+                                                   return true
+                                               }) else {
                 report.incomplete.insert(root.path); continue
             }
             var examined = 0
             for case let path as URL in walker {
                 try Task.checkCancellation()
                 examined += 1
-                if examined > 150_000 { errors = true; break }
+                if examined > 150_000 { report.incomplete.insert(root.path); break }
                 if path.pathExtension.lowercased() == "app" {
                     walker.skipDescendants()
                     let url = path.resolvingSymlinksInPath().standardizedFileURL
-                    guard let bundleID = bundleID(at: url) else {
-                        if files.fileExists(atPath: url.appendingPathComponent("Contents/Info.plist").path) { errors = true }
+                    let bundleID: String
+                    do {
+                        guard let info = try checkedInfo(at: url, forInventory: true) else { continue }
+                        bundleID = info.identifier
+                        visit(root, path, info)
+                    } catch {
+                        visit(root, path, nil)
+                        failed(url.appendingPathComponent("Contents", isDirectory: true), error)
                         continue
                     }
                     report.apps[bundleID.lowercased(), default: []].append(.init(
                         bundleID: bundleID, bundlePath: url.path, rootPath: root.path,
                         rootDevice: stamp.device, rootInode: stamp.inode))
                 } else {
-                    guard let info = try? path.resourceValues(forKeys: Set(keys)) else { errors = true; walker.skipDescendants(); continue }
-                    if info.isSymbolicLink == true || info.isPackage == true { walker.skipDescendants() }
+                    do {
+                        let info = try path.resourceValues(forKeys: Set(keys))
+                        if info.isSymbolicLink == true || info.isPackage == true { walker.skipDescendants() }
+                    } catch {
+                        failed(path, error)
+                        walker.skipDescendants()
+                    }
                 }
             }
-            if errors { report.incomplete.insert(root.path) }
         }
         return report
     }
 
-    static func bundleID(at url: URL) -> String? {
+    static func bundleID(at url: URL, forInventory: Bool = false) -> String? {
+        try? checkedBundleID(at: url, forInventory: forInventory)
+    }
+
+    // Only a missing app path proves absence. Denied access or damaged metadata leaves its status unknown.
+    static func checkedBundleID(at url: URL, forInventory: Bool = false) throws -> String? {
+        try checkedInfo(at: url, forInventory: forInventory)?.identifier
+    }
+
+    private static func checkedInfo(at url: URL, forInventory: Bool) throws -> BundleInfo? {
+        guard try InventoryItem.attributes(at: url) != nil else { return nil }
         let plist = url.appendingPathComponent("Contents/Info.plist")
-        guard let size = InventoryItem(url: plist)?.bytes, size > 0, size <= 4 * 1024 * 1024,
-              let data = try? Data(contentsOf: plist),
-              let info = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-              info["CFBundlePackageType"] as? String == "APPL",
-              let id = info["CFBundleIdentifier"] as? String, CleanupCandidate.validBundleID(id) else { return nil }
-        return id
+        let invalid = CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: plist.path])
+        guard let item = try InventoryItem(checking: plist, directory: false),
+              item.bytes > 0, item.bytes <= 4 * 1024 * 1024 else { throw invalid }
+        let file = try item.openForReading()
+        defer { try? file.close() }
+        guard let data = try file.read(upToCount: Int(item.bytes) + 1), data.count == item.bytes,
+              let current = try InventoryItem(checking: plist, directory: false), current.matchesVersion(of: item),
+              let info = try PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let type = info["CFBundlePackageType"] as? String,
+              let id = info["CFBundleIdentifier"] as? String else { throw invalid }
+        let version = ["CFBundleShortVersionString", "CFBundleVersion"].compactMap {
+            (info[$0] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }.first { !$0.isEmpty }
+        let result = BundleInfo(identifier: id, version: version)
+        if type == "APPL", CleanupCandidate.validBundleID(id) { return result }
+        // Image Capture has a legacy identifier and Passwords is an XPC app.
+        // Count these in inventory only. Apple IDs never create cleanup receipts.
+        guard forInventory, id.hasPrefix("com.apple."), type == "APPL" || type == "XPC!",
+              CleanupCandidate.validBundleID(id.replacingOccurrences(of: "_", with: "-")) else { throw invalid }
+        return result
     }
 }
 
@@ -87,15 +144,28 @@ struct InstallHistory: Codable, Sendable {
     }
 
     enum Status: Equatable { case untracked, installed, incomplete, removed }
+    static func protects(_ id: String, running bundleID: String) -> Bool {
+        let application = id.lowercased()
+        let process = bundleID.lowercased()
+        return process == application || process.hasPrefix(application + ".helper")
+    }
+
     func status(for id: String, scan: AppRootScan, registered: [URL], running: Set<String>) -> Status {
         let id = id.lowercased()
-        if (scan.apps[id]?.isEmpty == false) || running.contains(where: { $0.lowercased() == id || $0.lowercased().hasPrefix(id + ".helper") }) ||
-            registered.contains(where: { AppRootScan.bundleID(at: $0)?.lowercased() == id }) { return .installed }
-        guard let receipts = known[id], !receipts.isEmpty else { return .untracked }
-        if receipts.contains(where: { AppRootScan.bundleID(at: URL(fileURLWithPath: $0.bundlePath))?.lowercased() == id }) { return .installed }
-        guard scan.incomplete.isEmpty, receipts.allSatisfy({ r in
-            guard let now = scan.roots[r.rootPath] else { return false }
-            return r.rootDevice == now.device && r.rootInode == now.inode
+        if scan.apps[id]?.isEmpty == false || running.contains(where: { Self.protects(id, running: $0) }) { return .installed }
+        let receipts = known[id] ?? []
+        var uncertain = !scan.incomplete.isEmpty
+        for location in Set(registered + receipts.map({ URL(fileURLWithPath: $0.bundlePath) })) {
+            do {
+                if try AppRootScan.checkedBundleID(at: location)?.lowercased() == id { return .installed }
+            } catch { uncertain = true }
+        }
+        guard !receipts.isEmpty else { return .untracked }
+        guard !uncertain, receipts.allSatisfy({ r in
+            guard let scanned = scan.roots[r.rootPath],
+                  r.rootDevice == scanned.device && r.rootInode == scanned.inode,
+                  let current = InventoryItem(url: URL(fileURLWithPath: r.rootPath), directory: true) else { return false }
+            return Int64(current.device) == scanned.device && UInt64(current.inode) == scanned.inode
         }) else { return .incomplete }
         return .removed
     }
@@ -106,49 +176,56 @@ struct InstallHistory: Codable, Sendable {
     }
 }
 
-struct CleanupSpace: Sendable {
-    let bytes: Int64
-    let partial: Bool
-    static func read(_ file: OrphanedAppDataItem) throws -> Self {
+struct ReviewedLeftover: Sendable, Identifiable {
+    var id: URL { file.id }
+    let file: OrphanedAppDataItem
+    let logicalBytes: Decimal
+    let allocatedBytes: Decimal
+    let directory: ReviewedDirectory?
+
+    init(_ file: OrphanedAppDataItem) throws {
+        try Task.checkCancellation()
         try file.item.verify(in: file.root, directory: file.isDirectory, unchanged: true)
-        var bytes: Int64 = 0, partial = false
-        var seen: Set<InventoryItem.Identity> = []
-        func count(_ path: URL) {
-            var stat = Darwin.stat()
-            guard lstat(path.path, &stat) == 0, stat.st_dev == file.item.device else { partial = true; return }
-            guard (stat.st_mode & S_IFMT) == S_IFREG || (stat.st_mode & S_IFMT) == S_IFDIR else { return }
-            guard seen.insert(.init(device: stat.st_dev, inode: stat.st_ino)).inserted else { return }
-            bytes += Int64(stat.st_blocks) * 512
-        }
-        count(file.item.url)
+        try file.item.verifyReadable()
+        self.file = file
         if file.isDirectory {
-            if let walk = FileManager.default.enumerator(at: file.item.url, includingPropertiesForKeys: nil,
-                options: [], errorHandler: { _, _ in partial = true; return true }) {
-                for case let url as URL in walk {
-                    try Task.checkCancellation()
-                    var info = Darwin.stat()
-                    if lstat(url.path, &info) != 0 || info.st_dev != file.item.device {
-                        partial = true; walk.skipDescendants(); continue
-                    }
-                    if (info.st_mode & S_IFMT) == S_IFLNK { walk.skipDescendants(); continue }
-                    if seen.count >= 100_000 { partial = true; break }
-                    count(url)
-                }
-            } else { partial = true }
+            guard let snapshot = try ReviewedDirectory.scan(file.id, in: file.root),
+                  snapshot.item.matchesVersion(of: file.item) else { throw Self.changed() }
+            directory = snapshot
+            logicalBytes = snapshot.logicalBytes
+            allocatedBytes = snapshot.allocatedBytes
+        } else {
+            var info = Darwin.stat()
+            guard lstat(file.id.path, &info) == 0, file.item.matchesVersion(of: info) else { throw Self.changed() }
+            directory = nil
+            logicalBytes = Decimal(file.item.bytes)
+            allocatedBytes = Decimal(Int64(info.st_blocks)) * 512
         }
-        return Self(bytes: bytes, partial: partial)
+    }
+
+    private static func changed() -> CocoaError {
+        CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey:
+            "The item or its location changed. Refresh the list before moving it to Trash."])
+    }
+
+    func verifyReady() throws {
+        try file.item.verify(in: file.root, directory: file.isDirectory, unchanged: true)
+        try file.item.verifyReadable()
+        try directory?.verifyReady()
+        try Task.checkCancellation()
     }
 }
 
 extension OrphanedAppDataGroup {
-    func moveRecordedItem(_ file: OrphanedAppDataItem, history: InstallHistory, scan: AppRootScan,
-                          registered: [URL], running: Set<String>, move: (URL) throws -> Void) throws {
-        guard items.contains(where: { $0.id == file.id && $0.item.identity == file.item.identity }),
+    func moveRecordedItem<Result>(_ review: ReviewedLeftover, history: InstallHistory, scan: AppRootScan,
+                                  registered: [URL], running: Set<String>, move: (URL) throws -> Result) throws -> Result {
+        let file = review.file
+        guard items.contains(where: { $0.id == file.id && $0.item.matchesVersion(of: file.item) }),
               history.status(for: bundleID, scan: scan, registered: registered, running: running) == .removed else {
             throw CocoaError(.fileWriteNoPermission, userInfo: [NSLocalizedDescriptionKey:
                 "A copy is installed, running, or its folder could not be verified. Refresh the list."])
         }
-        try file.item.verify(in: file.root, directory: file.isDirectory, unchanged: true)
-        try move(file.item.url)
+        try review.verifyReady()
+        return try move(file.item.url)
     }
 }

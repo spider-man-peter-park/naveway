@@ -20,10 +20,11 @@ final class BobWebSockets: @unchecked Sendable {
     private var events: [[String:Any]] = []
     private var queuedBytes = 0
 
-    init(hosts: [String], connect: Connect? = nil) {
+    init(hosts: [String], connect: Connect? = nil, serviceProxy: TranslationServiceProxy? = nil) {
         self.hosts = Set(hosts)
         self.connect = connect ?? { url, options in
             let parameters = NWParameters(tls:NWProtocolTLS.Options(),tcp:NWProtocolTCP.Options())
+            serviceProxy?.apply(to: parameters)
             parameters.defaultProtocolStack.applicationProtocols.insert(options,at:0)
             return NWConnection(to:.url(url),using:parameters)
         }

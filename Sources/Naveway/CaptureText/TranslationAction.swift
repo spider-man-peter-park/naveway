@@ -24,6 +24,11 @@ struct TranslationAction: View {
 
 @MainActor
 func copyToClipboard(_ text: String) {
-    NSPasteboard.general.clearContents()
-    NSPasteboard.general.setString(text, forType: .string)
+    _ = copyToClipboard(text, to: .general)
+}
+
+@MainActor
+func copyToClipboard(_ text: String, to pasteboard: NSPasteboard) -> Bool {
+    pasteboard.clearContents()
+    return pasteboard.setString(text, forType: .string)
 }

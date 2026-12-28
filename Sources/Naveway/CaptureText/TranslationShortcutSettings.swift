@@ -4,16 +4,21 @@ import SwiftUI
 struct TranslationShortcutSettings: View {
     @ObservedObject var center: GlobalShortcutCenter
     @Environment(\.dismiss) private var dismiss
-    @ViewState private var selected = NavewayShortcutAction.selection
+    @ViewState private var selected: NavewayShortcutAction
     @ViewState private var draft = TranslationShortcutConfiguration.standard
     @ViewState private var recording = false
     @ViewState private var note: String?
+
+    init(center: GlobalShortcutCenter, action: NavewayShortcutAction = .selection) {
+        self.center = center
+        _selected = ViewState(initialValue: action)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Global Shortcuts").font(.title2.bold())
             Picker("Action", selection: $selected) {
-                ForEach(NavewayShortcutAction.allCases) { Text($0.title).tag($0) }
+                ForEach(NavewayShortcutAction.allCases) { Text(LocalizedStringKey($0.title)).tag($0) }
             }
             if center.active.contains(selected), let current = center.bindings[selected]?.label {
                 Text("Active shortcut: \(current)").monospacedDigit()
@@ -21,14 +26,14 @@ struct TranslationShortcutSettings: View {
             Toggle("Enable global shortcut", isOn: $draft.enabled)
             if draft.enabled {
                 HStack {
-                    Button(recording ? "Cancel recording" : "Record shortcut…") {
+                    Button(LocalizedStringKey(recording ? "Cancel recording" : "Record shortcut…")) {
                         if recording { stopRecording() } else { startRecording() }
                     }
                     if recording {
-                        ShortcutRecorder(onKey: recorded, onCancel: stopRecording) { note = $0 }
+                        ShortcutKeyRecorder(onKey: recordKey)
                             .frame(width: 1, height: 1)
                         Text("Press a shortcut, or Escape to cancel.").font(.callout)
-                    } else { Text(draft.label ?? "Choose modifiers").font(.headline) }
+                    } else { (draft.label.map { Text(verbatim: $0) } ?? Text("Choose modifiers")).font(.headline) }
                 }
                 HStack {
                     Picker("Key", selection: $draft.key) {
@@ -44,8 +49,28 @@ struct TranslationShortcutSettings: View {
                 Text("Replaces text in the focused app using installed Apple translation languages. Requires Accessibility access and macOS 26 or later.")
                     .font(.callout).foregroundStyle(.secondary)
             }
-            if let note { Text(note).textSelection(.enabled) }
-            else if let issue = center.errors[selected] { Text(issue).foregroundStyle(.secondary) }
+            if selected.recordingMode != nil {
+                Text("Opens the recorder with this source selected. Review the target and audio before clicking Record.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            if selected == .copyWindowText {
+                Text("Copies the selected window’s text with Apple Vision without opening Quick OCR.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if selected == .clearScreenTextCollection {
+                Text("Clears only the last OCR collection still on the clipboard. Other copied content is preserved.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            if draft.enabled, let permission = selected.requiredPermission {
+                NavewayPermissionNotice(permission: permission)
+            }
+            if let note {
+                Text(LocalizedStringKey(note)).textSelection(.enabled)
+            } else if let conflict = center.errors[selected] as? GlobalShortcutCenter.Conflict {
+                Text("This shortcut is assigned to \(Text(LocalizedStringKey(conflict.action.title))). Choose a different combination.")
+                    .foregroundStyle(.secondary)
+            } else if let issue = center.errors[selected] {
+                Text(LocalizedStringKey(issue.localizedDescription)).foregroundStyle(.secondary)
+            }
             HStack {
                 Button("Restore Default") {
                     stopRecording()
@@ -72,6 +97,18 @@ struct TranslationShortcutSettings: View {
     private func recorded(_ value: TranslationShortcutConfiguration) {
         draft = value; stopRecording(); note = nil
     }
+
+    private func recordKey(_ event: NSEvent) {
+        if event.keyCode == 53 { stopRecording(); return }
+        guard let key = TranslationShortcutConfiguration.Key(rawValue: UInt32(event.keyCode)) else {
+            note = "Choose a letter, digit or F1–F12."
+            return
+        }
+        let modifiers = TranslationShortcutConfiguration.Modifiers(eventFlags: event.modifierFlags)
+        guard modifiers.isValid else { note = "Include Control, Option or Command."; return }
+        recorded(.init(enabled: true, key: key, modifiers: modifiers))
+    }
+
     private func stopRecording() { recording = false; center.recordingChord = nil }
     private func load() { stopRecording(); draft = center.bindings[selected] ?? selected.defaultBinding; note = nil }
 
@@ -85,17 +122,17 @@ struct TranslationShortcutSettings: View {
         do {
             try center.apply(draft, to: selected)
             note = draft.enabled ? "Shortcut applied." : "Shortcut disabled."
-        } catch { note = error.localizedDescription }
+        } catch { note = nil }
     }
 }
 
-private struct ShortcutRecorder: NSViewRepresentable {
-    let onKey: (TranslationShortcutConfiguration) -> Void
-    let onCancel: () -> Void
-    let onError: (String) -> Void
+struct ShortcutKeyRecorder: NSViewRepresentable {
+    let onKey: (NSEvent) -> Void
+    var onRegisteredShortcut: (() -> Void)? = nil
 
     final class KeyView: NSView {
         var receive: ((NSEvent) -> Void)?
+        var onRegisteredShortcut: (() -> Void)?
         override var acceptsFirstResponder: Bool { true }
         override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); window?.makeFirstResponder(self) }
         override func keyDown(with event: NSEvent) { receive?(event) }
@@ -108,18 +145,17 @@ private struct ShortcutRecorder: NSViewRepresentable {
 
     func makeNSView(context: Context) -> KeyView { KeyView() }
     func updateNSView(_ view: KeyView, context: Context) {
-        view.receive = { event in
-            if event.keyCode == 53 { onCancel(); return }
-            guard let key = TranslationShortcutConfiguration.Key(rawValue: UInt32(event.keyCode)) else {
-                onError("Choose a letter, digit or F1–F12."); return
-            }
-            var modifiers: TranslationShortcutConfiguration.Modifiers = []
-            if event.modifierFlags.contains(.command) { modifiers.insert(.command) }
-            if event.modifierFlags.contains(.option) { modifiers.insert(.option) }
-            if event.modifierFlags.contains(.shift) { modifiers.insert(.shift) }
-            if event.modifierFlags.contains(.control) { modifiers.insert(.control) }
-            guard modifiers.isValid else { onError("Include Control, Option or Command."); return }
-            onKey(.init(enabled: true, key: key, modifiers: modifiers))
-        }
+        view.receive = onKey
+        view.onRegisteredShortcut = onRegisteredShortcut
+    }
+}
+
+extension TranslationShortcutConfiguration.Modifiers {
+    init(eventFlags: NSEvent.ModifierFlags) {
+        self = []
+        if eventFlags.contains(.control) { insert(.control) }
+        if eventFlags.contains(.option) { insert(.option) }
+        if eventFlags.contains(.shift) { insert(.shift) }
+        if eventFlags.contains(.command) { insert(.command) }
     }
 }

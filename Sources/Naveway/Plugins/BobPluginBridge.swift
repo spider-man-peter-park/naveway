@@ -80,7 +80,7 @@ enum BobPluginBridge {
       function load(name) {
         if (own(cache,name)) return cache[name].exports;
         const mod = {exports: {}}; cache[name] = mod;
-        const entries = ["supportLanguages", "translate", "ocr", "tts", "pluginValidate", "pluginTimeoutInterval"];
+        const entries = ["supportLanguages", "translate", "ocr", "tts", "imageTranslate", "pluginValidate", "pluginTimeoutInterval", "supportBoundingBox"];
         const capture = entries.map(k => k+":(typeof "+k+"==='function'?"+k+":undefined)").join(",");
         const entry = new Function("module","exports","require","__filename","__dirname", scripts[name]+"\n;return {"+capture+"};");
         const requireModule = path => {
@@ -114,7 +114,15 @@ enum BobPluginBridge {
         if (typeof api.pluginTimeoutInterval==="function") {
           try { const seconds=api.pluginTimeoutInterval(); if(Number.isFinite(seconds)) declaredTimeout=Math.max(30,Math.min(300,seconds)); } catch(_) {}
         }
-        if (job.inspect) { reply({languages,hasValidation,declaredTimeout}); return; }
+        if (job.inspect) {
+          let supportsOCRBounds;
+          if (kind === "ocr") {
+            supportsOCRBounds = false;
+            try { supportsOCRBounds = typeof api.supportBoundingBox === "function" && api.supportBoundingBox() === true; }
+            catch (_) {}
+          }
+          reply({languages,hasValidation,declaredTimeout,supportsOCRBounds}); return;
+        }
         if (job.validate) {
           if (!hasValidation) throw Error("This plugin has no validation hook.");
           const p=api.pluginValidate(value=>{
@@ -128,37 +136,97 @@ enum BobPluginBridge {
         }
         setDeadline(declaredTimeout);
         const known = code => code === "auto" || languages.includes(code);
-        const expected = kind === "translate" ? [job.from,job.to] : [kind === "tts" ? job.detectFrom : job.from];
-        if (!expected.every(known)) throw Error("Unsupported input or output language.");
+        function translationCode(code) {
+          if (known(code)) return code;
+          const lower = code.toLowerCase();
+          const match = languages.find(language => language.toLowerCase() === lower);
+          if (match) return match;
+          const fallback = {"pt-br":"pt","pt-pt":"pt","en-gb":"en","en-us":"en","es-es":"es","es-mx":"es","zh-hk":"zh-Hant"};
+          const base = Object.hasOwn(fallback, lower) ? fallback[lower] : undefined;
+          return base && languages.includes(base) ? base : code;
+        }
+        const from = kind === "translate" ? translationCode(job.from) : job.from;
+        const to = kind === "translate" ? translationCode(job.to) : job.to;
+        const expected = kind === "translate" ? [from,to] : [kind === "tts" ? job.detectFrom : job.from];
+        if (kind === "imageTranslate" ? job.to === "auto" || !languages.includes(job.to) : !expected.every(known))
+          throw Error("Unsupported input or output language.");
+        if (kind === "translate" && from === to && job.from !== job.to)
+          throw Error("The selected language pair is not supported.");
+        function replyCode(value, requested) {
+          if (typeof value !== "string") return undefined;
+          return value.toLowerCase() === requested.toLowerCase() ? requested : value;
+        }
+        function reportedTarget(value) {
+          if (typeof value === "string" && value !== "auto") return replyCode(value, job.to);
+          return job.to.toLowerCase() !== to.toLowerCase() ? to : undefined;
+        }
         const splitLines = text => text.split(/\r\n|\r|\n/);
         const nonblank = line => line.trim().length !== 0;
-        function translationContent(result) {
+        let lastTranslationUpdate;
+        let streamFormat = "plain";
+        let splitThinkTag = false;
+        function displayReasoning(value) {
+          if (typeof value !== "string") return undefined;
+          return value.slice(0, 65536).replace(/[\uD800-\uDBFF]$/, "").trim() || undefined;
+        }
+        function withoutPartialTag(text, tag) {
+          for (let length = tag.length - 1; length > 0; length--) {
+            if (text.endsWith(tag.slice(0, length))) return text.slice(0, -length);
+          }
+          return text;
+        }
+        function splitReasoning(text, streaming) {
+          const thoughts = [];
+          const translation = text.replace(/<think>([\s\S]*?)(<\/think>|$)/g, (_, thought, closingTag) => {
+            if (!closingTag && !streaming) throw Error("The plugin returned an unfinished reasoning block.");
+            thoughts.push(closingTag ? thought : withoutPartialTag(thought, "</think>"));
+            return "";
+          });
+          return {text: streaming ? withoutPartialTag(translation, "<think>") : translation,
+                  reasoning: displayReasoning(thoughts.join("\n"))};
+        }
+        function translationContent(result, streaming = false) {
+          const isModern = Object.prototype.hasOwnProperty.call(result, "content");
+          const info = result.thinkInfo;
+          if (typeof info?.splitThinkTag === "boolean") splitThinkTag = info.splitThinkTag;
           let format, text;
-          if (Object.prototype.hasOwnProperty.call(result, "content")) {
+          if (isModern) {
             const modern = result.content;
             if (!modern || typeof modern !== "object") throw Error("Invalid translation content.");
-            format = modern.format === undefined ? "plain" : modern.format;
+            format = modern.format === undefined ? (streaming ? streamFormat : "plain") : modern.format;
             text = modern.text;
-          } else {
+          } else if (Object.prototype.hasOwnProperty.call(result, "toParagraphs")) {
             if (!Array.isArray(result.toParagraphs) || !result.toParagraphs.every(x => typeof x === "string"))
               throw Error("Missing translated text.");
             const paragraphs = result.toParagraphs.filter(x => x.length > 0);
             format = paragraphs.length === 1 ? "plain" : "lines";
             text = paragraphs.join("\n");
+          } else if (streaming) {
+            const reasoning = displayReasoning(info?.content);
+            return reasoning ? {...(lastTranslationUpdate ?? {text: "", format: streamFormat}), reasoning} : undefined;
+          } else {
+            throw Error(displayReasoning(info?.content) ? "The provider returned reasoning without a translation." : "Missing translated text.");
           }
           if (format !== "plain" && format !== "markdown" && format !== "lines")
             throw Error("This version does not support the translation format.");
-          if (typeof text !== "string" || !text.length) throw Error("Missing translated text.");
+          if (streaming) streamFormat = format;
+          if (typeof text !== "string") throw Error("Missing translated text.");
+          const parsed = splitThinkTag && (!isModern || format !== "lines") ? splitReasoning(text, streaming) : {text};
+          text = parsed.text;
+          const reasoning = displayReasoning(info?.content) ?? parsed.reasoning ?? lastTranslationUpdate?.reasoning;
+          if (!nonblank(text)) {
+            if (!streaming) throw Error(reasoning ? "The provider returned reasoning without a translation." : "Missing translated text.");
+            return reasoning ? {text: "", format, reasoning} : undefined;
+          }
           if (format === "lines") {
             const lines = splitLines(text).filter(nonblank), source = splitLines(job.text);
-            if (!lines.length) throw Error("Missing translated text.");
             if (lines.length !== source.filter(nonblank).length) text = lines.join("\n");
             else {
               let index = 0;
               text = source.map(line => nonblank(line) ? lines[index++] : "").join("\n");
             }
           }
-          return {text, format};
+          return {text, format, reasoning};
         }
         function dictionaryEntry(value) {
           if (!value || typeof value !== "object") return null;
@@ -188,6 +256,40 @@ enum BobPluginBridge {
           for (const a of array(value.additions)) if (a) group(a.name, [a.value]);
           return word || groups.length ? {word, groups} : null;
         }
+        function exportOCRLayout(result) {
+          let remainingNodes = 768, remainingCharacters = 256 * 1024;
+          function children(input, convert) {
+            if (!Array.isArray(input)) return [];
+            remainingNodes -= input.length;
+            if (remainingNodes < 0) throw Error("The OCR layout has too many elements.");
+            return input.map(convert);
+          }
+          function bounds(value) {
+            const points = value?.boundingBox?.points;
+            const coordinate = number => Number.isFinite(number) && number >= 0 && number <= 1;
+            if (!Array.isArray(points) || points.length !== 4 ||
+                !Array.from(points).every(point => point && coordinate(point.x) && coordinate(point.y))) return undefined;
+            const [first, second, ...others] = points;
+            if (new Set(points.map(point => point.x + ":" + point.y)).size !== 4 ||
+                !others.some(point => Math.abs((second.x - first.x) * (point.y - first.y) -
+                                             (second.y - first.y) * (point.x - first.x)) > 1e-12)) return undefined;
+            const x = points.map(point => point.x), y = points.map(point => point.y);
+            return {minX: Math.min(...x), minY: Math.min(...y), maxX: Math.max(...x), maxY: Math.max(...y)};
+          }
+          function line(value) {
+            if (!value || typeof value.text !== "string") throw Error("Missing OCR lines.");
+            remainingCharacters -= value.text.length;
+            if (remainingCharacters < 0) throw Error("The OCR layout contains too much text.");
+            return {text: value.text, bounds: bounds(value)};
+          }
+          if (result.texts) return {lines: children(result.texts, line)};
+          return {regions: children(result.regionInfos, region => ({
+            bounds: bounds(region),
+            paragraphs: children(region?.paragraphInfos, paragraph => ({
+              bounds: bounds(paragraph), lines: children(paragraph?.texts, line)
+            }))
+          }))};
+        }
         const collect = envelope => {
           try {
             if (!envelope || envelope.error) { fail(envelope && envelope.error); return; }
@@ -197,13 +299,22 @@ enum BobPluginBridge {
               const dictionary = dictionaryEntry(result.toDict);
               const hasText = result.content != null || (Array.isArray(result.toParagraphs) && result.toParagraphs.some(p => typeof p === "string" && p.length));
               const content = dictionary && !hasText ? {format: "plain", text: [dictionary.word,
-                ...dictionary.groups.map(g => [g.label, ...g.values].filter(Boolean).join(" · "))].filter(Boolean).join("\n")} : translationContent(result);
-              reply({...content, dictionary: dictionary || undefined, sourceLanguage: typeof result.from === "string" ? result.from : undefined,
-                     targetLanguage: typeof result.to === "string" ? result.to : undefined});
+                ...dictionary.groups.map(g => [g.label, ...g.values].filter(Boolean).join(" · "))].filter(Boolean).join("\n"),
+                reasoning: displayReasoning(result.thinkInfo?.content) ?? lastTranslationUpdate?.reasoning} : translationContent(result);
+              reply({...content, dictionary: dictionary || undefined, sourceLanguage: replyCode(result.from, job.from),
+                     targetLanguage: reportedTarget(result.to)});
             } else if (kind === "ocr") {
+              if (job.wantsOCRLayout) { reply({ocrLayout: exportOCRLayout(result)}); return; }
               const blocks = result.texts || (result.regionInfos || []).flatMap(r => (r.paragraphInfos || []).flatMap(p => p.texts || []));
               if (!Array.isArray(blocks) || !blocks.length || !blocks.every(x => x && typeof x.text === "string")) throw Error("Missing OCR lines.");
               reply({text: blocks.map(x => x.text).join("\n")});
+            } else if (kind === "imageTranslate") {
+              const {sourceText, text, imageBase64} = result;
+              if (typeof sourceText !== "string" || sourceText.length > 256 * 1024 ||
+                  typeof text !== "string" || !text.trim() || text.length > 256 * 1024 ||
+                  typeof imageBase64 !== "string" || !imageBase64.length || imageBase64.length > 9 * 1024 * 1024)
+                throw Error("The image translation service returned an invalid result.");
+              reply({imageTranslation: {sourceText, text, image: imageBase64}});
             } else {
               if (typeof result.value !== "string" || !result.value.length) throw Error("Missing audio.");
               if (result.type === "base64") reply({audio: result.value});
@@ -216,16 +327,20 @@ enum BobPluginBridge {
           } catch (error) { fail(error); }
         };
         let query;
-        if (kind === "translate") query = {text:job.text, originalText:job.text, from:job.from, to:job.to,
-          detectFrom:job.detectFrom, detectTo:job.to, cancelSignal:lifecycle.querySignal, onCompletion:collect, onStream(result) {
-            if (completed || !result || result.content?.text === "" ||
-                (!result.content && Array.isArray(result.toParagraphs) && result.toParagraphs.every(s => s === ""))) return;
-            const content = translationContent(result);
-            partial(JSON.stringify({...content,detectedSourceLanguage:result.from,reportedTargetLanguage:result.to}));
+        if (kind === "translate") query = {text:job.text, originalText:job.text, from,
+          to:job.automaticallySelectedTarget ? "auto" : to,
+          detectFrom:translationCode(job.detectFrom), detectTo:to, cancelSignal:lifecycle.querySignal, onCompletion:collect, onStream(result) {
+            if (completed || !result) return;
+            const content = translationContent(result, true);
+            if (!content) return;
+            lastTranslationUpdate = content;
+            partial(JSON.stringify({...content,detectedSourceLanguage:replyCode(result.from, job.from),
+              reportedTargetLanguage:reportedTarget(result.to)}));
           }};
         if (kind === "ocr") query = {image:blob(job.image),from:job.from,detectFrom:job.detectFrom,
-          pixelWidth:job.pixelWidth,pixelHeight:job.pixelHeight};
-        if (kind === "tts") query = {text:job.text, lang:job.detectFrom};
+          pixelWidth:job.pixelWidth,pixelHeight:job.pixelHeight,wantsOCRLayout:job.wantsOCRLayout === true,cancelSignal:lifecycle.querySignal};
+        if (kind === "imageTranslate") query = {image:blob(job.image),to:job.to,cancelSignal:lifecycle.querySignal};
+        if (kind === "tts") query = {text:job.text, lang:job.detectFrom,cancelSignal:lifecycle.querySignal};
         const promise = api[kind](query,collect);
         if (promise && typeof promise.catch === "function") promise.catch(fail);
       } catch (error) { fail(error); }

@@ -1,8 +1,19 @@
 import CodexMeterCore
 import Foundation
 
-enum NavewayReleaseStatus: Equatable {
+enum NavewayReleaseStatus: Codable, Equatable {
     case unpublished, current(String), available(String), latest(String)
+
+    func relative(to installed: String?) -> Self {
+        let version: String
+        switch self {
+        case .unpublished: return .unpublished
+        case let .current(value), let .available(value), let .latest(value): version = value
+        }
+        guard let candidate = AppReleaseVersion(version),
+              let installed, let installedVersion = AppReleaseVersion(installed) else { return .latest(version) }
+        return candidate > installedVersion ? .available(candidate.description) : .current(candidate.description)
+    }
 }
 
 enum NavewayReleaseCheck {
@@ -21,8 +32,7 @@ enum NavewayReleaseCheck {
         let result = try JSONDecoder().decode(Release.self, from: data)
         let tag = result.tag_name.hasPrefix("v") ? String(result.tag_name.dropFirst()) : result.tag_name
         guard !result.draft, !result.prerelease, let candidate = AppReleaseVersion(tag) else { throw Failure.metadata }
-        guard let installed, let version = AppReleaseVersion(installed) else { return .latest(candidate.description) }
-        return candidate > version ? .available(candidate.description) : .current(candidate.description)
+        return NavewayReleaseStatus.latest(candidate.description).relative(to: installed)
     }
 
     static func check(installed: String?, fetch: @Sendable (URL) async throws -> (Data, Int) = { try await request($0) }) async throws -> NavewayReleaseStatus {

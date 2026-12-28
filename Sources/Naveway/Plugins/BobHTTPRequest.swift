@@ -1,9 +1,9 @@
 import Foundation
 
 enum BobHTTPRequest {
-    static func make(_ spec: [String: Any], hosts: Set<String>) throws -> URLRequest {
-        let url = try destination(spec["url"], scheme:"https", hosts:hosts)
+    static func make(_ spec: [String: Any], hosts: Set<String>, localModel: BobLocalModelAccess? = nil) throws -> URLRequest {
         let method = (spec["method"] as? String ?? "GET").uppercased()
+        let url = try localModel?.destination(spec["url"], method: method) ?? destination(spec["url"], scheme: "https", hosts: hosts)
         guard ["GET","HEAD","POST","PUT","PATCH","DELETE"].contains(method) else { throw BobPluginFailure("Unsupported HTTP method.") }
         let seconds = (spec["timeout"] as? NSNumber)?.doubleValue ?? 20
         guard seconds.isFinite, seconds > 0 else { throw BobPluginFailure("Invalid request timeout.") }
@@ -55,6 +55,7 @@ enum BobHTTPRequest {
                 request.httpBody = try JSONSerialization.data(withJSONObject: body, options: .fragmentsAllowed)
             }
         }
+        if let localModel { _ = try localModel.destination(request.url?.absoluteString, method: method) }
         guard (request.httpBody?.count ?? 0) <= 8 * 1024 * 1024 else { throw BobPluginFailure("The request body exceeds 8 MB.") }
         return request
     }

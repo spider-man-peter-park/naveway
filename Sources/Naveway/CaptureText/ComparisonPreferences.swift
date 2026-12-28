@@ -1,33 +1,88 @@
 import Foundation
 
-struct ComparisonPreferences: Codable, Equatable {
-    private(set) var ids: [String]
+struct ComparisonPreferences: Equatable {
+    static let orderKey = "translation.compare.serviceOrder"
+    static let optionsKey = "translation.compare.serviceOptions"
 
-    init(data: Data, fallback: String) {
+    struct ServiceOptions: Codable, Equatable {
+        enum ResultDisplay: String, CaseIterable, Codable {
+            case expanded = "Start Expanded"
+            case collapsed = "Start Collapsed"
+            case remember = "Remember Last State"
+        }
+
+        var onDemand = false
+        var display = ResultDisplay.expanded
+        var lastExpanded = true
+        var reasoningExpanded: Bool?
+
+        var initialExpansion: Bool {
+            switch display {
+            case .expanded: true
+            case .collapsed: false
+            case .remember: lastExpanded
+            }
+        }
+    }
+
+    private(set) var ids: [String]
+    private var serviceOptions: [String: ServiceOptions]
+
+    init(data: Data = Data(), optionsData: Data = Data(),
+         fallback: String = BuiltInComparisonServices.identity(for: .apple).id) {
         var seen = Set<String>()
         let saved = (try? JSONDecoder().decode([String].self, from: data)) ?? [fallback]
-        ids = Array(saved.filter { seen.insert($0).inserted }.prefix(TranslationComparisonSelection.limit))
+        ids = Array(saved.filter { !$0.isEmpty && seen.insert($0).inserted }.prefix(TranslationComparisonSelection.limit))
+        serviceOptions = (try? JSONDecoder().decode([String: ServiceOptions].self, from: optionsData)) ?? [:]
     }
 
     var data: Data { (try? JSONEncoder().encode(ids)) ?? Data() }
+    var optionsData: Data { (try? JSONEncoder().encode(serviceOptions)) ?? Data() }
 
     func selected(available: [String]) -> [String] {
         let valid = Set(available)
         return ids.filter(valid.contains)
     }
 
+    func onDemand(available: [String]) -> Set<String> {
+        Set(selected(available: available).filter { options(for: $0).onDemand })
+    }
+
+    func options(for id: String) -> ServiceOptions { serviceOptions[id] ?? ServiceOptions() }
+
+    mutating func setOptions(_ value: ServiceOptions, for id: String) {
+        serviceOptions[id] = value == ServiceOptions() ? nil : value
+    }
+
+    mutating func setReasoningExpanded(_ expanded: Bool, for id: String) {
+        var options = options(for: id)
+        options.reasoningExpanded = expanded ? true : nil
+        setOptions(options, for: id)
+    }
+
     mutating func set(_ id: String, enabled: Bool, available: [String]?) {
         guard let available else { return }
-        ids = selected(available: available).filter { $0 != id }
-        if enabled, ids.count < TranslationComparisonSelection.limit, available.contains(id) { ids.append(id) }
+        if enabled {
+            guard ids.count < TranslationComparisonSelection.limit, available.contains(id), !ids.contains(id) else { return }
+            ids.append(id)
+        } else {
+            ids.removeAll { $0 == id }
+        }
     }
 
     mutating func move(_ id: String, by distance: Int, available: [String]?) {
         guard let available else { return }
-        let current = selected(available: available)
+        var current = selected(available: available)
         guard let index = current.firstIndex(of: id), current.indices.contains(index + distance) else { return }
-        ids = current
-        ids.swapAt(index, index + distance)
+        current.swapAt(index, index + distance)
+        reorder(current, available: available)
+    }
+
+    mutating func reorder(_ order: [String], available: [String]) {
+        let valid = Set(available)
+        let positions = ids.indices.filter { valid.contains(ids[$0]) }
+        guard order.count == positions.count, Set(order) == Set(positions.map { ids[$0] }) else { return }
+        for (position, id) in zip(positions, order) { ids[position] = id }
     }
 }
 

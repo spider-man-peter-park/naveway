@@ -31,6 +31,7 @@ struct TranslationActivity {
                                 provider: context.externalService.map { $0.title + " [" + $0.id + "]" } ?? context.provider.rawValue,
                                 language: output.reportedTargetLanguage ?? context.target.rawValue,
                                 sourceLanguage: output.detectedSourceLanguage ?? context.sourceLanguage?.rawValue,
-                                format: output.format, dictionary: output.dictionary, favorite: false)
+                                format: output.format, dictionary: output.dictionary,
+                                markdownSource: output.markdownSource, favorite: false)
     }
 }

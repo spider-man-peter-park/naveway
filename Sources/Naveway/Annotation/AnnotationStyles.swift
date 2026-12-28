@@ -8,15 +8,36 @@ struct AnnotationStyle {
     enum Mask: String, CaseIterable { case rectangle, ellipse, brush }
     enum Mosaic: String, CaseIterable { case square, diamond, crystal, blur }
     enum Badge: String, CaseIterable { case circle, droplet, bubble }
-    enum Typeface: String, CaseIterable { case system, serif, monospaced }
+    enum Typeface {
+        case system, serif, monospaced
+        case installed(CTFont)
+    }
 
     struct RGB {
         let red: CGFloat, green: CGFloat, blue: CGFloat
         var color: CGColor { CGColor(srgbRed: red, green: green, blue: blue, alpha: 1) }
     }
 
+    enum Angle: Hashable { case free, increment(Int), fixed }
+    var angle = Angle.free
+    var fixedDegrees = 0
+    var cornerRadii: [AnnotationTool: CGFloat] = [:]
+
+    func rectangle(_ box: CGRect, for tool: AnnotationTool) -> CGPath {
+        guard let requested = cornerRadii[tool], requested.isFinite, requested > 0, !box.isEmpty else {
+            return CGPath(rect: box, transform: nil)
+        }
+        let radius = min(requested, min(box.width, box.height) / 2)
+        return CGPath(roundedRect: box, cornerWidth: radius, cornerHeight: radius, transform: nil)
+    }
+
     var customInk: RGB?
     var filled = false
+    var fillInk: RGB?
+    var fillOpacity: CGFloat = 1
+    var numberInk: RGB?
+    var textBackground: RGB?
+    var textOutline: RGB?
     var stroke = Stroke.solid
     var head = Head.plain
     var mask = Mask.rectangle
@@ -24,6 +45,9 @@ struct AnnotationStyle {
     var badge = Badge.circle
     var typeface = Typeface.system
     var fontSize: CGFloat = 0
+    var textLeader = false
+    var measurement = AnnotationMeasurement.Mode.inspect
+    var edgeTolerance = 12
     var blockSize: CGFloat = 0
     var brightness: CGFloat = 1
 
@@ -40,6 +64,7 @@ struct AnnotationStyle {
         case .system: return CTFontCreateUIFontForLanguage(.system, size, nil) ?? CTFontCreateWithName("Helvetica" as CFString, size, nil)
         case .serif: return CTFontCreateWithName("Times New Roman" as CFString, size, nil)
         case .monospaced: return CTFontCreateWithName("Menlo" as CFString, size, nil)
+        case .installed(let font): return CTFontCreateCopyWithAttributes(font, size, nil, nil)
         }
     }
 
@@ -58,7 +83,7 @@ extension AnnotationMark {
     func maskPath(in size: CGSize, unit: CGFloat) -> CGPath {
         let box = bounds(in: size)
         switch style.mask {
-        case .rectangle: return CGPath(rect: box, transform: nil)
+        case .rectangle: return style.rectangle(box, for: tool)
         case .ellipse: return CGPath(ellipseIn: box, transform: nil)
         case .brush:
             let origin = position(start, size: size), diameter = max(8, unit * 8)

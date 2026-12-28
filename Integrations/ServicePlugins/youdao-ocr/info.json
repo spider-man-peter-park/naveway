@@ -1,0 +1,15 @@
+{
+  "identifier": "io.github.naveway.youdao.ocr",
+  "version": "1.0.0",
+  "name": "Youdao OCR",
+  "category": "ocr",
+  "author": "Naveway contributors",
+  "homepage": "https://ai.youdao.com/DOCSIRMA/html/ocr/api/tyocr/index.html",
+  "summary": "Recognize text, paragraphs, and line positions using Youdao General OCR.",
+  "minBobVersion": "1.21.0",
+  "navewayHost": "openapi.youdao.com",
+  "options": [
+    {"identifier": "appID", "type": "text", "title": "Application ID", "textConfig": {"type": "visible"}},
+    {"identifier": "secret", "type": "text", "title": "Application secret", "textConfig": {"type": "secure"}}
+  ]
+}

@@ -34,15 +34,20 @@ jobs:
         run: swift build --build-system native --product Naveway
 
       - name: Run tests
-        run: ./scripts/test.sh
+        run: ./scripts/test.sh --no-parallel
 
-      - name: Build release app and verify signature and resources
-        run: ./scripts/build-app.sh
+      - name: Build and verify the installer and ZIP
+        run: ./scripts/build-app.sh --archive-only
 
-      - name: Archive the verified app
-        run: ditto -c -k --sequesterRsrc --keepParent build/Naveway.app build/Naveway.zip
+      - name: Upload the Finder installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: build/Naveway.dmg
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
 
-      - name: Upload the development build
+      - name: Upload the alternate ZIP
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: build/Naveway.zip

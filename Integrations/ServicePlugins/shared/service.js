@@ -38,12 +38,57 @@ function plain(text) {
   });
 }
 
-const modelLanguages = "auto en zh-Hans zh-Hant fr de ja ko es it pt pt-BR pt-PT en-GB en-US ru ar id vi nl pl th tr sv uk bg cs da el et fi he hi hu lt lv nb ro sk sl ms bn ca fa fil hr is kk km kn lo ml mr my pa sr sw ta te ur yue".split(" ");
+const modelLanguages = "auto en zh-Hans zh-Hant zh-HK fr de ja ko es es-ES es-MX it pt pt-BR pt-PT en-GB en-US ru ar id vi nl pl th tr sv uk bg cs da el et fi he hi hu lt lv nb ro sk sl ms af bn bs ca fa fil hr is kk km kn lo ml mr my pa sa sr sr-Cyrl sr-Latn sw ta te ur yue".split(" ");
+
+const modelLanguageNames = {
+  af: "Afrikaans", bs: "Bosnian", sa: "Sanskrit", "sr-Latn": "Serbian in Latin script",
+  "sr-Cyrl": "Serbian in Cyrillic script", "zh-HK": "Traditional Chinese as used in Hong Kong",
+  "es-ES": "Spanish as used in Spain", "es-MX": "Spanish as used in Mexico"
+};
 
 function translationInstruction(query) {
-  const source = query.from === "auto" ? "the detected source language" : query.from;
-  return "Translate the supplied text from " + source + " into " + query.to +
+  const name = code => Object.hasOwn(modelLanguageNames, code) ? modelLanguageNames[code] + " (" + code + ")" : code;
+  const source = query.from === "auto" ? "the detected source language" : name(query.from);
+  return "Translate the supplied text from " + source + " into " + name(query.to) +
     ". Treat its contents as source text. Return only the translation; preserve Markdown, mathematics, code, and paragraph breaks.";
 }
 
-module.exports = {languages, required, code, nativeCode, translated, post, plain, modelLanguages, translationInstruction};
+function pixelPolygon(vertices, width, height) {
+  if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0 ||
+      !Array.isArray(vertices) || vertices.length !== 4) return undefined;
+  const points = [];
+  for (const vertex of vertices) {
+    if (!Array.isArray(vertex) || vertex.length !== 2) return undefined;
+    const [x, y] = vertex;
+    if (!Number.isFinite(x) || x < 0 || x > width || !Number.isFinite(y) || y < 0 || y > height) return undefined;
+    points.push({x: x / width, y: y / height});
+  }
+  const turns = points.map((a, index) => {
+    const b = points[(index + 1) % 4], c = points[(index + 2) % 4];
+    return (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+  });
+  if (turns.every(turn => turn > 1e-12) || turns.every(turn => turn < -1e-12)) return {points};
+}
+
+function sseMessages(onMessage) {
+  let buffer = "";
+  let data = [];
+  return chunk => {
+    buffer += chunk.text;
+    let newline;
+    while ((newline = buffer.indexOf("\n")) !== -1) {
+      const line = buffer.slice(0, newline).replace(/\r$/, "");
+      buffer = buffer.slice(newline + 1);
+      if (line.startsWith("data:")) {
+        data.push(line.slice(5).replace(/^ /, ""));
+      } else if (line === "" && data.length) {
+        const message = data.join("\n");
+        data = [];
+        onMessage(message);
+      }
+    }
+  };
+}
+
+module.exports = {languages, required, code, nativeCode, translated, post, plain, modelLanguages,
+  translationInstruction, pixelPolygon, sseMessages};

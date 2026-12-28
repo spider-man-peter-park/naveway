@@ -8,11 +8,24 @@ async function renderDocument(source, remoteImages) {
         return "";
     }});
     const safeImage = value => /^data:image\/(?:png|gif|jpeg|webp);base64,/i.test(value) || (remoteImages && /^https:\/\//i.test(value));
-    md.validateLink = value => /^https?:\/\//i.test(value) || value.startsWith("#") || safeImage(value);
+    const pluginLink = value => /^bob-plugin:\/\//i.test(value);
+    function pluginImage(value) {
+        const match = /^bob-plugin:\/\/[a-z0-9.]+\/([^?#]+)$/.exec(value);
+        if (!match) return false;
+        try {
+            return decodeURIComponent(match[1]).split("/").every(part => part && part !== "." && part !== "..");
+        } catch { return false; }
+    }
+    md.validateLink = value => /^https?:\/\//i.test(value) || value.startsWith("#") || safeImage(value) || pluginLink(value);
+    md.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
+        const token = tokens[index];
+        if (pluginLink(token.attrGet("href") || "")) token.attrs.splice(token.attrIndex("href"), 1);
+        return renderer.renderToken(tokens, index, options);
+    };
     const originalImage = md.renderer.rules.image;
     md.renderer.rules.image = (tokens, index, ...args) => {
         const token = tokens[index], path = token.attrGet("src") || "";
-        if (safeImage(path)) return originalImage(tokens, index, ...args);
+        if (safeImage(path) || pluginImage(path)) return originalImage(tokens, index, ...args);
         return md.utils.escapeHtml(token.content || "Image");
     };
     function tex(formula, block) {

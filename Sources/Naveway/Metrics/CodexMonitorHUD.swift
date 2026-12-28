@@ -7,8 +7,11 @@ struct CodexMonitorHUD: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Codex").font(.headline)
-            LabeledContent("Today · local tokens", value: localTokenCount)
+            LabeledContent("Today · local tokens") { localTokenCount }
             LabeledContent("Last valid response", value: responseSpeed)
+            if !model.automaticLocalRefresh {
+                Label("Local refresh paused", systemImage: "pause.circle").font(.caption).foregroundStyle(.secondary)
+            }
             if let sample = model.readings.lastValidResponse, model.readings.logs?.hasUnmeasurableResponse == true {
                 Text("Measured \(sample.completedAt.formatted(date: .abbreviated, time: .shortened)). Later response timing unavailable.")
                     .font(.caption)
@@ -18,9 +21,7 @@ struct CodexMonitorHUD: View {
             if let quota = model.readings.displayQuota {
                 if let window = quota.fiveHour { quotaRow("5-hour account quota", window: window) }
                 if let window = quota.weekly { quotaRow("7-day account quota", window: window) }
-                Text(model.quotaIsCached ? "Cached quota" : "Live account quota")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                CodexQuotaStatus(summary: model.quotaFocus(), compact: true)
             } else {
                 LabeledContent("Account quota", value: "—")
             }
@@ -28,11 +29,11 @@ struct CodexMonitorHUD: View {
         .accessibilityElement(children: .contain)
     }
 
-    private var localTokenCount: String {
+    private var localTokenCount: Text {
         guard let usage = model.readings.logs?.todayUsage,
-              let total = usage.displayTotal(at: model.now) else { return "—" }
+              let total = usage.displayTotal(at: model.now) else { return Text("—") }
         let count = TokenCountFormatter.compact(total)
-        return usage.isPartial || usage.isBackfilling ? count + " (partial)" : count
+        return usage.isPartial || usage.isBackfilling ? Text("\(count) (partial)") : Text(verbatim: count)
     }
 
     private var responseSpeed: String {
@@ -41,7 +42,7 @@ struct CodexMonitorHUD: View {
         return rate + " TPS"
     }
 
-    private func quotaRow(_ title: String, window: QuotaWindow) -> some View {
-        LabeledContent(title, value: SystemMetricsFormatter.percent(window.remainingPercent) + " remaining")
+    private func quotaRow(_ title: LocalizedStringKey, window: QuotaWindow) -> some View {
+        LabeledContent(title) { Text("\(window.remainingPercentLabel) remaining") }
     }
 }

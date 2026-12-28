@@ -1,23 +1,53 @@
 import Foundation
 
-enum BobPluginKind: String, Codable, CaseIterable {
-    case translate, ocr, tts
+enum BobPluginKind: String, Codable, CaseIterable, Sendable {
+    case translate, ocr, tts, imageTranslate
 }
 
-struct BobPluginOption: Codable, Identifiable {
-    struct Choice: Codable { let title: String; let value: String }
-    struct TextConfig: Codable { let type: String? }
+struct BobPluginOption: Codable, Identifiable, Equatable, Sendable {
+    struct Choice: Codable, Equatable, Sendable { let title: String; let value: String }
+    struct TextConfig: Codable, Equatable, Sendable { let type: String? }
+    struct ModelMenu: Codable, Equatable, Sendable {
+        let models: [String]
+        let values: [String]
+    }
     let identifier: String
     let type: String
     let title: String
     let defaultValue: String?
     let menuValues: [Choice]?
     let textConfig: TextConfig?
+    var navewayMenuByModel: [ModelMenu]? = nil
     var id: String { identifier }
     var secret: Bool { type == "text" && textConfig?.type != "visible" }
+
+    var modelSelectionError: String {
+        id == "reasoningEffort" ? "Choose a reasoning effort supported by this model." :
+            "Choose a thinking mode supported by this model."
+    }
+
+    func menu(forModel model: String?) -> ModelMenu? {
+        guard let menus = navewayMenuByModel, let model else { return nil }
+        let raw = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let id = raw.hasPrefix("models/gemini-") ? String(raw.dropFirst("models/".count)) : raw
+        let family = id.replacingOccurrences(of: #"-[0-9]{4}-[0-9]{2}-[0-9]{2}\z"#, with: "", options: .regularExpression)
+        return menus.first { $0.models.contains(id) } ?? menus.first { $0.models.contains(family) }
+    }
+
+    func choices(forModel model: String?) -> [Choice] {
+        let choices = menuValues ?? []
+        guard let menu = menu(forModel: model) else { return choices }
+        return choices.filter { $0.value == defaultValue || menu.values.contains($0.value) }
+    }
+
+    func acceptsModelSelection(_ options: [String: String]) -> Bool {
+        guard navewayMenuByModel != nil else { return true }
+        let value = options[id] ?? defaultValue
+        return choices(forModel: options["model"]).contains { $0.value == value }
+    }
 }
 
-struct BobPluginManifest: Codable {
+struct BobPluginManifest: Codable, Equatable, Sendable {
     let identifier: String
     let name: String
     let version: String
@@ -25,15 +55,71 @@ struct BobPluginManifest: Codable {
     let options: [BobPluginOption]?
     let minBobVersion: String?
     var appcast: String? = nil
+    var navewayTranslationTargets: [String: [String]]? = nil
+    var navewayGeneration: String? = nil
+
+    var generation: BobModelGeneration? {
+        guard supportsCustomPrompt, let navewayGeneration, let profile = BobModelGeneration(rawValue: navewayGeneration),
+              profile.keys.allSatisfy({ key in
+                  options?.contains { $0.id == key && $0.type == "text" && !$0.secret } == true
+              }) else { return nil }
+        return profile
+    }
+
+    var supportsCustomPrompt: Bool {
+        guard category == .translate, let options,
+              let mode = options.first(where: { $0.id == "promptMode" && $0.type == "menu" }),
+              mode.defaultValue == "translation",
+              mode.menuValues?.map(\.value) == ["translation", "custom"] else { return false }
+        return ["rolePrompt", "userPrompt"].allSatisfy { key in
+            options.contains { $0.id == key && $0.type == "text" && !$0.secret }
+        }
+    }
+
+    var standardOptions: [BobPluginOption] {
+        guard supportsCustomPrompt else { return options ?? [] }
+        let custom = ["promptMode", "rolePrompt", "userPrompt"] + (generation?.keys ?? [])
+        return (options ?? []).filter { !custom.contains($0.id) }
+    }
+
+    func modelSettingsError(_ settings: [String: String]) -> String? {
+        if let invalid = options?.first(where: { !$0.acceptsModelSelection(settings) }) {
+            return invalid.modelSelectionError
+        }
+        if supportsCustomPrompt, let error = BobTranslationPrompt.validationError(settings) { return error }
+        return generation?.validationError(settings, manifest: self)
+    }
+
+    var knownModelIDs: [String] {
+        let groups = (options ?? []).flatMap { $0.navewayMenuByModel ?? [] }
+        var seen = Set<String>()
+        return groups.flatMap(\.models).filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
 }
 
-struct BobPluginPackage: Codable, Identifiable {
+struct BobPluginPackage: Codable, Identifiable, Sendable {
     var id: String { info.identifier }
     let info: BobPluginManifest
     let scripts: [String: String]
     var originalManifest: String?
     var resources: [String: Data]?
     var resourceDirectories: [String]?
+    var supportsOCRBounds: Bool?
+    var imageTranslationTargets: [String]?
+
+    func matchesRelease(_ other: Self) -> Bool {
+        guard info == other.info, resources ?? [:] == other.resources ?? [:],
+              Set(resourceDirectories ?? []) == Set(other.resourceDirectories ?? []),
+              scripts.count == other.scripts.count else { return false }
+        switch (originalManifest, other.originalManifest) {
+        case (nil, nil): break
+        case (let manifest?, let otherManifest?) where manifest.utf8.elementsEqual(otherManifest.utf8): break
+        default: return false
+        }
+        return scripts.allSatisfy { name, source in
+            other.scripts[name]?.utf8.elementsEqual(source.utf8) == true
+        }
+    }
 }
 
 struct BobService: Codable, Identifiable {
@@ -46,6 +132,7 @@ struct BobService: Codable, Identifiable {
     var credentialsAccount: String?
     var installationID: UUID?
     var privateFiles: BobPrivateFiles?
+    var recommendedHosts: [String]?
     var id: String { package.id }
 }
 
@@ -56,6 +143,12 @@ struct BobPluginFailure: LocalizedError {
 
 enum BobPluginArchive {
     private static let scriptLimit = 2 * 1024 * 1024
+    private static let resourceLimit = 2 * 1024 * 1024
+    private static let manifestLimit = 96 * 1024
+
+    static func validIdentifier(_ identifier: String) -> Bool {
+        identifier.range(of: #"\A[a-z0-9]+(\.[a-z0-9]+)*\z"#, options: .regularExpression) != nil
+    }
 
     static func validVersion(_ version: String) -> Bool {
         version.utf8.count <= 96 && version.range(of: #"^[a-z0-9]+(\.[a-z0-9]+)*$"#, options:.regularExpression) != nil
@@ -63,6 +156,53 @@ enum BobPluginArchive {
 
     static func supports(_ minimum: String) -> Bool {
         validVersion(minimum) && minimum.compare("1.21.3",options:.numeric) != .orderedDescending
+    }
+
+    private static func validate(_ manifest: BobPluginManifest) throws {
+        guard validIdentifier(manifest.identifier),
+              !manifest.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              validVersion(manifest.version) else {
+            throw BobPluginFailure("Invalid plugin identifier, name or version.")
+        }
+        if let minimum = manifest.minBobVersion, !supports(minimum) {
+            throw BobPluginFailure("The plugin requires Bob API \(minimum). This host targets 1.21.3.")
+        }
+        let options = manifest.options ?? []
+        guard Set(options.map(\.identifier)).count == options.count,
+              options.allSatisfy({ !$0.identifier.isEmpty && ($0.type == "text" || ($0.type == "menu" && !($0.menuValues ?? []).isEmpty)) }) else {
+            throw BobPluginFailure("Invalid or unsupported plugin options.")
+        }
+    }
+
+    private static func validScriptName(_ name: String) -> Bool {
+        BobPrivateFiles.valid(name) && name.range(of: #"\A[A-Za-z0-9_][A-Za-z0-9_./@ -]*\.js\z"#, options: .regularExpression) != nil
+    }
+
+    private static func validResourceName(_ name: String) -> Bool {
+        BobPrivateFiles.valid(name) && !name.hasPrefix("-") && !name.contains { "*?[]".contains($0) }
+    }
+
+    static func validateRestorable(_ package: BobPluginPackage) throws {
+        try validate(package.info)
+        let resources = package.resources ?? [:]
+        let directories = package.resourceDirectories ?? []
+        let names = Set(package.scripts.keys).union(resources.keys).union(directories)
+        let fileCount = package.scripts.count + resources.count + directories.count
+        guard package.scripts["main.js"] != nil, fileCount < 256, names.count == fileCount, !names.contains("info.json"),
+              package.scripts.keys.allSatisfy(validScriptName),
+              package.scripts.values.reduce(0, { $0 + $1.utf8.count }) <= scriptLimit,
+              resources.keys.allSatisfy(validResourceName),
+              directories.allSatisfy(validResourceName),
+              resources.values.reduce(0, { $0 + $1.count }) <= resourceLimit else {
+            throw SettingsBackupError.invalidContents
+        }
+        if let original = package.originalManifest {
+            let data = Data(original.utf8)
+            guard data.count <= manifestLimit,
+                  (try? JSONDecoder().decode(BobPluginManifest.self, from: data)) == package.info else {
+                throw SettingsBackupError.invalidContents
+            }
+        }
     }
 
     static func read(_ url: URL) throws -> BobPluginPackage {
@@ -89,25 +229,13 @@ enum BobPluginArchive {
                 throw BobPluginFailure("Unexpected member name in the plugin package.")
             }
         }
-        let manifestData = try member(["-p", archive.path, "info.json"], limit: 96 * 1024)
+        let manifestData = try member(["-p", archive.path, "info.json"], limit: manifestLimit)
         let manifest = try JSONDecoder().decode(BobPluginManifest.self, from: manifestData)
-        guard manifest.identifier.range(of: #"^[a-z0-9]+(\.[a-z0-9]+)*$"#, options: .regularExpression) != nil,
-              !manifest.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              validVersion(manifest.version) else {
-            throw BobPluginFailure("Invalid plugin identifier, name or version.")
-        }
-        if let minimum = manifest.minBobVersion, !supports(minimum) {
-            throw BobPluginFailure("The plugin requires Bob API \(minimum). This host targets 1.21.3.")
-        }
-        let options = manifest.options ?? []
-        guard Set(options.map(\.identifier)).count == options.count,
-              options.allSatisfy({ !$0.identifier.isEmpty && ($0.type == "text" || ($0.type == "menu" && !($0.menuValues ?? []).isEmpty)) }) else {
-            throw BobPluginFailure("Invalid or unsupported plugin options.")
-        }
+        try validate(manifest)
         var remaining = scriptLimit
         var scripts: [String: String] = [:]
         for name in names where name.hasSuffix(".js") {
-            guard name.range(of: #"^[A-Za-z0-9_][A-Za-z0-9_./@ -]*\.js$"#, options: .regularExpression) != nil else {
+            guard validScriptName(name) else {
                 throw BobPluginFailure("Unsupported script filename: \(name)")
             }
             let bytes = try member(["-p", archive.path, name], limit: remaining)
@@ -115,14 +243,14 @@ enum BobPluginArchive {
             remaining -= bytes.count
             scripts[name] = source
         }
-        var resourceBytes = 2 * 1024 * 1024
+        var resourceBytes = resourceLimit
         var resources: [String: Data] = [:]
         var directories: [String] = []
         for name in names where name != "info.json" && scripts[name] == nil && !name.hasPrefix("__MACOSX/") {
             let directory = name.hasSuffix("/")
             let path = directory ? String(name.dropLast()) : name
             // Info-ZIP interprets patterns even for a single member. Only literal member names may be read.
-            guard BobPrivateFiles.valid(path), !path.hasPrefix("-"), !path.contains(where: { "*?[]".contains($0) }) else {
+            guard validResourceName(path) else {
                 throw BobPluginFailure("Unsupported package resource name.")
             }
             if directory { directories.append(path); continue }
@@ -164,6 +292,20 @@ actor BobPluginStore {
     private let file: URL
     private let vault: any BobSecretVault
     private var session: [String: [String: String]] = [:]
+    private var configurationRevision = UUID()
+    private var ocrInspections: [OCRInspectionKey: Bool] = [:]
+
+    private struct OCRInspectionKey: Hashable {
+        let id: String
+        let version: String
+        let installationID: UUID?
+
+        init(_ service: BobService) {
+            id = service.id
+            version = service.package.info.version
+            installationID = service.installationID
+        }
+    }
 
     init(file: URL, vault: any BobSecretVault = BobKeychainVault()) {
         self.file = file
@@ -174,8 +316,12 @@ actor BobPluginStore {
         guard let service = try list().first(where: { $0.id == id && $0.package.info.version == version }) else {
             throw BobPluginFailure("The plugin changed. Reopen its settings.")
         }
+        return try credentials(for: service)
+    }
+
+    private func credentials(for service: BobService) throws -> [String: String] {
         if let account = service.credentialsAccount { return try vault.load(account: account) }
-        return session[id] ?? [:]
+        return session[service.id] ?? [:]
     }
 
     func runnable(id: String, kind: BobPluginKind, version: String? = nil) throws -> BobJob {
@@ -187,14 +333,125 @@ actor BobPluginStore {
         }
         var job = BobJob(service: service, inspect: false)
         job.store = self
-        if let account = service.credentialsAccount { job.sessionOptions = try vault.load(account: account) }
-        else { job.sessionOptions = session[id] ?? [:] }
+        job.sessionOptions = try credentials(for: service)
         return job
     }
 
     func list() throws -> [BobService] {
         do { return try JSONDecoder().decode([BobService].self, from: Data(contentsOf: file)) }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
+    }
+
+    func backupServices(includingCredentials: Bool) throws -> [NavewaySettingsBackup.Service] {
+        try list().map { service in
+            let fields = service.package.info.options ?? []
+            let publicFields = Set(fields.filter { !$0.secret }.map(\.id))
+            let privateFields = Set(fields.filter(\.secret).map(\.id))
+            let credentials = includingCredentials ? try self.credentials(for: service) : [:]
+            return NavewaySettingsBackup.Service(package: service.package,
+                                                  options: service.options.filter { publicFields.contains($0.key) },
+                                                  credentials: credentials.filter { privateFields.contains($0.key) && !$0.value.isEmpty },
+                                                  hostnames: service.recommendedHosts ?? service.hosts)
+        }
+    }
+
+    func reviewBackup(_ records: [NavewaySettingsBackup.Service]) throws -> SettingsServiceRestoreReview {
+        try reviewBackup(records, against: list())
+    }
+
+    private func reviewBackup(_ records: [NavewaySettingsBackup.Service], against installed: [BobService]) throws -> SettingsServiceRestoreReview {
+        guard Set(records.map(\.id)).count == records.count else { throw SettingsBackupError.invalidContents }
+        let rows = try records.map { record in
+            try record.validate()
+            let action: SettingsServiceRestoreReview.Action
+            let existing = installed.first { $0.id == record.id }
+            if let existing {
+                action = existing.package.matchesRelease(record.package) ? .restore : .keep
+            } else { action = .install }
+            return SettingsServiceRestoreReview.Row(id: record.id, name: record.package.info.name,
+                                                   version: record.package.info.version, action: action,
+                                                   installed: existing.map(SettingsServiceRestoreReview.InstalledConfiguration.init))
+        }
+        return SettingsServiceRestoreReview(rows: rows, revision: configurationRevision)
+    }
+
+    func restoreBackup(_ records: [NavewaySettingsBackup.Service], reviewed: SettingsServiceRestoreReview,
+                       includingCredentials: Bool) throws {
+        try Task.checkCancellation()
+        guard !records.isEmpty else { return }
+        try prepareDirectory()
+        let destination = try CaptureExport.Destination(file)
+        var items = try list()
+        guard try reviewBackup(records, against: items) == reviewed else { throw SettingsBackupError.changed }
+        guard reviewed.rows.contains(where: { $0.action != .keep }) else { return }
+        var accounts: [String] = []
+        do {
+            for (record, row) in zip(records, reviewed.rows) where row.action != .keep {
+                let existing = items.firstIndex { $0.id == record.id }
+                var service = existing.map { items[$0] } ?? BobService(package: record.package, installationID: UUID())
+                if existing == nil {
+                    let hosts = try Self.normalizedHosts(record.hostnames ?? [])
+                    service.recommendedHosts = hosts.isEmpty ? nil : hosts
+                }
+                service.options = record.options
+                if includingCredentials, service.credentialsAccount == nil,
+                   session[record.id]?.isEmpty != false, !record.credentials.isEmpty {
+                    let account = UUID().uuidString
+                    do { try vault.save(record.credentials, account: account) }
+                    catch { throw SettingsBackupError.credentialWriteFailed }
+                    accounts.append(account)
+                    service.credentialsAccount = account
+                }
+                if let existing { items[existing] = service }
+                else { items.append(service) }
+            }
+            // Keychain access can wait for a user prompt. Recheck the store before publishing.
+            let data = try JSONEncoder().encode(items)
+            do { try destination.write { try $0.write(contentsOf: data) } }
+            catch CaptureExport.Failure.destinationChanged { throw SettingsBackupError.changed }
+            notifyChange()
+        } catch {
+            var failedRollback = false
+            for account in accounts {
+                do { try vault.remove(account: account) }
+                catch { failedRollback = true }
+            }
+            if failedRollback { throw BobPluginFailure("Could not roll back the imported Keychain entries.") }
+            throw error
+        }
+    }
+
+    func markdownAssets(for source: BobMarkdownSource) throws -> BobMarkdownAssets? {
+        guard let service = try list().first(where: {
+            $0.package.info.category == .translate && BobMarkdownSource($0) == source
+        }) else { return nil }
+        return BobMarkdownAssets(source: source, packageFiles: service.package.resources ?? [:],
+                                 privateFiles: service.privateFiles?.files ?? [:])
+    }
+
+    func positionedOCRServices(executable: URL?, only id: String? = nil) async throws -> [BobService] {
+        var supported: [BobService] = []
+        for var service in try list() where service.enabled && service.package.info.category == .ocr && (id == nil || service.id == id) {
+            try Task.checkCancellation()
+            let key = OCRInspectionKey(service)
+            var capability = service.package.supportsOCRBounds ?? ocrInspections[key]
+            if capability == nil {
+                // Inspect only the package. Configured options, credentials and grants stay in the store.
+                do {
+                    capability = try await BobPluginRunner.inspected(service.package, executable: executable).supportsOCRBounds
+                    if let capability {
+                        if ocrInspections.count >= 64, let old = ocrInspections.keys.first { ocrInspections.removeValue(forKey: old) }
+                        ocrInspections[key] = capability
+                    }
+                } catch is CancellationError { throw CancellationError() }
+                catch { continue }
+            }
+            if capability == true {
+                service.package.supportsOCRBounds = true
+                supported.append(service)
+            }
+        }
+        return supported
     }
 
     func installNew(_ package: BobPluginPackage) throws {
@@ -230,6 +487,7 @@ actor BobPluginStore {
         if allowed { grants.insert(host) } else { grants.remove(host) }
         services[i].updateHosts = grants.sorted()
         try save(services)
+        configurationRevision = UUID()
     }
 
     func apply(_ review:BobUpdateReview, confirmScopeChanges:Bool) throws {
@@ -306,13 +564,18 @@ actor BobPluginStore {
             throw BobPluginFailure("This plugin has changed. Reopen it to configure the current version.")
         }
         let persistable = Set((items[i].package.info.options ?? []).filter { !$0.secret }.map(\.identifier))
-        let normalized = Set(hosts.map { $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
-        guard normalized.allSatisfy({ $0.range(of: #"^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]*[a-z0-9])?$"#, options: .regularExpression) != nil }) else {
-            throw BobPluginFailure("Enter exact HTTPS hostnames separated by commas.")
+        let normalized = try Self.normalizedHosts(hosts)
+        if BobLocalModelServer.allCases.contains(where: { $0.serviceID == id }),
+           let local = BobLocalModelCatalog.bundled.server(for: items[i].package), local.port(in: options) == nil {
+            throw BobPluginFailure("Enter a local server port from 1 to 65535.")
+        }
+        if let error = items[i].package.info.modelSettingsError(options) {
+            throw BobPluginFailure(error)
         }
         items[i].enabled = enabled
         items[i].options = options.filter { persistable.contains($0.key) }
-        items[i].hosts = normalized.sorted()
+        items[i].hosts = normalized
+        items[i].recommendedHosts = nil
         let privateFields = Set((items[i].package.info.options ?? []).filter(\.secret).map(\.id))
         let secrets = options.filter { privateFields.contains($0.key) && !$0.value.isEmpty }
         let oldAccount = items[i].credentialsAccount
@@ -328,6 +591,14 @@ actor BobPluginStore {
         session[id] = account == nil ? secrets : nil
     }
 
+    static func normalizedHosts(_ hosts: [String]) throws -> [String] {
+        let normalized = Set(hosts.map { $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        guard normalized.allSatisfy({ $0.range(of: #"^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]*[a-z0-9])?$"#, options: .regularExpression) != nil }) else {
+            throw BobPluginFailure("Enter exact HTTPS hostnames separated by commas.")
+        }
+        return normalized.sorted()
+    }
+
     func remove(id: String) throws {
         let previous = try list()
         try commit(previous.filter { $0.id != id }, previous: previous, retiring: previous.first { $0.id == id }?.credentialsAccount)
@@ -340,12 +611,21 @@ actor BobPluginStore {
             do { try vault.remove(account: account) }
             catch { try save(previous); throw error }
         }
+        notifyChange()
+    }
+
+    private func notifyChange() {
+        configurationRevision = UUID()
         NotificationCenter.default.post(name: Self.didChange, object: nil)
     }
 
-    private func save(_ items: [BobService]) throws {
+    private func prepareDirectory() throws {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
                                                attributes: [.posixPermissions: 0o700])
+    }
+
+    private func save(_ items: [BobService]) throws {
+        try prepareDirectory()
         try JSONEncoder().encode(items).write(to: file, options: .atomic)
     }
 }

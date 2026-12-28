@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import Naveway
@@ -34,6 +35,98 @@ struct LaunchAgentsManagementTests {
         #expect(throws: CocoaError.self) {
             try LaunchAgentControl.parseOverrides(sample.replacingOccurrences(of: "=> false", with: "=> unknown"))
         }
+        #expect(throws: CocoaError.self) {
+            try LaunchAgentControl.parseOverrides(sample.replacingOccurrences(of: "second", with: "first"))
+        }
+        #expect(throws: CocoaError.self) {
+            try LaunchAgentControl.parseOverrides("disabled services = { partial\n}")
+        }
+    }
+
+    @Test func verifiesTheConfirmedLoginSettingAndItsRestoration() throws {
+        try withAgent { locations, agent in
+            let domain = "gui/\(getuid())"
+            let service = "\(domain)/\(agent.label)"
+            var commands: [[String]] = []
+            var state = "disabled"
+            func run(_ arguments: [String]) -> String {
+                commands.append(arguments)
+                if arguments == ["print-disabled", domain] {
+                    return "disabled services = {\n\"\(agent.label)\" => \(state)\n}"
+                }
+                state = arguments.first == "enable" ? "enabled" : "disabled"
+                return ""
+            }
+            for enabled in [true, false] {
+                let result = LaunchAgentControl.setEnabled(enabled, for: agent, in: locations,
+                                                           registrations: unmanaged, run: run)
+                #expect(result.error == nil)
+                #expect(result.report.enabled(agent) == enabled)
+            }
+            #expect(commands == [["enable", service], ["print-disabled", domain],
+                                 ["disable", service], ["print-disabled", domain]])
+        }
+    }
+
+    @Test func aSuccessfulCommandAloneDoesNotConfirmTheSelectedAgent() throws {
+        try withAgent { locations, agent in
+            let mismatch = LaunchAgentControl.setEnabled(true, for: agent, in: locations, registrations: unmanaged) { _ in
+                "disabled services = {\n\"another.label\" => enabled\n}"
+            }
+            #expect(mismatch.error == LaunchAgentControl.Failure.mismatch.rawValue)
+            #expect(mismatch.report.enabled(agent) == false)
+            let unknown = LaunchAgentControl.setEnabled(true, for: agent, in: locations, registrations: unmanaged) { _ in
+                "disabled services = {\n\"\(agent.label)\" => enabled"
+            }
+            #expect(unknown.error == LaunchAgentControl.Failure.unverified.rawValue)
+            #expect(unknown.report.enabled(agent) == nil)
+            #expect(unknown.report.statusError != nil)
+            let replaced = LaunchAgentControl.setEnabled(true, for: agent, in: locations, registrations: unmanaged) { args in
+                if args.first == "enable" {
+                    try Data(contentsOf: agent.file.url).write(to: agent.file.url, options: .atomic)
+                }
+                return "disabled services = {\n\"\(agent.label)\" => enabled\n}"
+            }
+            #expect(replaced.error == LaunchAgentControl.Failure.unverified.rawValue)
+        }
+    }
+
+    @Test func registrationChangesAndFailedWritesStillRefreshTheVisibleStatus() throws {
+        try withAgent { locations, agent in
+            var commands: [String] = []
+            let managed = BackgroundRegistrationCatalog(items: [], protectedLabels: [agent.label], policyPresent: false)
+            func run(_ args: [String]) throws -> String {
+                commands.append(args[0])
+                guard args.first == "print-disabled" else { throw LaunchAgentControl.Failure.timeout }
+                return "disabled services = {\n\"\(agent.label)\" => enabled\n}"
+            }
+            let protected = LaunchAgentControl.setEnabled(true, for: agent, in: locations, registrations: { managed }, run: run)
+            #expect(protected.error == StartupLocations.changedMessage)
+            #expect(commands == ["print-disabled"])
+            commands.removeAll()
+            let failure = LaunchAgentControl.setEnabled(true, for: agent, in: locations, registrations: unmanaged, run: run)
+            #expect(failure.error == LaunchAgentControl.Failure.timeout.rawValue)
+            #expect(failure.report.enabled(agent) == true)
+            #expect(commands == ["enable", "print-disabled"])
+        }
+    }
+
+    private func unmanaged() -> BackgroundRegistrationCatalog {
+        BackgroundRegistrationCatalog(items: [], protectedLabels: [], policyPresent: false)
+    }
+
+    private func withAgent(_ check: (StartupLocations, UserLaunchAgent) throws -> Void) throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let locations = StartupLocations(home: root.appendingPathComponent("home"),
+                                         library: root.appendingPathComponent("Library"),
+                                         systemLibrary: root.appendingPathComponent("System/Library"))
+        let folder = locations.home.appendingPathComponent("Library/LaunchAgents")
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        try writePlist(["Label": "local.fixture", "Program": "/usr/bin/true", "Disabled": true],
+                       to: folder.appendingPathComponent("example.plist"))
+        try check(locations, #require(locations.inventory().items.first?.agent))
     }
 
     private func writePlist(_ plist: [String: Any], to url: URL) throws {

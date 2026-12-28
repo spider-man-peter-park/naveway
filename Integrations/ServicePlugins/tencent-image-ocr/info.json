@@ -1,0 +1,114 @@
+{
+  "identifier": "io.github.naveway.tencent.image.ocr",
+  "version": "1.0.0",
+  "name": "Tencent Cloud Image Translation OCR (Legacy)",
+  "category": "ocr",
+  "author": "Naveway contributors",
+  "homepage": "https://bobtranslate.com/service/ocr/tencentimagetranslate.html",
+  "summary": "Recognize and locate image text with an existing Tencent Cloud ImageTranslate subscription.",
+  "minBobVersion": "1.21.3",
+  "navewayHost": "tmt.tencentcloudapi.com",
+  "options": [
+    {
+      "identifier": "region",
+      "type": "menu",
+      "title": "Tencent Cloud Region",
+      "defaultValue": "ap-guangzhou",
+      "menuValues": [
+        {
+          "title": "Bangkok",
+          "value": "ap-bangkok"
+        },
+        {
+          "title": "Beijing",
+          "value": "ap-beijing"
+        },
+        {
+          "title": "Chengdu",
+          "value": "ap-chengdu"
+        },
+        {
+          "title": "Chongqing",
+          "value": "ap-chongqing"
+        },
+        {
+          "title": "Guangzhou",
+          "value": "ap-guangzhou"
+        },
+        {
+          "title": "Hong Kong",
+          "value": "ap-hongkong"
+        },
+        {
+          "title": "Seoul",
+          "value": "ap-seoul"
+        },
+        {
+          "title": "Shanghai",
+          "value": "ap-shanghai"
+        },
+        {
+          "title": "Shanghai Finance",
+          "value": "ap-shanghai-fsi"
+        },
+        {
+          "title": "Shenzhen Finance",
+          "value": "ap-shenzhen-fsi"
+        },
+        {
+          "title": "Singapore",
+          "value": "ap-singapore"
+        },
+        {
+          "title": "Tokyo",
+          "value": "ap-tokyo"
+        },
+        {
+          "title": "Frankfurt",
+          "value": "eu-frankfurt"
+        },
+        {
+          "title": "Virginia",
+          "value": "na-ashburn"
+        },
+        {
+          "title": "Silicon Valley",
+          "value": "na-siliconvalley"
+        }
+      ]
+    },
+    {
+      "identifier": "key",
+      "type": "text",
+      "title": "SecretId",
+      "textConfig": {
+        "type": "secure"
+      }
+    },
+    {
+      "identifier": "secret",
+      "type": "text",
+      "title": "SecretKey",
+      "textConfig": {
+        "type": "secure"
+      }
+    },
+    {
+      "identifier": "token",
+      "type": "text",
+      "title": "Tencent Cloud Session Token (optional)",
+      "textConfig": {
+        "type": "secure"
+      }
+    },
+    {
+      "identifier": "project",
+      "type": "text",
+      "title": "Tencent Cloud Project ID",
+      "defaultValue": "0",
+      "textConfig": {
+        "type": "visible"
+      }
+    }
+  ]
+}

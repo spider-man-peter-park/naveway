@@ -1,0 +1,63 @@
+{
+  "identifier": "io.github.naveway.tencent.speech",
+  "version": "1.0.0",
+  "name": "Tencent Cloud Text-to-Speech",
+  "category": "tts",
+  "author": "Naveway contributors",
+  "homepage": "https://cloud.tencent.com/document/product/1073/37995",
+  "summary": "Speak Mandarin, Cantonese, or English using selected Tencent Cloud voices and your own credentials.",
+  "minBobVersion": "1.21.0",
+  "navewayHost": "tts.tencentcloudapi.com",
+  "options": [
+    {
+      "identifier": "key",
+      "type": "text",
+      "title": "SecretId",
+      "textConfig": {
+        "type": "secure"
+      }
+    },
+    {
+      "identifier": "secret",
+      "type": "text",
+      "title": "SecretKey",
+      "textConfig": {
+        "type": "secure"
+      }
+    },
+    {
+      "identifier": "voice",
+      "type": "menu",
+      "title": "Voice",
+      "defaultValue": "auto",
+      "menuValues": [
+        {"title": "Match Speech Language", "value": "auto"},
+        {"title": "Zhiyu (Mandarin)", "value": "101001"},
+        {"title": "WeJack (English)", "value": "101050"},
+        {"title": "Zhitong (Cantonese)", "value": "101019"},
+        {"title": "Zhibin (Mandarin and English)", "value": "501000"}
+      ]
+    },
+    {
+      "identifier": "sampleRate",
+      "type": "menu",
+      "title": "Sample Rate",
+      "defaultValue": "16000",
+      "menuValues": [
+        {"title": "8 kHz", "value": "8000"},
+        {"title": "16 kHz", "value": "16000"},
+        {"title": "24 kHz", "value": "24000"}
+      ]
+    },
+    {
+      "identifier": "audioFormat",
+      "type": "menu",
+      "title": "Audio Format",
+      "defaultValue": "wav",
+      "menuValues": [
+        {"title": "WAV", "value": "wav"},
+        {"title": "MP3", "value": "mp3"}
+      ]
+    }
+  ]
+}

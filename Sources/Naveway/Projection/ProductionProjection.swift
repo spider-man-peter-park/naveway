@@ -13,42 +13,45 @@ final class ProductionProjection {
     private let dashboardPanel = ProjectionPanel(title: "Naveway projection dashboard", ignoresMouseEvents: true)
     private let backdropPanel = ProjectionPanel(title: "Projection backdrop", ignoresMouseEvents: true)
     private let input = ProjectionOrbInputView()
+    private let commands: ProjectionOrbMenu
+    private let feedback = ProjectionPressFeedback()
     private let light = ProjectionSceneView(drawsSkeleton: false)
     private let backdrop = ProjectionBackdropView()
     private let dashboard: HUDDashboardView
     private let defaults: UserDefaults
     private let setSampling: (Bool) -> Void
     private var subscriptions = Set<AnyCancellable>()
-    private var observers: [(NotificationCenter, NSObjectProtocol)] = []
+    private let session: ProjectionSession
     private var pointerTimer: Timer?
     private var displayed = false
-    private var appHidden = false
-    private var sleeping = false
     private var expanded = false
     private var pinned = false
     private var clickThrough = false
     private var alwaysReduce = false
     private var needsSampling = false
     private var reduceMotion: Bool { alwaysReduce || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
-    private var suspended: Bool { appHidden || sleeping }
+    private var suspended: Bool { session.suspended }
     private var geometry: FloatingHUDProjectionGeometry?
     private var placement: ProjectionPlacement?
     private var orbFrame = CGRect.zero
     private var dragOrigin: CGRect?
     private var lastInside = Date.distantPast
 
-    init(provider: ProjectionMetrics, defaults: UserDefaults, setSampling: @escaping (Bool) -> Void) {
+    init(provider: any HUDDataProviding, defaults: UserDefaults, commands: ProjectionOrbMenu,
+         notifications: MetricMenuNotifications = .system, setSampling: @escaping (Bool) -> Void) {
+        session = ProjectionSession(centers: notifications)
         self.defaults = defaults
+        self.commands = commands
         self.setSampling = setSampling
         profile = FloatingHUDProjectionProfile.loadBundled() ?? FloatingHUDProjectionProfile()
         engine = Self.animation(provider: provider, profile: profile)
         dashboard = HUDDashboardView(controller: engine)
         dashboard.interactionEnabled = false
         input.diameter = engine.orbParameters.diameter
-        let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
-        input.language = chinese ? .simplifiedChinese : .english
-        dashboard.language = chinese ? .simplifiedChinese : .english
+        applyLanguage(NavewayPreferences.shared.language)
         orbPanel.contentView = input
+        input.menu = commands.menu
+        commands.trackingChanged = { [weak self] _ in self?.updatePointerTimer() }
         dashboardPanel.contentView = dashboard
         beamPanel.contentView = light
         backdropPanel.contentView = backdrop
@@ -65,6 +68,23 @@ final class ProductionProjection {
             guard let self else { return }
             self.render(self.engine.timeline)
         }.store(in: &subscriptions)
+        NavewayPreferences.shared.$language.dropFirst().receive(on: RunLoop.main).sink { [weak self] language in
+            guard let self else { return }
+            self.applyLanguage(language)
+            self.refresh()
+        }.store(in: &subscriptions)
+    }
+
+    private func applyLanguage(_ language: NavewayLanguage) {
+        let chinese = language.identifier() == "zh-Hans"
+        input.language = chinese ? .simplifiedChinese : .english
+        dashboard.language = chinese ? .simplifiedChinese : .english
+        let preferences = NavewayPreferences.shared
+        orbPanel.title = preferences.text("Naveway projection orb")
+        input.setAccessibilityHelp(preferences.text("Hover to expand. Click to pulse, drag to move, or right-click for commands."))
+        beamPanel.title = preferences.text("Projection beam")
+        dashboardPanel.title = preferences.text("Naveway projection dashboard")
+        backdropPanel.title = preferences.text("Projection backdrop")
     }
 
     static func animation(provider: any HUDDataProviding, profile: FloatingHUDProjectionProfile,
@@ -80,34 +100,39 @@ final class ProductionProjection {
         return engine
     }
 
-    func start() {
+    func start(desktop: DesktopSession = .current) {
         guard !displayed else { return }
         displayed = true
-        appHidden = NSApp.isHidden
-        observe(NotificationCenter.default, NSApplication.didChangeScreenParametersNotification) { $0.reposition() }
-        observe(NotificationCenter.default, NSApplication.didHideNotification) { $0.appHidden = true; $0.updateVisibility() }
-        observe(NotificationCenter.default, NSApplication.didUnhideNotification) { $0.appHidden = false; $0.updateVisibility() }
-        observe(NSWorkspace.shared.notificationCenter, NSWorkspace.willSleepNotification) { $0.sleeping = true; $0.updateVisibility() }
-        observe(NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification) { $0.sleeping = false; $0.updateVisibility() }
-        observe(NSWorkspace.shared.notificationCenter, NSWorkspace.accessibilityDisplayOptionsDidChangeNotification) { $0.updateMotion() }
+        session.start(desktop: desktop, hidden: NSApp.isHidden) { [weak self] change in
+            guard let self, displayed else { return }
+            switch change {
+            case .suspend, .resume: updateVisibility()
+            case .reposition:
+                interruptInteraction()
+                if !pinned && !clickThrough { open(false) }
+                reposition()
+                if pinned || clickThrough { open(true) }
+            case .motion: updateMotion()
+            case .terminate: stop()
+            }
+        }
+        engine.suspend(suspended)
         engine.start()
-        reposition()
         updateVisibility()
     }
 
     func stop() {
         guard displayed else { return }
         displayed = false
+        session.stop()
+        interruptInteraction()
         pointerTimer?.invalidate()
         pointerTimer = nil
         expanded = false
         setDemand(false)
         engine.stop()
         engine.reset()
-        input.clearPointerTracking()
         for panel in [orbPanel, beamPanel, dashboardPanel, backdropPanel] { panel.orderOut(nil) }
-        for (center, token) in observers { center.removeObserver(token) }
-        observers.removeAll()
     }
 
     func configure(pinned: Bool, clickThrough: Bool, reduce: Bool, animate: Bool) {
@@ -116,6 +141,11 @@ final class ProductionProjection {
         self.clickThrough = clickThrough
         alwaysReduce = reduce
         orbPanel.ignoresMouseEvents = clickThrough
+        if clickThrough {
+            let wasDragging = dragOrigin != nil
+            interruptInteraction()
+            if wasDragging { reposition() }
+        }
         engine.hud.setDecorativeMotion(animate)
         updateMotion()
         if displayed {
@@ -124,21 +154,23 @@ final class ProductionProjection {
         }
     }
 
-    func refresh() { engine.hud.refresh() }
+    func refresh() {
+        if displayed && !suspended { engine.hud.refresh() }
+    }
 
     func move(to screen: NSScreen) {
+        interruptInteraction()
         let bounds = screen.visibleFrame
         let preferred = placement?.frame(on: bounds) ?? initial(on: bounds)
         save(preferred, on: screen)
         reposition()
     }
 
-    private func observe(_ center: NotificationCenter, _ name: Notification.Name,
-                         action: @escaping @MainActor (ProductionProjection) -> Void) {
-        let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in if let self, self.displayed { action(self) } }
-        }
-        observers.append((center, token))
+    private func interruptInteraction() {
+        commands.menu.cancelTrackingWithoutAnimation()
+        feedback.clear()
+        dragOrigin = nil
+        input.clearPointerTracking()
     }
 
     private func initial(on bounds: CGRect) -> CGRect {
@@ -173,9 +205,16 @@ final class ProductionProjection {
     }
 
     private func drag(offset: CGPoint, ended: Bool) {
-        guard !clickThrough, let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+        guard displayed, !suspended, !clickThrough, !commands.tracking,
+              let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
                 ?? orbPanel.screen ?? NSScreen.main else { return }
-        if dragOrigin == nil, ended, abs(offset.x) + abs(offset.y) < 3 { open(true); return }
+        if dragOrigin == nil, !Self.beginsDrag(offset) {
+            if ended {
+                open(true)
+                feedback.play(on: input.orbView, reduceMotion: reduceMotion)
+            }
+            return
+        }
         if dragOrigin == nil { dragOrigin = orbFrame; open(false) }
         guard let origin = dragOrigin else { return }
         let proposed = origin.offsetBy(dx: offset.x, dy: offset.y)
@@ -183,6 +222,10 @@ final class ProductionProjection {
                           : FloatingHUDGeometry.clampedOrb(proposed, on: screen.visibleFrame)
         arrange(frame, on: screen)
         if ended { dragOrigin = nil; save(frame, on: screen); if pinned { open(true) } }
+    }
+
+    static func beginsDrag(_ offset: CGPoint) -> Bool {
+        hypot(offset.x, offset.y) >= 3
     }
 
     private func open(_ value: Bool) {
@@ -204,12 +247,13 @@ final class ProductionProjection {
     private func updatePointerTimer() {
         pointerTimer?.invalidate()
         pointerTimer = nil
-        guard displayed, !suspended, expanded, !pinned, !clickThrough else { return }
+        guard displayed, !suspended, expanded, !pinned, !clickThrough, !commands.tracking else { return }
         lastInside = Date()
         let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             Task { @MainActor in
-                guard self.displayed, self.expanded, !self.pinned, !self.clickThrough, !self.suspended else { return }
+                guard self.displayed, self.expanded, !self.pinned, !self.clickThrough, !self.suspended,
+                      !self.commands.tracking else { return }
                 if self.geometry?.containsRetentionPoint(NSEvent.mouseLocation) == true { self.lastInside = Date() }
                 else if Date().timeIntervalSince(self.lastInside) >= 0.7 { self.open(false) }
             }
@@ -219,6 +263,7 @@ final class ProductionProjection {
     }
 
     private func updateMotion() {
+        if reduceMotion { feedback.clear() }
         engine.setReduceMotion(reduceMotion)
         if reduceMotion, displayed { engine.scrub(to: expanded ? 1 : 0) }
         render(engine.timeline)
@@ -227,6 +272,9 @@ final class ProductionProjection {
     private func updateVisibility() {
         engine.suspend(suspended)
         if suspended {
+            interruptInteraction()
+            expanded = false
+            engine.scrub(to: 0)
             pointerTimer?.invalidate(); pointerTimer = nil
             setDemand(false)
             for panel in [orbPanel, beamPanel, dashboardPanel, backdropPanel] { panel.orderOut(nil) }

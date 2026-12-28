@@ -24,14 +24,16 @@ struct CaptureDisplay: Identifiable, Equatable, Codable, Sendable {
     var fullRect: CGRect { CGRect(origin: .zero, size: pixels) }
 
     @MainActor static func connected() -> [Self] {
-        NSScreen.screens.compactMap { screen in
-            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
-            let id = number.uint32Value
-            let permanentID = CGDisplayCreateUUIDFromDisplayID(id).map { CFUUIDCreateString(nil, $0.takeRetainedValue()) as String } ?? String(id)
-            return Self(id: id, permanentID: permanentID, name: screen.localizedName, frame: screen.frame,
-                        pixels: CGSize(width: (screen.frame.width * screen.backingScaleFactor).rounded(),
-                                       height: (screen.frame.height * screen.backingScaleFactor).rounded()))
-        }
+        NSScreen.screens.compactMap { fromScreen($0) }
+    }
+
+    @MainActor static func fromScreen(_ screen: NSScreen) -> Self? {
+        guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
+        let id = number.uint32Value
+        let permanentID = CGDisplayCreateUUIDFromDisplayID(id).map { CFUUIDCreateString(nil, $0.takeRetainedValue()) as String } ?? String(id)
+        let frame = screen.frame, scale = screen.backingScaleFactor
+        return Self(id: id, permanentID: permanentID, name: screen.localizedName, frame: frame,
+                    pixels: CGSize(width: (frame.width * scale).rounded(), height: (frame.height * scale).rounded()))
     }
 
     func requireConnected(in displays: [Self]) throws -> Self {
@@ -111,21 +113,34 @@ struct SavedCaptureRegion: Codable, Sendable {
 struct PinnedDisplayCapture {
     let display: CaptureDisplay
     private let filter: SCContentFilter
+    var pointPixelScale: CGFloat { CGFloat(filter.pointPixelScale) }
 
-    init(display: CaptureDisplay) async throws {
+    init(display: CaptureDisplay, requiringAppExclusion: Bool = false) async throws {
         _ = try display.requireConnected(in: CaptureDisplay.connected())
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: !requiringAppExclusion)
         guard let chosen = content.displays.first(where: { $0.displayID == display.id }) else { throw DisplayCaptureError.removed }
-        filter = SCContentFilter(display: chosen, excludingApplications: content.applications.filter {
+        let ownApplications = content.applications.filter {
             $0.processID == ProcessInfo.processInfo.processIdentifier
-        }, exceptingWindows: [])
+        }
+        guard !requiringAppExclusion || !ownApplications.isEmpty else { throw DisplayCaptureError.noImage }
+        let filter = SCContentFilter(display: chosen, excludingApplications: ownApplications, exceptingWindows: [])
+        try self.init(display: display, filter: filter)
+    }
+
+    init(includingOnly group: WindowPickerGroup) async throws {
+        let (filter, _) = try await CaptureWindowGroup.filter(for: group)
+        try self.init(display: group.scope.display, filter: filter)
+    }
+
+    private init(display: CaptureDisplay, filter: SCContentFilter) throws {
+        self.filter = filter
         let size = filter.contentRect.size, scale = CGFloat(filter.pointPixelScale)
         guard scale > 0, (size.width * scale).rounded() == display.pixels.width,
               (size.height * scale).rounded() == display.pixels.height else { throw DisplayCaptureError.changed }
         self.display = display
     }
 
-    func image(in rect: CGRect, preview: Bool = false) async throws -> CGImage {
+    func image(in rect: CGRect, preview: Bool = false, includesCursor: Bool = false) async throws -> CGImage {
         _ = try display.requireConnected(in: CaptureDisplay.connected())
         let rect = try display.validated(rect)
         let size = filter.contentRect.size
@@ -135,37 +150,111 @@ struct PinnedDisplayCapture {
         let ratio = preview ? min(1, 1600 / max(rect.width, rect.height)) : 1
         config.width = max(1, Int((rect.width * ratio).rounded()))
         config.height = max(1, Int((rect.height * ratio).rounded()))
-        config.showsCursor = false
+        config.showsCursor = includesCursor && !preview
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         _ = try display.requireConnected(in: CaptureDisplay.connected())
         return image
     }
 
-    func chooseWindow() async throws -> CGWindowID? {
+    func chooseWindow(presenting parent: NSWindow?) async throws -> CaptureWindowIdentity? {
         let windows = try await eligibleWindows()
         guard !windows.isEmpty else { throw DisplayCaptureError.noWindows }
-        let picker = NSPopUpButton()
-        picker.addItems(withTitles: windows.map { $0.1.label })
-        let alert = NSAlert()
-        alert.messageText = "Choose a window on \(display.name)"
-        alert.accessoryView = picker
-        alert.addButton(withTitle: "Capture")
-        alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn, windows.indices.contains(picker.indexOfSelectedItem) else { return nil }
-        return windows[picker.indexOfSelectedItem].1.id
+        guard let index = await chooseWindowIndex(labels: windows.map { $0.1.label }, presenting: parent) else { return nil }
+        let chosen = windows[index].1
+        return CaptureWindowIdentity(id: chosen.id, owner: chosen.ownerPID)
     }
 
-    func windowImage(_ id: CGWindowID) async throws -> CGImage {
+    private func chooseWindowIndex(labels: [String], presenting parent: NSWindow?) async -> Int? {
+        let prefs = NavewayPreferences.shared
+        let picker = CaptureWindowList(titles: labels, title: String(format: prefs.text("Choose a window on %@"), display.name))
+        return await picker.choose(presenting: parent)?.first
+    }
+
+    func chooseWindowForScroll(presenting parent: NSWindow?) async throws -> WindowScrollTarget? {
+        switch try await chooseWindowByPoint() {
+        case .window(let selection):
+            try selection.validate()
+            return try WindowScrollTarget(window: selection.window, owner: selection.owner, scope: selection.scope,
+                                          displays: WindowScrollDisplay.connected())
+        case .list:
+            let scope = WindowPickerScope(display: display, screenBounds: CGDisplayBounds(display.id))
+            let options = try await eligibleWindows()
+            let windows = CaptureWindowCandidate.visible()
+            let displays = WindowScrollDisplay.connected()
+            let choices = options.compactMap { _, option -> (target: WindowScrollTarget, label: String)? in
+                let id = CaptureWindowIdentity(id: option.id, owner: option.ownerPID)
+                guard let owner = WindowPickerOwner.current(id.owner), let candidate = windows.first(where: { $0.identity == id }),
+                      let target = try? WindowScrollTarget(window: candidate, owner: owner, scope: scope, displays: displays) else { return nil }
+                return (target, option.label)
+            }
+            guard !choices.isEmpty else { throw WindowScrollTarget.Failure.outsideDisplay }
+            guard let index = await chooseWindowIndex(labels: choices.map(\.label), presenting: parent) else { return nil }
+            let chosen = choices[index].target
+            try chosen.validate()
+            return chosen
+        case .group, .region, .windowRegion, nil: return nil
+        }
+    }
+
+    func chooseWindowByPoint(mode: DisplayWindowOverlay.Mode = .single,
+                             pixels: CapturePixelInspector.Settings? = nil) async throws -> DisplayWindowOverlay.Choice? {
+        let scope = WindowPickerScope(display: display, screenBounds: CGDisplayBounds(display.id))
         let windows = try await eligibleWindows()
-        guard let window = windows.first(where: { $0.1.id == id })?.0 else { throw RecordingSourceError.windowUnavailable }
+        guard !windows.isEmpty else { throw DisplayCaptureError.noWindows }
+        return try await DisplayWindowOverlay.select(in: scope, eligible: windowOwners(in: windows), mode: mode, pixels: pixels)
+    }
+
+    func chooseScreenshot(startingIn mode: DisplayWindowOverlay.ScreenshotMode, settings: CaptureRegionSettings,
+                          outline: RegionSelectionOutline, pixels: CapturePixelInspector.Settings,
+                          pin: ScreenshotPinRequest?) async throws -> DisplayWindowOverlay.Choice? {
+        let scope = WindowPickerScope(display: display, screenBounds: CGDisplayBounds(display.id))
+        let eligible = windowOwners(in: try await eligibleWindows())
+        return try await DisplayWindowOverlay.selectScreenshot(in: scope, eligible: eligible, startingIn: mode,
+                                                               settings: settings, outline: outline, pixels: pixels, pin: pin)
+    }
+
+    private func windowOwners(in windows: [(SCWindow, RecordingWindowOption)]) -> [CaptureWindowIdentity: WindowPickerOwner] {
+        var eligible: [CaptureWindowIdentity: WindowPickerOwner] = [:]
+        for (_, option) in windows {
+            let id = CaptureWindowIdentity(id: option.id, owner: option.ownerPID)
+            if let owner = WindowPickerOwner.current(id.owner) { eligible[id] = owner }
+        }
+        return eligible
+    }
+
+    func windowImage(_ selection: WindowPickerSelection, includesCursor: Bool = false) async throws -> (image: CGImage, scale: CGFloat) {
+        guard selection.scope.display == display else { throw DisplayCaptureError.changed }
+        return try await windowImage(selection.window.identity, includesCursor: includesCursor, validate: selection.validate)
+    }
+
+    func windowRegionImage(_ selection: WindowPickerSelection,
+                           includesCursor: Bool = false) async throws -> (image: CGImage, bounds: CGRect) {
+        guard selection.scope.display == display else { throw DisplayCaptureError.changed }
+        return try await selection.captureVisibleRegion { rect in
+            try await image(in: rect, includesCursor: includesCursor)
+        }
+    }
+
+    func windowImage(_ identity: CaptureWindowIdentity, includesCursor: Bool = false,
+                     validate: () throws -> Void = {}) async throws -> (image: CGImage, scale: CGFloat) {
+        try validate()
+        let windows = try await eligibleWindows()
+        try validate()
+        guard let window = windows.first(where: { $0.1.id == identity.id && $0.1.ownerPID == identity.owner })?.0 else {
+            throw RecordingSourceError.windowUnavailable
+        }
         let windowFilter = SCContentFilter(desktopIndependentWindow: window)
+        let scale = CGFloat(windowFilter.pointPixelScale)
         let config = SCStreamConfiguration()
-        config.width = max(1, Int((windowFilter.contentRect.width * CGFloat(windowFilter.pointPixelScale)).rounded()))
-        config.height = max(1, Int((windowFilter.contentRect.height * CGFloat(windowFilter.pointPixelScale)).rounded()))
-        config.showsCursor = false
+        config.width = max(1, Int((windowFilter.contentRect.width * scale).rounded()))
+        config.height = max(1, Int((windowFilter.contentRect.height * scale).rounded()))
+        config.showsCursor = includesCursor
+        config.ignoreShadowsSingleWindow = true
+        config.shouldBeOpaque = false
         let image = try await SCScreenshotManager.captureImage(contentFilter: windowFilter, configuration: config)
         _ = try display.requireConnected(in: CaptureDisplay.connected())
-        return image
+        try validate()
+        return (image, scale)
     }
 
     func eligibleWindows() async throws -> [(SCWindow, RecordingWindowOption)] {
@@ -177,5 +266,79 @@ struct PinnedDisplayCapture {
             guard screen.frame.intersects(window.frame), let option = RecordingWindowOption(window: window, recordingPID: pid) else { return nil }
             return (window, option)
         }.sorted { $0.1.label.localizedStandardCompare($1.1.label) == .orderedAscending }
+    }
+}
+
+@MainActor
+final class CaptureWindowList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+    let alert: NSAlert
+    let table: NSTableView
+    private let capture: NSButton
+    private let titles: [String]
+
+    init(titles: [String], title: String, explanation: String = "", multiple: Bool = false, preselected: IndexSet = []) {
+        self.titles = Set(titles).count == titles.count ? titles : titles.enumerated().map { "\($0.offset + 1). \($0.element)" }
+        let size = CGSize(width: 440, height: CGFloat(min(280, max(34, titles.count * 27))))
+        let scroll = NSScrollView(frame: CGRect(origin: .zero, size: size))
+        scroll.hasVerticalScroller = true
+        let table = NSTableView(frame: scroll.bounds)
+        self.table = table
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("window"))
+        column.width = size.width
+        table.addTableColumn(column)
+        table.headerView = nil
+        table.rowHeight = 25
+        table.usesAlternatingRowBackgroundColors = true
+        table.allowsEmptySelection = true
+        table.allowsMultipleSelection = multiple
+        scroll.documentView = table
+
+        let alert = NSAlert()
+        self.alert = alert
+        let prefs = NavewayPreferences.shared
+        alert.messageText = title
+        alert.informativeText = explanation
+        alert.accessoryView = scroll
+        capture = alert.addButton(withTitle: prefs.text("Capture"))
+        alert.addButton(withTitle: prefs.text("Cancel")).keyEquivalent = "\u{1B}"
+        super.init()
+        table.setAccessibilityLabel(prefs.text("Window"))
+        table.delegate = self
+        table.dataSource = self
+        table.reloadData()
+        table.selectRowIndexes(IndexSet(preselected.filter(titles.indices.contains)), byExtendingSelection: false)
+        if let first = table.selectedRowIndexes.first { table.scrollRowToVisible(first) }
+        capture.isEnabled = !table.selectedRowIndexes.isEmpty
+        alert.window.initialFirstResponder = table
+    }
+
+    func choose(presenting parent: NSWindow?) async -> IndexSet? {
+        guard !Task.isCancelled else { return nil }
+        let response: NSApplication.ModalResponse
+        NSApp.activate()
+        if let parent {
+            parent.makeKeyAndOrderFront(nil)
+            response = await withCheckedContinuation { continuation in
+                alert.beginSheetModal(for: parent) { continuation.resume(returning: $0) }
+            }
+        } else {
+            response = alert.runModal()
+        }
+        let selected = IndexSet(table.selectedRowIndexes.filter(titles.indices.contains))
+        guard !Task.isCancelled, response == .alertFirstButtonReturn, !selected.isEmpty else { return nil }
+        return selected
+    }
+
+
+    func numberOfRows(in tableView: NSTableView) -> Int { titles.count }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let label = NSTextField(labelWithString: titles[row])
+        label.lineBreakMode = .byTruncatingTail
+        return label
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        capture.isEnabled = !table.selectedRowIndexes.isEmpty
     }
 }
