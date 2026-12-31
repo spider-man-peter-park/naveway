@@ -106,7 +106,9 @@ struct DeviceHealthView: View {
 
     var body: some View {
         VStack(alignment: .trailing) {
-            Form {
+            // A grouped form retains row observations on every device notification,
+            // even when the scan reports the same set of devices.
+            List {
                 Section("Camera and microphone") {
                     if !activity.monitoringEnabled { Text("Hardware monitoring stopped").foregroundStyle(.secondary) }
                     else if !activity.sampled { ProgressView().controlSize(.small) }
@@ -138,7 +140,9 @@ struct DeviceHealthView: View {
                 }
                 NetworkQualitySection()
             }
-            .formStyle(.grouped)
+            .listStyle(.inset)
+            .toggleStyle(.switch)
+            .environment(\.defaultMinListRowHeight, 36)
             Button("Done") { dismiss() }.keyboardShortcut(.cancelAction).padding([.bottom, .trailing])
         }
         .frame(minWidth: 530, minHeight: 480)

@@ -148,6 +148,29 @@ struct HardwareReadoutContent: View {
     }
 }
 
+// Recreating a ProgressView on every poll can leave KVO registrations behind.
+// Keep a single indicator and stop its animation between refreshes.
+private struct RefreshSpinner: NSViewRepresentable {
+    let refreshing: Bool
+
+    func makeNSView(context: Context) -> NSProgressIndicator {
+        let view = NSProgressIndicator()
+        view.style = .spinning
+        view.controlSize = .small
+        view.isIndeterminate = true
+        view.isDisplayedWhenStopped = false
+        return view
+    }
+
+    func updateNSView(_ view: NSProgressIndicator, context: Context) {
+        if refreshing {
+            view.startAnimation(nil)
+        } else {
+            view.stopAnimation(nil)
+        }
+    }
+}
+
 struct UsageRefreshButton: View {
     let title: LocalizedStringKey
     let refreshing: Bool
@@ -164,7 +187,7 @@ struct UsageRefreshButton: View {
             } icon: {
                 Image(systemName: "arrow.clockwise").opacity(refreshing ? 0 : 1)
                     .overlay {
-                        if refreshing { ProgressView().controlSize(.small) }
+                        RefreshSpinner(refreshing: refreshing).fixedSize().accessibilityHidden(true)
                     }
             }
         }

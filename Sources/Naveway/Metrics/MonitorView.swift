@@ -775,8 +775,8 @@ struct MonitorView: View {
                     overview
                 }
             }
-            .formStyle(.grouped)
             .monospacedDigit()
+            .liveGroupedFormStyle()
             .id(model.workspaceReadout)
         }
         .onChange(of: model.workspaceReadout) { details = false }

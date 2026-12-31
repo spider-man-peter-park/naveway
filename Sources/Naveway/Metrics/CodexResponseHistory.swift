@@ -24,6 +24,15 @@ struct CodexResponseChartState {
 
     var count: String { "\(points.count)/\(TPSHistory.limit)" }
 
+    func axisLabels(locale: Locale) -> [String?] {
+        let count = points.count
+        return points.indices.map { index in
+            let number = index + 1
+            return number == 1 || number == (count + 1) / 2 || number == count
+                ? number.formatted(.number.locale(locale)) : nil
+        }
+    }
+
     var upperBound: Double {
         let peak = points.map { $0.sample.tokensPerSecond }.max() ?? 0
         let padded = peak * 1.12
@@ -96,20 +105,12 @@ struct CodexResponseHistory: View {
                     }
                 }
                 .chartXScale(domain: 0.5...(Double(points.count) + 0.5))
-                .chartYScale(domain: 0...state.upperBound)
-                .chartXAxis {
-                    AxisMarks(values: Array(Set([1, (points.count + 1) / 2, points.count])).sorted().map(Double.init)) { value in
-                        let index = value.as(Double.self)
-                        let anchor: UnitPoint = index == 1 ? .topLeading : (index == Double(points.count) ? .topTrailing : .top)
-                        AxisValueLabel(centered: false, anchor: anchor) {
-                            if let number = value.as(Double.self) { Text(Int(number), format: .number) }
-                        }
-                    }
-                }
-                .chartYAxis { AxisMarks(position: .leading, values: .automatic(desiredCount: 3)) }
-                .frame(height: height)
                 .accessibilityLabel("Measured local Codex response speeds")
                 .inspectableCodexChart(cursor, value: cursor.pendingID == nil ? selectionLabel(selected?.sample) : Text("Selection pending"))
+                .modifier(CodexChartAxes(columns: state.axisLabels(locale: locale), upperBound: state.upperBound) { tick in
+                    tick.formatted(.number.locale(locale))
+                })
+                .frame(height: height)
 
                 Picker("Inspect response", selection: cursor.picker) {
                     Text("No selection").tag(nil as String?)

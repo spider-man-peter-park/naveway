@@ -117,30 +117,14 @@ struct CodexAccountUsageSection: View {
                 }
             }
             .chartXScale(domain: series.days.map(\.day))
-            .chartYScale(domain: 0...max(1, Double(series.maximumTokens ?? 0) * 1.12))
-            .chartXAxis {
-                AxisMarks(values: series.days.map(\.day)) { value in
-                    AxisValueLabel {
-                        if let day = series.days.first(where: { $0.day == value.as(String.self) }) {
-                            Text(verbatim: day.shortLabel)
-                        }
-                    }
-                }
-            }
-            .chartYAxis {
-                AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
-                    AxisGridLine()
-                    AxisValueLabel {
-                        if let tick = value.as(Double.self), let count = Int(exactly: tick) {
-                            Text(verbatim: TokenCountFormatter.compact(count))
-                        }
-                    }
-                }
-            }
             .chartLegend(.hidden)
-            .frame(height: 150)
             .accessibilityLabel("Account token usage by reported day")
             .inspectableCodexChart(cursor, value: selectionLabel(selected))
+            .modifier(CodexChartAxes(columns: series.days.map(\.shortLabel),
+                                     upperBound: max(1, Double(series.maximumTokens ?? 0) * 1.12)) { tick in
+                Int(exactly: tick).map(TokenCountFormatter.compact) ?? tick.formatted(.number.locale(locale))
+            })
+            .frame(height: 150)
 
             Picker("Inspect account date", selection: cursor.picker) {
                 Text("No selection").tag(nil as String?)

@@ -46,6 +46,38 @@ struct CodexChartSelectionTests {
         #expect(CodexResponseChartState(readings([], latest: fast), automaticRefresh: true).upperBound.isFinite)
     }
 
+    @Test func responseAxisUsesTheSameSlotsAsPointerSelection() {
+        let locale = Locale(identifier: "en_US_POSIX")
+        for count in 1...TPSHistory.limit {
+            let samples = (0..<count).map { sample("item-\($0)", at: Double($0)) }
+            let state = CodexResponseChartState(readings(samples, latest: nil), automaticRefresh: true)
+            let labels = state.axisLabels(locale: locale)
+            let expected = Set([1, (count + 1) / 2, count]).sorted()
+            #expect(labels.count == count)
+            #expect(labels.compactMap { $0 } == expected.map(String.init))
+            var chosen: String?
+            let cursor = CodexChartSelection(ids: state.points.map(\.id),
+                                             selection: Binding(get: { chosen }, set: { chosen = $0 }))
+            for number in expected {
+                cursor.inspect(x: CGFloat(number) - 0.5, width: CGFloat(count), hovering: false)
+                #expect(chosen == state.points[number - 1].id)
+                #expect(labels[number - 1] == String(number))
+            }
+        }
+    }
+
+    @Test func chartTicksStayBoundedForChangingPeaksAndEmptyTokenCounts() {
+        #expect(CodexChartAxes.ticks(upTo: 1) == [0, 1])
+        #expect(CodexChartAxes.ticks(upTo: 112) == [0, 50, 100])
+        #expect(CodexChartAxes.ticks(upTo: .infinity) == [0])
+        for peak in [10, 25.2, 1024, 100_000, Double(Int.max) * 1.12, Double.greatestFiniteMagnitude] {
+            let ticks = CodexChartAxes.ticks(upTo: peak)
+            #expect((2...6).contains(ticks.count))
+            #expect(ticks.first == 0 && ticks == ticks.sorted())
+            #expect(ticks.allSatisfy { $0.isFinite && $0 <= peak && $0.rounded() == $0 })
+        }
+    }
+
     @Test func menuAndChartAgreeOnNewerDuplicatesAndUnmeasurableSamples() {
         let expected = sample("duplicate", at: 800, output: 40)
         let records = [expected, sample("", at: 1_000), sample("bad-date", at: .infinity),

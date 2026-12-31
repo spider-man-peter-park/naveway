@@ -88,8 +88,8 @@ struct UsageView: View {
                     ProviderUsageSections(provider: provider, model: providerMetrics)
                 }
             }
-            .formStyle(.grouped)
             .monospacedDigit()
+            .liveGroupedFormStyle()
             .id(UsageTarget(provider: provider, section: section))
         }
         .onChange(of: providerMetrics.selected) { _, selected in

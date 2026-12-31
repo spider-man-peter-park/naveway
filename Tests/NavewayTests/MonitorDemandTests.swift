@@ -587,6 +587,23 @@ struct MonitorDemandTests {
         #expect(memory.segments.map { $0.readings.count } == [5, 1])
     }
 
+    @Test func historyScrollsUnderFixedTicksWithoutRoundingSampleTimes() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        #expect(MonitorHistorySeries.timeDomain == -120.0...0)
+        #expect(MonitorHistorySeries.timeTicks == [-120, -60, 0])
+        for shift in [0.0, 2.125, 86_400] {
+            let end = start.addingTimeInterval(shift)
+            let offsets: [TimeInterval] = [-120.25, -120, -62.5, -59.75, -2.125, 0, 0.25]
+            let history = offsets.map { offset in
+                MonitorModel.Point(date: end.addingTimeInterval(offset), cpu: 0, gpu: 10, memory: 25)
+            }
+            for readout in [MonitorReadout.cpu, .gpu, .memory] {
+                let series = MonitorHistorySeries(readout: readout, history: history, end: end)
+                #expect(series.segments.map { $0.readings.map(\.offset) } == [[-120], [-62.5, -59.75], [-2.125, 0]])
+            }
+        }
+    }
+
     @Test func multicoreProcessCPUAndZeroMemoryRemainValidReadings() {
         let locale = Locale(identifier: "en_US_POSIX")
         #expect(HardwareDetailFormatting.processCPUPercent(132.5, locale: locale) == "132.5%")
