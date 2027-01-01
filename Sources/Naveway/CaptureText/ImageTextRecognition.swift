@@ -89,10 +89,15 @@ enum ImageTextRecognition {
     }
 
     struct Batch: Sendable {
-        var outputs: [Output] = []
-        var failures: [Failure] = []
+        var outputs: [Output]
+        var failures: [Failure]
         fileprivate var reused = IndexSet()
         var hasNewOutputs: Bool { outputs.count > reused.count }
+
+        init(outputs: [Output] = [], failures: [Failure] = []) {
+            self.outputs = outputs
+            self.failures = failures
+        }
 
         struct Failure: Sendable {
             let name: String

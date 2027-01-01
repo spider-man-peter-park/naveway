@@ -97,6 +97,10 @@ struct RecordingHandoffRun: Equatable {
     private var writerFinished = false
     private var invalidated = false
 
+    init(request: UUID) {
+        self.request = request
+    }
+
     enum Event { case started, explicitStop, streamStopped, writerFinished, failed }
 
     mutating func attach(_ draft: URL) {

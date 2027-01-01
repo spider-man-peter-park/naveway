@@ -62,8 +62,8 @@ struct TextToolsView: View {
     private enum ScrollTarget { case heading }
 
     @Binding var inbox: SelectionInbox
-    var chooseImages: @MainActor () -> [URL] = TextToolsView.pickImages
-    var clipboard: NSPasteboard = .general
+    var chooseImages: @MainActor () -> [URL]
+    var clipboard: NSPasteboard
     @ViewState private var fileRetry: TextPageOCRFiles?
     @ViewState private var translator = false
     @ViewState private var comparison = false
@@ -81,6 +81,12 @@ struct TextToolsView: View {
     @ViewState private var messages: [LocalizedStringKey] = []
     @ViewState private var neededPermission: NavewayPermission?
     @ViewState private var recognizing = false
+
+    init(inbox: Binding<SelectionInbox>, chooseImages: (@MainActor () -> [URL])? = nil, clipboard: NSPasteboard? = nil) {
+        _inbox = inbox
+        self.chooseImages = chooseImages ?? Self.pickImages
+        self.clipboard = clipboard ?? .general
+    }
 
     var body: some View {
         ScrollViewReader { scroll in

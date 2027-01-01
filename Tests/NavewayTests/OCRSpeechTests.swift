@@ -174,6 +174,28 @@ struct OCRSpeechTests {
         #expect(QuickOCRConfiguration(defaults: defaults).serviceLayout == .local)
     }
 
+    @Test func ocrViewsKeepTheSelectionBindingAndInjectedActions() {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        var inbox = SelectionInbox()
+        let image = URL(fileURLWithPath: "/fixture/image.png")
+        let page = TextToolsView(inbox: Binding(get: { inbox }, set: { inbox = $0 }),
+                                 chooseImages: { [image] }, clipboard: board)
+        inbox.submit("Selection", destination: .workspace)
+        let selection = page.inbox.consume()
+        #expect(selection == "Selection" && inbox.consume() == nil)
+        #expect(page.clipboard === board && page.chooseImages() == [image])
+
+        let model = QuickOCRWindow(speech: SpeechPlayback(), clipboard: board)
+        var opened: [String] = []
+        let panel = QuickOCRView(model: model, showSettings: { opened.append("settings") },
+                                 showServices: { opened.append($0) })
+        #expect(panel.model === model && opened.isEmpty)
+        panel.showSettings()
+        panel.showServices("fixture")
+        #expect(opened == ["settings", "fixture"])
+    }
+
     @Test func retryReplacesOnlyTheLastAppendedBlockAndManualEditsInvalidateIt() async throws {
         let name = "naveway.ocr.retry." + UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: name))

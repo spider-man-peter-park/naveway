@@ -56,6 +56,20 @@ struct RecordingHandoffTests {
         #expect(!second.isCurrent)
     }
 
+    @Test func aNewRunForTheSameRequestCannotInheritThePreviousStopOrDraft() {
+        let request = UUID()
+        var first = RecordingHandoffRun(request: request)
+        first.attach(URL(fileURLWithPath: "/fixture/first.mp4"))
+        first.accept(.started, runID: first.id)
+        first.accept(.explicitStop, runID: first.id)
+        #expect(first.hasExplicitStop && first.draft != nil)
+
+        var next = RecordingHandoffRun(request: request)
+        next.accept(.writerFinished, runID: first.id)
+        #expect(next.request == request && next.id != first.id)
+        #expect(next.draft == nil && !next.hasExplicitStop && next.completeDraft == nil)
+    }
+
     @Test func onlyAnExplicitStartStopAndBothNativeCompletionsMakeADraftEligible() {
         let draft = URL(fileURLWithPath: "/private/tmp/naveway-recording-fixture.mp4")
         for events: [RecordingHandoffRun.Event] in [[.streamStopped, .writerFinished], [.writerFinished, .streamStopped]] {

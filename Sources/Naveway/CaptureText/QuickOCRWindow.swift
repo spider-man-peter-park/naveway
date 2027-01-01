@@ -342,14 +342,20 @@ struct QuickOCRConfiguration {
 
 struct QuickOCRView: View {
     @ObservedObject var model: QuickOCRWindow
-    var showSettings: () -> Void = { NavewaySettingsWindow.shared.showOCR() }
-    var showServices: (String) -> Void = { NavewaySettingsWindow.shared.showOCR(servicesFor: $0) }
+    var showSettings: () -> Void
+    var showServices: (String) -> Void
     @Environment(\.locale) private var locale
     private var processingPreferences = OCRProcessingPreferences()
     private var service: String { model.service }
     private var language: TranslationLanguage? { model.language }
     @AppStorage(SpeechPlayback.automaticKey) private var autoRead = false
     @AppStorage(QuickOCRConfiguration.appendKey) private var append = false
+
+    init(model: QuickOCRWindow, showSettings: (() -> Void)? = nil, showServices: ((String) -> Void)? = nil) {
+        self.model = model
+        self.showSettings = showSettings ?? { NavewaySettingsWindow.shared.showOCR() }
+        self.showServices = showServices ?? { NavewaySettingsWindow.shared.showOCR(servicesFor: $0) }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {

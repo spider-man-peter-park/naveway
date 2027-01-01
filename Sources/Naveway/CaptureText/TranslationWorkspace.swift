@@ -337,6 +337,10 @@ struct TranslationWorkspace: View {
     @ViewState private var networkTask: Task<Void, Never>?
     @ViewState private var speechSource = SpeechPlayback.Source.translation(UUID())
 
+    init(text: Binding<String>) {
+        _text = text
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
