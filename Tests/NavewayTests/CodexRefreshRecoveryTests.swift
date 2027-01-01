@@ -733,6 +733,8 @@ private final class RecoveryFixture {
     }
 
     func expectNoMoreReads(_ expected: [String]) async throws {
+        // Wait for the requested work before checking for duplicate reads across the debounce window.
+        if !expected.isEmpty { try await waitForReads(expected) }
         try await Task.sleep(for: .milliseconds(85))
         let calls = await reads.values
         #expect(calls.sorted() == expected.sorted())

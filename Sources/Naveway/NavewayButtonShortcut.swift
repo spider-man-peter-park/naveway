@@ -45,8 +45,12 @@ struct NavewayButtonShortcut: NSViewRepresentable {
             if event.isARepeat { return true }
 
             // An edit in this event cycle may have removed the result or changed the button's action.
+            let wasEnabled = action != nil
             window.contentView?.layoutSubtreeIfNeeded()
-            guard self.window === window, !isHiddenOrHasHiddenAncestor, self.key == key, let action else { return false }
+            // AppKit is walking the old subview list. If layout retired this target, continuing
+            // that walk can index past the end of the list or activate a different result.
+            guard self.window === window, !isHiddenOrHasHiddenAncestor, self.key == key else { return true }
+            guard let action else { return wasEnabled }
             action()
             return true
         }

@@ -21,12 +21,19 @@ struct BobEventLifecycleTests {
               const cancelled=$timer.schedule({interval:0.01,handler:()=>values.push('invalid')});
               $timer.invalidate(cancelled);
               let ticks=0; const repeating=$timer.schedule({interval:0.01,repeats:true,handler:()=>{
-                ticks++; if(ticks===2){$timer.invalidate(repeating);values.push(ticks);}
+                if (++ticks!==2) return;
+                $timer.invalidate(repeating);
+                // Give the invalidated timer another turn, even when the host delayed the first tick.
+                $timer.schedule({interval:0.02,handler:()=>{
+                  values.push(ticks);
+                  q.onCompletion({result:{toParagraphs:[values.join(',')]}});
+                }});
               }});
-              $timer.schedule({interval:0.06,handler:()=>q.onCompletion({result:{toParagraphs:[values.join(',')]}})});
             }
             """)
-        #expect(try BobPluginWorker.evaluate(plugin).text == "once,2")
+        let deadline = ContinuousClock.now + .seconds(3)
+        let reply = try BobPluginWorker.evaluate(plugin, cancelled: { ContinuousClock.now >= deadline })
+        #expect(reply.text == "once,2")
     }
 
     @Test func pluginCanReadTheDocumentedOSAndModelFields() throws {

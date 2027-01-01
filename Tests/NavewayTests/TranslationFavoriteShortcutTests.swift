@@ -138,6 +138,39 @@ struct TranslationFavoriteShortcutTests {
         #expect(fixture.saved.isEmpty)
     }
 
+    @Test func removingAShortcutDuringLayoutStopsDispatchWithoutRunningTheStaleAction() throws {
+        final class Container: NSView {
+            var removeDuringLayout: NSView?
+
+            override func layout() {
+                super.layout()
+                removeDuringLayout?.removeFromSuperview()
+                removeDuringLayout = nil
+            }
+        }
+
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        let content = try #require(fixture.panel.contentView)
+        let container = Container(frame: content.bounds)
+        fixture.panel.contentView = container
+        let shortcut = NavewayButtonShortcut.Host(frame: container.bounds)
+        shortcut.key = .favorite
+        var fired = false
+        shortcut.action = { fired = true }
+        container.addSubview(shortcut)
+        container.layoutSubtreeIfNeeded()
+        container.removeDuringLayout = shortcut
+        container.needsLayout = true
+        let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                                  timestamp: ProcessInfo.processInfo.systemUptime,
+                                                  windowNumber: fixture.panel.windowNumber, context: nil,
+                                                  characters: "s", charactersIgnoringModifiers: "s",
+                                                  isARepeat: false, keyCode: 1))
+        #expect(shortcut.performKeyEquivalent(with: event))
+        #expect(shortcut.window == nil && !fired)
+    }
+
     @Test func saveRequiresTheExactShortcut() throws {
         let fixture = try Fixture()
         defer { fixture.close() }
