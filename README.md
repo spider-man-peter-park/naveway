@@ -1,6 +1,6 @@
 # Naveway
 
-[开发交接](docs/HANDOFF.md) · [109 项验收进度](docs/ACCEPTANCE-109.md)
+[开发交接](docs/HANDOFF.md) · [109 项验收进度](docs/ACCEPTANCE-109.md) · [固定版复核](docs/ACCEPTANCE-FIXED-76.md) · [前轮 76 项记录](docs/ACCEPTANCE-76.md) · [78 项记录](docs/ACCEPTANCE-78.md) · [79 项记录](docs/ACCEPTANCE-79.md) · [83 项记录](docs/ACCEPTANCE-83.md) · [87 项记录](docs/ACCEPTANCE-87.md)
 
 **Many capabilities. One harmonious whole.**
 
@@ -57,6 +57,17 @@ Packaging produces `build/Naveway.dmg` first in the delivery list and `build/Nav
 Use `./scripts/build-app.sh` for an app-only development build and `./scripts/archive-app.sh` to package an existing app. Both archive commands accept an output directory. The archive-only build does not replace the installed app. Packaging checks the ZIP's contents, signature and resources, then uses that verified bundle for the DMG. A read-only mount checks the disk image, signed application, Finder layout and Applications link before either file is published locally.
 
 ## Update a fixed local installation
+
+To build from source and check an existing copy in place, pass the directory containing `Naveway.app`. The first command only checks the staged build. Run the second after a successful check and a normal quit.
+
+```sh
+./scripts/build-app.sh --verify-update build
+./scripts/build-app.sh --update-existing build
+```
+
+Both commands require an existing installation. The regular app-only build also checks an existing copy before replacing it. Each verifies the new bundle against the installed app’s designated requirement and checks the reverse direction. A mismatch stops the update before the new executable runs. Compatible builds use the archive installer’s lock and atomic exchange. Neither command creates a signing identity, grants a privacy permission or resets a grant.
+
+An ad hoc signature can pass this check for an identical copy. Rebuilding different code changes its code directory hash, even at the same path with the same bundle identifier. Keep the existing installation if a new grant is currently out of scope. [Apple’s explanation of code identity](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements)
 
 For repeated local testing, run `bash scripts/setup-local-signing.sh` once. This saves a local code-signing identity in your login keychain and configures the build script to reuse it. Build the installer and install it at the same `build/Naveway.app` path each time. When switching from an older ad hoc build, grant screen recording to the newly signed copy in System Settings. Subsequent builds reuse the same bundle identifier and signing certificate. Set `NAVEWAY_SIGNING_IDENTITY` to select an existing signing identity explicitly. [Apple designated requirements](https://developer.apple.com/documentation/Technotes/tn3127-inside-code-signing-requirements)
 
@@ -197,6 +208,8 @@ Choose **Similar Photos…** to compare images, including resized copies. All se
 
 ## Migrate chat media
 
+**Discover Account Folders** checks both legacy WeChat storage and the WeChat 4 `xwechat_files` layout. It lists each account's images, videos and documents separately and excludes the shared `all_users` directory. Choosing a category limits the preview to its media folder. WeChat 4 image groups use the conversation's month folder for age filtering. Documents and videos use their month folder. Opaque `.dat` files require a separate opt-in.
+
 In **Storage → Media Migration**, choose a source and a separate destination. Preview the files, select the items to copy and choose **Copy and verify**. The percentage covers writing the current file and reading both files for verification. The indicator may keep spinning while Naveway checks resource forks or finishes the operation.
 
 Use **Cancel operation** or Escape to stop. Completed files stay at the destination. Interrupted files remain selected for retry. If you reopen the sheet, choose the same folders and use **Verify Existing Copies**. Existing items are never overwritten.
@@ -282,6 +295,12 @@ Use `--workspace` to review a partial export from the same test. The command che
 Both Codex diagnostics reuse the same in-memory log reader for up to eight passes during the hardware sample. `localLogPasses` counts completed passes. `todayUsage.logsAvailable` and `todayUsage.hasDesktopLogs` distinguish readable sessions from detected desktop activity. A large history can still return `todayUsage.backfilling`. Treat the count as provisional while indexing and a missing count as unknown. The diagnostic does not save its position. The workspace continues indexing while a local usage view or indicator is visible.
 
 On a fresh launch, pass `--show-popover` or `--inspect-ui` to open the usage panel below the selected menu-bar item. When the item and Naveway mark are unavailable, the panel opens near the top of the display under the pointer. Click outside the panel or switch applications to dismiss it. If you change Spaces, switch users, lock the screen or put the display or Mac to sleep during startup, the pending panel is cancelled.
+
+To open the panel using a specific copy, quit Naveway after saving your work and start that same copy from Terminal. Replace the example path with its actual location.
+
+```sh
+open -g "/path/to/Naveway.app" --args --show-popover
+```
 
 ## Product scope
 

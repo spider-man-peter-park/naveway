@@ -13,7 +13,7 @@ struct BrowserPrivacyProfile: Identifiable {
     let bundleID: String
     let engine: Engine
     let directory: InventoryItem?
-    let root: URL?
+    let root: InventoryItem?
     var id: String { bundleID + "|" + (directory?.url.lastPathComponent ?? "") }
     var title: String { name + (directory.map { " · " + $0.url.lastPathComponent } ?? " · Choose in browser") }
 
@@ -31,16 +31,17 @@ struct BrowserPrivacyProfile: Identifiable {
             case let name where name.hasPrefix("Edge"): engine = .edge
             default: engine = .chrome
             }
+            let parent = InventoryItem(url: root, directory: true)
             let folders = BrowserProfileCleanup.directoryNames(in: root, discovery: discovery,
                                                                include: BrowserProfileCleanup.chromiumProfileName)
             profiles += folders.sorted().compactMap { name in
                 let url = root.appendingPathComponent(name)
-                guard let directory = discovery.item(at: url, directory: true) else { return nil }
+                guard let parent, let directory = discovery.item(at: url, directory: true) else { return nil }
                 do { try requireAccess(to: url) } catch {
                     discovery.record(error, at: url)
                     return nil
                 }
-                return Self(name: family.name, bundleID: family.bundleID, engine: engine, directory: directory, root: root)
+                return Self(name: family.name, bundleID: family.bundleID, engine: engine, directory: directory, root: parent)
             }
             profiles.append(.init(name: family.name, bundleID: family.bundleID, engine: engine, directory: nil, root: nil))
         }
@@ -62,10 +63,12 @@ struct BrowserPrivacyProfile: Identifiable {
     }
 
     func validate() throws {
-        if let directory, let root {
-            try directory.verify(in: root, directory: true)
+        if let directory {
+            guard let root else { throw CocoaError(.fileReadUnknown) }
+            _ = try root.finderSelectionURL()
+            try directory.verify(in: root.url, directory: true)
             try Self.requireAccess(to: directory.url)
-            guard directory.url.deletingLastPathComponent().standardizedFileURL.path == root.path,
+            guard directory.url.deletingLastPathComponent().standardizedFileURL.path == root.url.path,
                   BrowserProfileCleanup.chromiumProfileName(directory.url.lastPathComponent) else { throw CocoaError(.fileReadNoPermission) }
         }
     }
@@ -188,7 +191,8 @@ struct BrowserProfileSelection {
         firstDeniedPath = discovery.firstDeniedPath
         if let previous {
             // A browser can recreate a profile at exactly the same path.
-            guard let current = selected, current.directory?.identity == previous.directory?.identity,
+            guard let current = selected, current.root?.identity == previous.root?.identity,
+                  current.directory?.identity == previous.directory?.identity,
                   current.directory?.url == previous.directory?.url else {
                 needsNewSelection = true
                 selectedID = ""

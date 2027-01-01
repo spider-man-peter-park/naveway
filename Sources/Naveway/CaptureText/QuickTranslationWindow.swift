@@ -22,8 +22,8 @@ final class QuickTranslationWindow: NSObject, NSWindowDelegate {
                  openWorkspace: @escaping (String) -> Void) {
         dismiss()
         var size = QuickTranslationSizing.initialSize()
-        let displays = NSScreen.screens.map(\.visibleFrame)
-        if let widest = displays.map(\.width).max() { size.width = min(size.width, widest) }
+        let screens = NSScreen.screens
+        if let widest = screens.map(\.visibleFrame.width).max() { size.width = min(size.width, widest) }
         let takesFocus = text.isEmpty
         var style: NSWindow.StyleMask = [.titled, .closable, .resizable]
         if !takesFocus { style.formUnion([.utilityWindow, .nonactivatingPanel]) }
@@ -67,7 +67,7 @@ final class QuickTranslationWindow: NSObject, NSWindowDelegate {
             host(QuickTranslationFallback(sizer: sizer, text: text, inputBox: inputBox,
                 openWorkspace: onOpen, close: close, updateKeepsOpen: updateKeepsOpen, keepsOpen: keepsOpen))
         }
-        let lastOrigin = QuickTranslationSizing.lastOrigin(for: panel.frame.height, displays: displays)
+        let lastOrigin = QuickTranslationSizing.lastOrigin(for: panel.frame.height, displays: screens.map(\.frame))
         (location ?? QuickToolWindowPlacement.translation.location()).position(panel, lastOrigin: lastOrigin)
 
         if takesFocus { NSApp.activate() }
@@ -192,6 +192,7 @@ private struct QuickTranslationFallback: View {
 struct QuickTranslationResult: View {
     let output: TranslationPresentation
     let textPointSize: CGFloat
+    var serviceName: Text? = nil
     let readFullText: () -> Void
 
     var body: some View {
@@ -202,7 +203,7 @@ struct QuickTranslationResult: View {
             Button("View Full Text…", systemImage: "arrow.up.left.and.arrow.down.right", action: readFullText)
         }
         TranslationResultText(text: entry.result, format: entry.format ?? .plain, dictionary: entry.dictionary,
-                              reasoning: output.reasoning, reasoningServiceID: output.reasoningServiceID,
+                              reasoning: output.reasoning, reasoningServiceID: output.reasoningServiceID, reasoningServiceName: serviceName,
                               markdownSource: entry.markdownSource, textPointSize: textPointSize, previewText: preview.text,
                               dictionaryPreview: dictionaryPreview)
     }
@@ -397,7 +398,7 @@ struct QuickTranslationContent: View {
                     }
                 } else if multiple && jobs.running {
                     ProgressView().controlSize(.small).accessibilityLabel("Translation in progress")
-                    Button("Cancel Translation") { jobs.cancelRunning() }
+                    Button("Cancel All Translations") { jobs.cancelRunning() }
                 } else if activity.request != nil {
                     ProgressView().controlSize(.small).accessibilityLabel("Translation in progress")
                     Button("Cancel Translation", action: reset)
@@ -429,11 +430,12 @@ struct QuickTranslationContent: View {
             if output != nil || activity.preview != nil {
                 QuickResultServiceHeader(service: context.quickService, choices: services, display: primaryDisplay)
                 if primaryDisplay.expanded {
+                    let name = context.quickService.choiceLabel(among: services, locale: locale)
                     if let preview = activity.preview {
                         QuickTranslationPreview(payload: preview, serviceID: activity.request?.context.externalService?.id,
-                                                textPointSize: textPointSize)
+                                                textPointSize: textPointSize, serviceName: name)
                     } else if let output {
-                        QuickTranslationResult(output: output, textPointSize: textPointSize) { detail = .reader(output.entry) }
+                        QuickTranslationResult(output: output, textPointSize: textPointSize, serviceName: name) { detail = .reader(output.entry) }
                     }
                 }
             }
@@ -577,7 +579,7 @@ struct QuickTranslationContent: View {
                 autoCopy.finish(groupEntry, for: primary.id)
             }
         }
-        .onChange(of: input) {
+        .onChange(of: VerbatimTranslationText(wrappedValue: input)) {
             replaceSelection?.invalidate()
             previousSwap = nil
             showSwapHint = false

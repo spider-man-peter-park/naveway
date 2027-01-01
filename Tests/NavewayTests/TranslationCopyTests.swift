@@ -2,6 +2,43 @@ import AppKit
 import Testing
 @testable import Naveway
 struct TranslationCopyTests {
+    @MainActor @Test func translateClipboardOnlyReplacesTheExactTextAndFormatsItRead() throws {
+        typealias Copy = QuickTranslationAutoCopy
+        let domain = "naveway.auto-copy." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        let board = NSPasteboard.withUniqueName()
+        defer { defaults.removePersistentDomain(forName: domain); board.releaseGlobally() }
+        defaults.set(true, forKey: Copy.key)
+        let original = "Café"
+        let entry = SavedTranslation(id: UUID(), source: original, result: "咖啡", provider: "local",
+                                     language: "zh-Hans", favorite: false)
+        for edit in ["none", "text", "unicode", "format"] {
+            board.clearContents()
+            try #require(board.setString(original, forType: .string))
+            let revision = board.changeCount
+            var copy = Copy()
+            let request = UUID()
+            let input = try #require(ClipboardTranslationInput(from: board))
+            #expect(input.text == original)
+            copy.start(request, destination: Copy.Destination(board: board, defaults: defaults, input: input))
+            if edit == "text" { try #require(board.setString("Tea", forType: .string)) }
+            if edit == "unicode" { try #require(board.setString("Cafe\u{301}", forType: .string)) }
+            if edit == "format" { try #require(board.setString("<b>Café</b>", forType: .html)) }
+            try #require(board.changeCount == revision)
+            copy.finish(entry, for: request)
+            if edit == "none" {
+                #expect(copy.feedback?.outcome == .copied)
+                #expect(board.string(forType: .string) == entry.result)
+            } else {
+                #expect(copy.feedback?.outcome == .changed)
+                #expect(board.changeCount == revision)
+                let expected = edit == "text" ? "Tea" : edit == "unicode" ? "Cafe\u{301}" : original
+                #expect(board.string(forType: .string)?.utf8.elementsEqual(expected.utf8) == true)
+                if edit == "format" { #expect(board.string(forType: .html) == "<b>Café</b>") }
+            }
+        }
+    }
+
     @MainActor @Test func automaticCopyRequiresOptInAtBothEndsOfTheSameRequest() throws {
         typealias Copy = QuickTranslationAutoCopy
         let domain = "naveway.auto-copy." + UUID().uuidString

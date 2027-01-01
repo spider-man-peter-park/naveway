@@ -6,44 +6,66 @@ struct RecordingHandoffFile: Equatable, Sendable {
     let url: URL
     private let device: dev_t
     private let inode: ino_t
+    private let parent: InventoryItem.Identity
+    private let container: InventoryItem.Identity?
     let bytes: off_t
     private let modifiedSeconds: Int
     private let modifiedNanoseconds: Int
-    private let changedSeconds: Int
-    private let changedNanoseconds: Int
+    private let version: FileWriteVersion
+    private let mode: mode_t
+    private let owner: uid_t
+    private let group: gid_t
+    private let links: nlink_t
 
     init?(url: URL) {
         guard url.isFileURL else { return nil }
         let path = url.deletingLastPathComponent().resolvingSymlinksInPath().appendingPathComponent(url.lastPathComponent)
         var info = stat()
         guard lstat(path.path, &info) == 0 else { return nil }
-        self.init(url: path, info: info)
+        self.init(url: path, info: info, version: FileWriteVersion(path.path, info: info))
     }
 
     init?(url: URL, descriptor: Int32) {
         var info = stat()
         guard fstat(descriptor, &info) == 0 else { return nil }
-        self.init(url: url, info: info)
+        // The staging descriptor can refer to a file whose final path does not exist yet.
+        self.init(url: url, info: info, version: FileWriteVersion(descriptor: descriptor, info: info))
     }
 
-    private init?(url: URL, info: stat) {
+    private init?(url: URL, info: stat, version: FileWriteVersion) {
         guard info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else { return nil }
+        // A recovered file and even its UUID folder can be moved back under a
+        // rebuilt Drafts store. Preserve both directory identities, not their
+        // modification dates (saving a sibling is unrelated).
+        let directory = url.deletingLastPathComponent().resolvingSymlinksInPath()
+        guard let parent = InventoryItem(url: directory, directory: true)?.identity else { return nil }
+        self.parent = parent
+        container = InventoryItem(url: directory.deletingLastPathComponent(), directory: true)?.identity
         self.url = url
         device = info.st_dev
         inode = info.st_ino
         bytes = info.st_size
         modifiedSeconds = info.st_mtimespec.tv_sec
         modifiedNanoseconds = info.st_mtimespec.tv_nsec
-        changedSeconds = info.st_ctimespec.tv_sec
-        changedNanoseconds = info.st_ctimespec.tv_nsec
+        // A background metadata update may change ctime while AVFoundation opens the recording.
+        self.version = version
+        mode = info.st_mode
+        owner = info.st_uid
+        group = info.st_gid
+        links = info.st_nlink
     }
 
-    // Renaming the staging file changes ctime. Track the destination's fresh ctime after the move.
     func relocated(to destination: URL) -> Self? {
         guard let moved = Self(url: destination), moved.device == device, moved.inode == inode,
+              moved.parent == parent, moved.container == container,
+              moved.mode == mode, moved.owner == owner, moved.group == group, moved.links == links,
               moved.bytes == bytes, moved.modifiedSeconds == modifiedSeconds,
               moved.modifiedNanoseconds == modifiedNanoseconds else { return nil }
-        return moved
+        // A rename advances ctime on fallback volumes, but must preserve a write generation.
+        switch (version, moved.version) {
+        case (.changeTime, .changeTime): return moved
+        default: return version == moved.version ? moved : nil
+        }
     }
 
     var isCurrent: Bool { Self(url: url) == self }

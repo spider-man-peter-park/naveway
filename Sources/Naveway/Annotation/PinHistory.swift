@@ -68,7 +68,6 @@ actor PinHistory {
 
     private static let headerLimit = 4096
     private static let pixelLimit = 50_000_000
-    private static let pngSignature = Data([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
     private static let gifSignatures = [Data("GIF87a".utf8), Data("GIF89a".utf8)]
     private let baseDirectory: URL
     private let maxEntries: Int
@@ -111,7 +110,8 @@ actor PinHistory {
               Self.fits(width: width, height: height) else { throw Failure.invalidImage }
         let type = CGImageSourceGetType(source)
         guard type == UTType.gif.identifier as CFString ||
-              (type == UTType.png.identifier as CFString && CGImageSourceGetCount(source) == 1) else {
+              (type == UTType.png.identifier as CFString && CGImageSourceGetCount(source) == 1 &&
+               CaptureExport.hasValidPNGChunks(data)) else {
             throw Failure.invalidImage
         }
         return ImageSource(entry: record.entry, data: data, source: source, width: width, height: height)
@@ -135,7 +135,7 @@ actor PinHistory {
         guard Self.valid(size: size) else { throw Failure.invalidImage }
         let entry = Entry(id: id, title: String(title.unicodeScalars.prefix(256)), closedAt: closedAt, size: size)
         let header = try JSONEncoder().encode(entry)
-        guard header.count < Self.headerLimit - Self.pngSignature.count else { throw Failure.invalidImage }
+        guard header.count < Self.headerLimit - CaptureExport.pngSignature.count else { throw Failure.invalidImage }
         let data: Data
         if let gif {
             guard gif.firstFrame.pixels.width == pixels.width, gif.firstFrame.pixels.height == pixels.height else {
@@ -216,7 +216,7 @@ actor PinHistory {
     private func verify(_ item: InventoryItem, id: UUID) throws {
         let url = directoryURL.appendingPathComponent(Self.name(id))
         guard item.url == url else { throw Failure.changed }
-        do { try item.verify(in: directoryURL, directory: false, unchanged: true, requiresSingleLink: true) }
+        do { try item.verifyReviewed(in: directoryURL, requiresSingleLink: true) }
         catch { throw Failure.changed }
     }
 
@@ -329,7 +329,7 @@ actor PinHistory {
               let entry = try? JSONDecoder().decode(Entry.self, from: prefix.prefix(end)),
               entry.id == id, Self.valid(size: entry.size) else { return nil }
         let signature = prefix.dropFirst(end + 1)
-        guard signature.starts(with: Self.pngSignature) || Self.gifSignatures.contains(where: { signature.starts(with: $0) }) else {
+        guard signature.starts(with: CaptureExport.pngSignature) || Self.gifSignatures.contains(where: { signature.starts(with: $0) }) else {
             return nil
         }
         return Record(entry: entry, bytes: Int(info.st_size), imageOffset: end + 1)

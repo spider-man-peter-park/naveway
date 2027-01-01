@@ -35,10 +35,28 @@ enum FormattedPinText {
     }
 
     private static func decodedHTML(_ data: Data) -> String? {
-        if data.starts(with: [0xff, 0xfe]) || data.starts(with: [0xfe, 0xff]) {
-            return String(data: data, encoding: .utf16)
+        let encoding: String.Encoding
+        if data.starts(with: [0xff, 0xfe, 0, 0]) || data.starts(with: [0, 0, 0xfe, 0xff]) {
+            guard data.count.isMultiple(of: 4) else { return nil }
+            encoding = .utf32
+        } else if data.starts(with: [0xff, 0xfe]) || data.starts(with: [0xfe, 0xff]) {
+            encoding = .utf16
+        } else {
+            // Some editors omit the UTF-16 byte-order mark. Only infer the
+            // order for a leading HTML tag or HTML whitespace paired with NUL.
+            let start: Set<UInt8> = [9, 10, 12, 13, 32, 60]
+            switch Array(data.prefix(2)) {
+            case let pair where pair.count == 2 && start.contains(pair[0]) && pair[1] == 0: encoding = .utf16LittleEndian
+            case let pair where pair.count == 2 && pair[0] == 0 && start.contains(pair[1]): encoding = .utf16BigEndian
+            default: encoding = .utf8
+            }
         }
-        return String(data: data, encoding: .utf8)
+        guard encoding == .utf8 || data.count.isMultiple(of: 2),
+              var markup = String(data: data, encoding: encoding) else { return nil }
+        if markup.first == "\u{feff}" { markup.removeFirst() }
+        if markup.last == "\0" { markup.removeLast() }
+        guard !markup.utf8.contains(0) else { return nil }
+        return markup
     }
 }
 

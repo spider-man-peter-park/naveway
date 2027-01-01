@@ -19,8 +19,10 @@ enum NavewayPermission: CaseIterable, Hashable {
         screenRecording.state.preflightScreenCapture(CGPreflightScreenCaptureAccess)
     }
 
-    @MainActor static func hasAccessibilityAccess() -> Bool {
-        accessibility.state.preflightAccessibility(AXIsProcessTrusted)
+    @MainActor static func hasAccessibilityAccess(for process: pid_t? = nil) -> Bool {
+        let authorization = AccessibilityAuthorization.system
+        guard accessibility.state.preflightAccessibility(authorization.scope) else { return false }
+        return process.map { authorization.permits(process: $0) } ?? true
     }
 
     @MainActor static func hasMicrophoneAccess() -> Bool {
@@ -94,7 +96,7 @@ enum NavewayPermission: CaseIterable, Hashable {
         case .screenRecording:
             return CGPreflightScreenCaptureAccess() ? .granted : .requestable
         case .accessibility:
-            return AXIsProcessTrusted() ? .granted : .requestable
+            return AccessibilityAuthorization.system.scope
         case .microphone:
             return .microphone(AVCaptureDevice.authorizationStatus(for: .audio))
         case .photos:
@@ -185,9 +187,12 @@ final class NavewayPermissionState {
         return applyPreflight(preflight)
     }
 
-    func preflightAccessibility(_ preflight: () -> Bool) -> Bool {
+    func preflightAccessibility(_ scope: @autoclosure () -> Access) -> Bool {
         guard permission == .accessibility else { return false }
-        return applyPreflight(preflight)
+        revision += 1
+        let current = scope()
+        apply(current)
+        return current == .granted || current == .limited
     }
 
     func preflightMicrophone(_ read: () -> AVAuthorizationStatus) -> Bool {
@@ -237,8 +242,11 @@ final class NavewayPermissionState {
             waiters.removeAll()
         }
         error = nil
-        guard await refresh(), !Task.isCancelled else { return nil }
+        guard await refresh() else { return nil }
         if access == .requestable {
+            // A cancelled initiator must never prompt. Already settled access
+            // still belongs to every switch waiting on this same check.
+            guard !Task.isCancelled else { return nil }
             do { try await ask() }
             catch {
                 outcome = .failure(error)
@@ -412,6 +420,8 @@ struct NavewayPermissionNotice: View {
             }
             Group {
                 switch access {
+                case .limited where permission == .accessibility:
+                    Text("Naveway can only control selected apps. Check the app you want to use in System Settings → Accessibility.")
                 case .limited: Text("Access is limited to the photos you shared with Naveway.")
                 case .quiet: Text("To see alert banners, change the notification settings for Naveway.")
                 case .restricted: Text("Access is restricted on this Mac.")

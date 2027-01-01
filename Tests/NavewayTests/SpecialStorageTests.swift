@@ -40,6 +40,73 @@ struct SpecialStorageTests {
         #expect(Set(sketch.map(\.item.url.lastPathComponent)) == ["blob", "design.log"])
     }
 
+    @Test func packageContentsNeverBecomeIndividualCacheOrAttachmentCandidates() throws {
+        let home = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: home) }
+        let sketch = "com.bohemiancoding.sketch3"
+        let samples: [(SpecialStorageArea, String, String)] = [
+            (.sketch, "Library/Caches/\(sketch)", "preview.png"),
+            (.sketch, "Library/Containers/\(sketch)/Data/Library/Caches/\(sketch)", "inner.png"),
+            (.sketch, "Library/Logs/\(sketch)", "file.log"),
+            (.mail, "Library/Containers/com.apple.mail/Data/Library/Mail Downloads/message", "photo.jpg"),
+            (.xcode, "Library/Developer/Xcode/DerivedData/project/Build/Intermediates.noindex", "file.o")
+        ]
+        for (_, folder, name) in samples {
+            let asset = try make(folder + "/Notes.rtfd/" + name, home)
+            let bundle = asset.deletingLastPathComponent()
+            try #require(try bundle.resourceValues(forKeys: [.isPackageKey]).isPackage == true)
+            _ = try make(folder + "/plain/" + name, home)
+        }
+        _ = try make("Library/Logs/\(sketch)/Protected.SKETCH/internals.log", home)
+        for area in [SpecialStorageArea.sketch, .mail, .xcode] {
+            let expected = Set(samples.filter { $0.0 == area }.map { $0.2 })
+            let entries = try SpecialStorageScan.run(area, home: home).entries
+            #expect(Set(entries.map(\.item.url.lastPathComponent)) == expected)
+            #expect(entries.allSatisfy { $0.item.url.deletingLastPathComponent().lastPathComponent == "plain" })
+        }
+    }
+
+    @Test func physicalCacheAndSystemAliasResolveToTheSameOwnedFoldersOnly() throws {
+        let name = UUID().uuidString
+        let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true).appendingPathComponent(name)
+        defer { try? files.removeItem(at: root) }
+        let cache = root.appendingPathComponent("Darwin/C")
+        let alias = URL(fileURLWithPath: "/tmp", isDirectory: true).appendingPathComponent(name + "/Darwin/C")
+        let link = root.appendingPathComponent("linked")
+        for id in ["com.apple.dt.Xcode", "com.bohemiancoding.sketch3"] {
+            _ = try make("Darwin/C/\(id)/sample", root)
+        }
+        try files.createSymbolicLink(at: link, withDestinationURL: cache)
+        for area in [SpecialStorageArea.xcode, .sketch] {
+            let physical = try SpecialStorageScan.run(area, home: root, userCacheRoot: cache)
+            let shorter = try SpecialStorageScan.run(area, home: root, userCacheRoot: alias)
+            #expect(physical.entries.count == 1 && physical.entries.map(\.id) == shorter.entries.map(\.id))
+            #expect(try SpecialStorageScan.run(area, home: root, userCacheRoot: link).entries.isEmpty)
+        }
+    }
+
+    @Test func aCacheFileIsNotOldEnoughUntilTheWholeRetentionIntervalHasElapsed() throws {
+        let home = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: home) }
+        let timestamp = 1_750_000_000
+        let now = Date(timeIntervalSince1970: Double(timestamp) + 0.5)
+        for (folder, ext, days) in [
+            ("Library/Logs/com.bohemiancoding.sketch3", "log", 7),
+            ("Library/Developer/Xcode/iOS Device Logs/mobile", "ips", 30)
+        ] {
+            for microseconds: Int32 in [499_999, 500_000, 500_001] {
+                let url = try make(folder + "/entry-\(microseconds)." + ext, home)
+                let stamp = timeval(tv_sec: timestamp - days * 86_400, tv_usec: microseconds)
+                var times = [stamp, stamp]
+                try #require(utimes(url.path, &times) == 0)
+            }
+        }
+        for area in [SpecialStorageArea.xcode, .sketch] {
+            let result = try SpecialStorageScan.run(area, home: home, now: now)
+            #expect(result.entries.map { $0.id.deletingPathExtension().lastPathComponent } == ["entry-499999"])
+        }
+    }
+
     @Test func limitsXcodeModuleAndDeviceLogReviewToAgedScopedFiles() throws {
         let home = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
         defer { try? files.removeItem(at: home) }

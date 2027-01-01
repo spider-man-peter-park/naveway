@@ -199,6 +199,37 @@ struct OCRSpeechTests {
         #expect(model.text.hasSuffix(" edited"))
     }
 
+    @Test func retryCannotReplaceAManualEditThatOnlyChangesUnicodeComposition() async throws {
+        let name = "naveway.ocr.edit." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally(); defaults.removePersistentDomain(forName: name) }
+        defaults.set(true, forKey: QuickOCRConfiguration.autoCopyKey)
+        let model = QuickOCRWindow(speech: SpeechPlayback(), defaults: defaults, clipboard: board)
+        let original = "Café"
+        let edited = "Cafe\u{301}"
+        var calls = 0
+        model.begin(service: "", language: nil) { _ in
+            calls += 1
+            return .init(outputs: [.init(text: calls == 1 ? original : "Replacement")])
+        }
+        while model.recognizing { await Task.yield() }
+        try #require(model.canRetry && board.string(forType: .string) == original)
+        let revision = board.changeCount
+        model.text = edited
+        #expect(!model.canRetry)
+        model.retry()
+        while model.recognizing { await Task.yield() }
+        #expect(calls == 1)
+        #expect(model.text.utf8.elementsEqual(edited.utf8))
+        #expect(board.changeCount == revision)
+
+        let processing = OCRProcessing.vision(.textOnly, .lines)
+        let job = TextPageOCRFiles([URL(fileURLWithPath: "/one")], processing: processing, text: original, append: true)
+        #expect(job.matches(original, processing: processing))
+        #expect(!job.matches(edited, processing: processing))
+    }
+
     @Test func localActionShowsLocalSettingsAndCannotReuseAPreviousExternalRetry() async {
         let model = QuickOCRWindow(speech: SpeechPlayback(makeSynthesizer: { RecordingSynthesizer() }))
         model.service = "external"
@@ -218,7 +249,7 @@ struct OCRSpeechTests {
             failures: [.init(name: "unreadable.png", message: "No text was recognized.")])
         var text = "Previous"
         try #require(copyToClipboard("Just copied", to: board))
-        let messages = batch.applyToTextPage(&text, appendingTo: text, clipboardRevision: version, board: board)
+        let messages = batch.applyToTextPage(&text, appendingTo: text, target: .revision(version), board: board)
         #expect(text == "Previous\nNew\nQR")
         #expect(board.string(forType: .string) == "Just copied")
         #expect(messages.count == 2)
@@ -231,11 +262,11 @@ struct OCRSpeechTests {
         let version = board.changeCount
         var text = "Old"
         let first = ImageTextRecognition.Batch(outputs: [.init(text: "Start")])
-        let silent = first.applyToTextPage(&text, appendingTo: "", clipboardRevision: nil, board: board)
+        let silent = first.applyToTextPage(&text, appendingTo: "", target: nil, board: board)
         #expect(text == "Start")
         #expect(silent.isEmpty && board.changeCount == version)
         let next = ImageTextRecognition.Batch(outputs: [.init(text: "End")])
-        let messages = next.applyToTextPage(&text, appendingTo: text, clipboardRevision: version, board: board)
+        let messages = next.applyToTextPage(&text, appendingTo: text, target: .revision(version), board: board)
         #expect(text == "Start\nEnd")
         #expect(board.string(forType: .string) == text)
         #expect(messages == ["OCR result copied."])
@@ -248,7 +279,7 @@ struct OCRSpeechTests {
         let version = board.changeCount
         var text = "Notes"
         let empty = ImageTextRecognition.Batch(outputs: [.init(text: " \n\t")])
-        let messages = empty.applyToTextPage(&text, appendingTo: "", clipboardRevision: version, board: board)
+        let messages = empty.applyToTextPage(&text, appendingTo: "", target: .revision(version), board: board)
         #expect(messages == ["No text was recognized."])
         #expect(text == "Notes")
         #expect(board.changeCount == version)
@@ -289,7 +320,7 @@ struct OCRSpeechTests {
             if file == urls[1] { throw BobPluginFailure("offline") }
             return .init(text: file.lastPathComponent)
         }
-        _ = batch.applyToTextPage(&text, appendingTo: job.prefix, clipboardRevision: nil, board: board)
+        _ = batch.applyToTextPage(&text, appendingTo: job.prefix, target: nil, board: board)
         job.update(after: batch, text: text)
         #expect(job.retryFailedOnly)
         #expect(job.matches(text, processing: .vision(.qrOnly, .lines)))
@@ -303,7 +334,7 @@ struct OCRSpeechTests {
             #expect(file == urls[1])
             throw BobPluginFailure("offline")
         }
-        let messages = again.applyToTextPage(&text, appendingTo: job.prefix, clipboardRevision: revision, board: board)
+        let messages = again.applyToTextPage(&text, appendingTo: job.prefix, target: .revision(revision), board: board)
         #expect(messages.count == 1)
         #expect(board.changeCount == revision && board.string(forType: .string) == "Most recent")
         #expect(text == "Notes\none\n\nthree")
@@ -312,7 +343,7 @@ struct OCRSpeechTests {
             #expect(file == urls[1])
             return .init(text: file.lastPathComponent)
         }
-        _ = repaired.applyToTextPage(&text, appendingTo: job.prefix, clipboardRevision: revision, board: board)
+        _ = repaired.applyToTextPage(&text, appendingTo: job.prefix, target: .revision(revision), board: board)
         #expect(text == "Notes\none\n\ntwo\n\nthree")
         #expect(board.string(forType: .string) == text)
     }
@@ -334,9 +365,9 @@ struct OCRSpeechTests {
         defer { board.releaseGlobally() }
         let revision = board.changeCount
         #expect(copyToClipboard("recent", to: board))
-        #expect(QuickOCRResult.copy("result", expectedRevision: revision, to: board) != nil)
+        #expect(OCRClipboardTarget.revision(revision).copy("result", to: board) != nil)
         #expect(board.string(forType: .string) == "recent")
-        #expect(QuickOCRResult.copy("result", expectedRevision: board.changeCount, to: board) == nil)
+        #expect(OCRClipboardTarget.revision(board.changeCount).copy("result", to: board) == nil)
         #expect(board.string(forType: .string) == "result")
     }
 

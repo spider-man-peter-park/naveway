@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import Testing
 import UniformTypeIdentifiers
 @testable import Naveway
@@ -25,10 +26,14 @@ struct RecordingDraftsTests {
         var selected: NSItemProvider?
         recording.share { selected = $0 }
         let provider = try #require(selected)
-        let type: UTType = ext == "mp4" ? .mpeg4Movie : ext == "mov" ? .quickTimeMovie : .mpeg4Audio
+        let type = try #require(UTType(filenameExtension: ext))
         #expect(provider.registeredTypeIdentifiers == [type.identifier])
         #expect(provider.suggestedName == url.lastPathComponent)
         #expect(await readShare(provider, type: type) == original)
+        if ext == "m4a" {
+            #expect(type.conforms(to: .mpeg4Audio))
+            #expect(await readShare(provider, type: .mpeg4Audio) == original)
+        }
         #expect(recording.feedback == nil)
         recording.share { selected = $0 }
         let pending = try #require(selected)
@@ -38,6 +43,24 @@ struct RecordingDraftsTests {
         recording.share { _ in Issue.record("Presented a replacement") }
         #expect(recording.feedback == .changed)
         #expect(try Data(contentsOf: url) == original)
+    }
+
+    @MainActor @Test func theAudioSavePanelUsesTheM4AExtensionEvenAfterRenaming() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let drafts = RecordingDrafts(root: root, filename: "Naveway Audio.m4a")
+        let url = try drafts.create()
+        try Data([1, 2, 3]).write(to: url)
+        var presented = 0
+        let recorder = MicrophoneRecorder(drafts: drafts, destination: .init(choose: { type, name in
+            presented += 1
+            #expect(type.preferredFilenameExtension == "m4a")
+            #expect(type.conforms(to: .mpeg4Audio))
+            #expect(name == url.lastPathComponent)
+            return nil
+        }))
+        #expect(await !recorder.save())
+        #expect(presented == 1 && drafts.first() == url)
     }
 
     @MainActor @Test func sharingRejectsOtherFileTypesAndMissingFiles() throws {
@@ -50,6 +73,26 @@ struct RecordingDraftsTests {
         try FileManager.default.removeItem(at: url)
         recording.share { _ in Issue.record("Missing file") }
         #expect(recording.feedback == .changed)
+    }
+
+    @MainActor @Test(arguments: ["mp4", "mov", "m4a"])
+    func aSingleRecoveredDraftStillShowsItsDetails(_ ext: String) throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let drafts = RecordingDrafts(root: root, filename: ext == "m4a" ? "Naveway Audio.m4a" : "Naveway Recording.mp4")
+        try Data(repeating: 1, count: 4096).write(to: drafts.create(format: VideoRecordingFormat(rawValue: ext)))
+        let entry = try #require(drafts.entries().first)
+        for language in ["en", "zh-Hans"] {
+            let locale = Locale(identifier: language)
+            let details = entry.details(in: locale)
+            #expect(details.contains(ext.uppercased()))
+            let picker = RecordingDraftPicker(entries: [entry], selected: entry) { _ in Issue.record("Unexpected change") }
+            let view = NSHostingView(rootView: picker.environment(\.locale, locale))
+            let line = NSHostingView(rootView: Text(verbatim: details).font(.callout))
+            #expect(view.fittingSize.width >= line.fittingSize.width)
+            #expect(view.fittingSize.height >= line.fittingSize.height)
+        }
     }
 
     @MainActor @Test(arguments: [false, true])

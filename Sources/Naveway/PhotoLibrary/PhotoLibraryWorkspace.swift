@@ -3,6 +3,47 @@ import Photos
 import QuickLook
 import SwiftUI
 
+// Keep showing the current page until the requested rows have actually arrived.
+// SwiftUI may dispatch a second button action before it starts the first task.
+struct PhotoPageCursor<ID: Hashable> {
+    struct Request: Equatable {
+        let after: ID
+        private let token = UUID()
+        init(after: ID) { self.after = after }
+    }
+
+    private var starts: [ID]
+    private(set) var request: Request?
+    var number: Int { starts.count }
+    var loading: Bool { request != nil }
+    var canGoBack: Bool { !loading && number > 1 }
+
+    init(first: ID, loadFirst: Bool = false) {
+        starts = [first]
+        if loadFirst { request = Request(after: first) }
+    }
+
+    mutating func next(after last: ID?) {
+        guard !loading, let last, last != starts.last else { return }
+        request = Request(after: last)
+    }
+
+    mutating func previous() {
+        guard canGoBack else { return }
+        request = Request(after: starts[number - 2])
+    }
+
+    mutating func finish(_ load: Request, success: Bool) -> Bool {
+        guard request == load else { return false }
+        request = nil
+        if success, load.after != starts.last {
+            if number > 1, starts[number - 2] == load.after { starts.removeLast() }
+            else { starts.append(load.after) }
+        }
+        return true
+    }
+}
+
 struct PhotoLibraryWorkspace: View {
     @Environment(\.dismiss) private var dismiss
     private let permission: NavewayPermissionState
@@ -12,7 +53,7 @@ struct PhotoLibraryWorkspace: View {
     @ViewState private var groups: [LibraryMatchGroup] = []
     @ViewState private var hasNext = false
     @ViewState private var reviewing: LibraryMatchGroup?
-    @ViewState private var cursors: [Int64] = [0]
+    @ViewState private var pages = PhotoPageCursor(first: Int64(0))
     @ViewState private var note: String?
 
     init(permission: NavewayPermissionState? = nil) {
@@ -55,7 +96,7 @@ struct PhotoLibraryWorkspace: View {
                                     Text(photoLabel(group.keeper)).font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Button("Review…") { reviewing = group }
+                                Button("Review…") { reviewing = group }.disabled(pages.loading)
                             }
                         }
                         .navewaySheet(item: $reviewing) { group in
@@ -66,9 +107,9 @@ struct PhotoLibraryWorkspace: View {
                         }
                     }
                     HStack {
-                        Button("Previous") { cursors.removeLast() }.disabled(cursors.count == 1)
-                        Text("Page \(cursors.count)").monospacedDigit()
-                        Button("Next") { if let last = groups.last { cursors.append(last.id) } }.disabled(!hasNext)
+                        Button("Previous") { pages.previous() }.disabled(!pages.canGoBack)
+                        Text("Page \(pages.number)").monospacedDigit()
+                        Button("Next") { pages.next(after: groups.last?.id) }.disabled(!hasNext || pages.loading)
                     }
                 }
             }
@@ -95,12 +136,17 @@ struct PhotoLibraryWorkspace: View {
                 if !Task.isCancelled, running == token { note = error.localizedDescription; running = nil }
             }
         }
-        .task(id: cursors.last) {
-            guard let scan, running == nil, let cursor = cursors.last else { return }
+        .task(id: pages.request) {
+            guard let scan, running == nil, let load = pages.request else { return }
             do {
-                let page = try await scan.groups(after: cursor)
-                if !Task.isCancelled, self.scan === scan { groups = page.items; hasNext = page.hasNext }
-            } catch { if !Task.isCancelled, self.scan === scan { note = error.localizedDescription } }
+                let page = try await scan.groups(after: load.after)
+                guard !Task.isCancelled, self.scan === scan, pages.finish(load, success: true) else { return }
+                groups = page.items
+                hasNext = page.hasNext
+                note = nil
+            } catch {
+                if !Task.isCancelled, self.scan === scan, pages.finish(load, success: false) { note = error.localizedDescription }
+            }
         }
         .onChange(of: permission.access) { _, _ in resetReview() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -116,7 +162,7 @@ struct PhotoLibraryWorkspace: View {
         reviewing = nil
         progress = .init()
         hasNext = false
-        cursors = [0]
+        pages = PhotoPageCursor(first: 0)
         note = nil
     }
 
@@ -140,9 +186,9 @@ private struct LibraryPhotoThumbnail: View {
             else { Image(systemName: "photo").foregroundStyle(.secondary) }
         }
         .frame(width: 54, height: 48)
-        .task(id: photo.id) {
-            let id = photo.id
-            let next = await Task.detached(priority: .utility) { PhotoLibraryScan.thumbnail(id: id) }.value
+        .task(id: photo) {
+            image = nil
+            let next = await PhotoLibraryScan.thumbnail(for: photo)
             if !Task.isCancelled { image = next }
         }
     }
@@ -155,7 +201,7 @@ private struct PhotoGroupReview: View {
     @Environment(\.dismiss) private var dismiss
     @ViewState private var photos: [LibraryPhoto] = []
     @ViewState private var selected: Set<String> = []
-    @ViewState private var cursors = [""]
+    @ViewState private var pages = PhotoPageCursor(first: "", loadFirst: true)
     @ViewState private var pending: PhotoDeletionPlan?
     @ViewState private var applying = false
     @ViewState private var preview: PHContentEditingInput?
@@ -179,16 +225,18 @@ private struct PhotoGroupReview: View {
                     photoRow(photo)
                 }
             }
+            .disabled(pages.loading)
             if let note { Text(LocalizedStringKey(note)).foregroundStyle(.secondary).textSelection(.enabled) }
             HStack {
-                Button("Previous") { cursors.removeLast() }.disabled(cursors.count == 1)
-                Text("Page \(cursors.count)").monospacedDigit()
-                Button("Next") { if let last = photos.last { cursors.append(last.id) } }.disabled(photos.isEmpty || cursors.count * 30 >= group.count - 1)
+                Button("Previous") { pages.previous() }.disabled(!pages.canGoBack)
+                Text("Page \(pages.number)").monospacedDigit()
+                Button("Next") { pages.next(after: photos.last?.id) }
+                    .disabled(pages.loading || photos.isEmpty || pages.number * 30 >= group.count - 1)
                 Spacer()
                 Button("Move \(selected.count) to Recently Deleted…", role: .destructive) {
                     do { pending = try PhotoDeletionPlan(keeper: group.keeper, members: photos, selectedIDs: selected) }
                     catch { note = error.localizedDescription }
-                }.disabled(selected.isEmpty)
+                }.disabled(selected.isEmpty || pages.loading)
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
         }
@@ -199,13 +247,21 @@ private struct PhotoGroupReview: View {
         .quickLookPreview($previewURL)
         .onChange(of: previewURL) { if previewURL == nil { preview = nil } }
         .onDisappear { previewTask?.cancel() }
-        .task(id: cursors.last) {
+        .task(id: pages.request) {
+            guard let load = pages.request else { return }
+            previewTask?.cancel()
+            previewURL = nil
+            preview = nil
+            pending = nil
             selected = []
-            photos = []
             do {
-                let result = try await scan.members(group, after: cursors.last ?? "")
-                if !Task.isCancelled { photos = result }
-            } catch { if !Task.isCancelled { note = error.localizedDescription } }
+                let result = try await scan.members(group, after: load.after)
+                guard !Task.isCancelled, pages.finish(load, success: true) else { return }
+                photos = result
+                note = nil
+            } catch {
+                if !Task.isCancelled, pages.finish(load, success: false) { note = error.localizedDescription }
+            }
         }
         .confirmationDialog("Move \(pending?.selected.count ?? 0) photos to Recently Deleted?",
                             isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
@@ -229,6 +285,7 @@ private struct PhotoGroupReview: View {
             Text(photoLabel(photo)).font(.callout)
             Spacer()
             Button("Preview Original") {
+                guard !pages.loading else { return }
                 previewTask?.cancel()
                 previewTask = Task {
                     do {
@@ -237,7 +294,7 @@ private struct PhotoGroupReview: View {
                         preview = input; previewURL = input.fullSizeImageURL
                     } catch { if !Task.isCancelled { note = error.localizedDescription } }
                 }
-            }
+            }.disabled(pages.loading)
         }
     }
 }

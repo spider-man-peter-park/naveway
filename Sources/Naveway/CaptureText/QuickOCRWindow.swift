@@ -11,7 +11,8 @@ final class QuickOCRWindow: NSObject, ObservableObject, NSWindowDelegate {
 
     @Published var text = "" {
         didSet {
-            guard text != oldValue else { return }
+            // A retry replaces the whole block, so even a normalization-only edit matters.
+            guard !text.utf8.elementsEqual(oldValue.utf8) else { return }
             speech.stop(.quickOCR)
             if !recognizing { forgetPreviousRecognition() }
         }
@@ -115,13 +116,15 @@ final class QuickOCRWindow: NSObject, ObservableObject, NSWindowDelegate {
         present()
     }
 
-    func recognize(image: Data, service: String = "", language: TranslationLanguage? = nil) {
+    func recognize(image: Data, service: String = "", language: TranslationLanguage? = nil,
+                   target: OCRClipboardTarget? = nil) {
         present()
-        beginImage(image, service: service, language: language)
+        beginImage(image, service: service, language: language, target: target)
     }
 
-    private func beginImage(_ image: Data, service: String, language: TranslationLanguage?, revision: Int? = nil) {
-        begin(service: service, language: language, imageRevision: revision) { configuration in
+    private func beginImage(_ image: Data, service: String, language: TranslationLanguage?,
+                            target: OCRClipboardTarget? = nil) {
+        begin(service: service, language: language, target: target) { configuration in
             let output = try await configuration.processing(for: service).recognize(image, language: language)
             return .init(outputs: [output])
         }
@@ -166,7 +169,7 @@ final class QuickOCRWindow: NSObject, ObservableObject, NSWindowDelegate {
     func recognizeClipboard(service: String, language: TranslationLanguage?) {
         do {
             let image = try ImageTextRecognition.ClipboardImage(from: clipboard)
-            beginImage(image.data, service: service, language: language, revision: image.revision)
+            beginImage(image.data, service: service, language: language, target: .image(image))
         } catch {
             stop()
             forgetPreviousRecognition()
@@ -192,6 +195,8 @@ final class QuickOCRWindow: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func forgetPreviousRecognition() {
+        // New input (even a rejected selection) supersedes any outstanding result.
+        if recognizing { stop() }
         previousRecognition = nil
         canRetry = false
         partialProcessing = nil
@@ -216,25 +221,27 @@ final class QuickOCRWindow: NSObject, ObservableObject, NSWindowDelegate {
         placement.remember(panel.frame.origin, in: defaults)
     }
 
-    func begin(service: String, language: TranslationLanguage?, imageRevision: Int? = nil, _ recognize: @escaping Recognition) {
+    func begin(service: String, language: TranslationLanguage?, target: OCRClipboardTarget? = nil,
+               _ recognize: @escaping Recognition) {
         stop()
         forgetPreviousRecognition()
         self.service = service
         self.language = language
         previousRecognition = recognize
         canRetry = true
-        run(recognize, imageRevision: imageRevision)
+        run(recognize, target: target)
     }
 
-    private func run(_ recognize: @escaping Recognition, imageRevision: Int? = nil) {
+    private func run(_ recognize: @escaping Recognition, target: OCRClipboardTarget? = nil) {
         detail = nil
         copyNotice = nil
         recognizing = true
         let language = self.language
         let configuration = QuickOCRConfiguration(defaults: defaults)
-        let revision = configuration.autoCopy ? (imageRevision ?? clipboard.changeCount) : nil
+        let destination = configuration.autoCopy ? (target ?? .revision(clipboard.changeCount)) : nil
         work = Task { [weak self] in
             do {
+                try Task.checkCancellation()
                 let batch = try await recognize(configuration)
                 try Task.checkCancellation()
                 guard let self else { return }
@@ -243,8 +250,8 @@ final class QuickOCRWindow: NSObject, ObservableObject, NSWindowDelegate {
                 self.detail = batch.failureSummary?.label ?? batch.notice.map { LocalizedStringKey($0) }
                 if let output = self.result.merging(batch, into: self.text, append: configuration.append) {
                     self.text = output
-                    if let revision, self.defaults.bool(forKey: QuickOCRConfiguration.autoCopyKey) {
-                        self.copyNotice = QuickOCRResult.copy(output, expectedRevision: revision, to: self.clipboard)
+                    if let destination, self.defaults.bool(forKey: QuickOCRConfiguration.autoCopyKey) {
+                        self.copyNotice = destination.copy(output, to: self.clipboard)
                     }
                     self.speech.readAutomatically(batch.speechText, in: .quickOCR, language: language,
                                                   wasEnabled: configuration.autoRead, defaults: self.defaults)
@@ -273,9 +280,20 @@ struct QuickOCRResult {
         prefix = initial
         return initial + block
     }
+}
 
-    @MainActor static func copy(_ text: String, expectedRevision: Int, to board: NSPasteboard = .general) -> LocalizedStringKey? {
-        guard board.changeCount == expectedRevision else { return "The clipboard changed. Use Copy Text to copy this result." }
+enum OCRClipboardTarget {
+    case revision(Int)
+    case image(ImageTextRecognition.ClipboardImage)
+
+    @MainActor func copy(_ text: String, to board: NSPasteboard) -> LocalizedStringKey? {
+        let unchanged = switch self {
+        case .revision(let value): board.changeCount == value
+        case .image(let input): input.isCurrent(on: board)
+        }
+        guard unchanged else {
+            return "The clipboard changed. Use Copy Text to copy this result."
+        }
         return copyToClipboard(text, to: board) ? nil : "The recognized text could not be written to the clipboard."
     }
 }

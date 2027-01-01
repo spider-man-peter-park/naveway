@@ -15,17 +15,14 @@ enum BobWorkflowServices {
                                     executable: URL? = Bundle.main.executableURL) async throws -> [TranslationComparisonService] {
         try await available(.translate, store: store).map { service in
             let id = service.id
-            let version = service.package.info.version
-            let installationID = service.installationID
+            let installation = service.installation
             let usesBobTarget = !BundledServices.all.contains { $0.id == id }
             return TranslationComparisonService(identity: translationIdentity(for: service)) { request, progress in
-                var job = try await store.runnable(id: id, kind: .translate, version: version)
-                guard job.service.installationID == installationID else {
-                    throw BobPluginFailure("The selected plugin changed. Reload the available services.")
-                }
+                var job = try await store.runnable(id: id, kind: .translate, expected: installation)
                 job.text = request.text
                 job.from = request.sourceLanguage ?? "auto"
                 job.to = request.targetLanguage
+                job.systemTargetVariant = request.systemTargetVariant
                 job.detectFrom = detected(request.text, source: request.sourceLanguage)
                 job.automaticallySelectedTarget = usesBobTarget && request.automaticallySelectedTarget
                 let reply = try await BobPluginRunner.invoke(job, executable: executable, onProgress: progress)
@@ -42,11 +39,8 @@ enum BobWorkflowServices {
                           store: BobPluginStore = .shared,
                           executable: URL? = Bundle.main.executableURL) async throws -> String {
         let positioned = layout == .local ? try await store.positionedOCRServices(executable: executable, only: id).first : nil
-        let prepared = try await recognitionJob(data, id: id, language: language, version: positioned?.package.info.version, store: store)
+        let prepared = try await recognitionJob(data, id: id, language: language, expected: positioned?.installation, store: store)
         var job = prepared.job
-        if let positioned, positioned.installationID != job.service.installationID {
-            throw BobPluginFailure("The selected plugin changed. Reload the available services.")
-        }
         if layout == .provider || positioned != nil { job.wantsOCRLayout = true }
         let reply = try await BobPluginRunner.invoke(job, executable: executable)
         let text: String?
@@ -65,20 +59,17 @@ enum BobWorkflowServices {
                                 store: BobPluginStore = .shared, executable: URL? = Bundle.main.executableURL) async throws -> BobOCRLayout {
         guard service.package.supportsOCRBounds == true else { throw BobPluginFailure("The selected plugin does not provide OCR positions.") }
         let prepared = try await recognitionJob(data, id: service.id, language: language,
-                                                version: service.package.info.version, store: store)
+                                                expected: service.installation, store: store)
         var job = prepared.job
-        guard job.service.installationID == service.installationID else {
-            throw BobPluginFailure("The selected plugin changed. Reload the available services.")
-        }
         job.wantsOCRLayout = true
         let reply = try await BobPluginRunner.invoke(job, executable: executable)
         guard let layout = reply.ocrLayout else { throw BobPluginFailure("The selected plugin did not return OCR positions.") }
         return prepared.input.positionsInOriginalImage(layout)
     }
 
-    private static func recognitionJob(_ data: Data, id: String, language: TranslationLanguage?, version: String? = nil,
+    private static func recognitionJob(_ data: Data, id: String, language: TranslationLanguage?, expected: BobService.Installation?,
                                        store: BobPluginStore) async throws -> (job: BobJob, input: BobOCRImageInput) {
-        var job = try await store.runnable(id: id, kind: .ocr, version: version)
+        var job = try await store.runnable(id: id, kind: .ocr, expected: expected)
         if let language {
             job.detectFrom = language.rawValue
             // Volcengine detects the OCR language automatically, including when the translation source is explicit.

@@ -88,8 +88,7 @@ struct MediaMigrationWorkspace: View {
     @ViewState private var removed: Set<String> = []
     @ViewState private var removedOriginals: [TrashRecovery.Receipt.ID: String] = [:]
     @ViewState private var issues: [String: String] = [:]
-    @ViewState private var trashReview: [MigrationMediaFile] = []
-    @ViewState private var showingTrashReview = false
+    @ViewState private var trashReview: MediaOriginalsReview?
     @ViewState private var work: Task<Void, Never>?
     @ViewState private var activity: MediaMigrationActivity?
     @ViewState private var status: LocalizedStringKey?
@@ -168,7 +167,18 @@ struct MediaMigrationWorkspace: View {
                 }
             }
         }
-        .navewaySheet(isPresented: $showingTrashReview) { trashConfirmation }
+        .navewaySheet(item: $trashReview) { review in
+            MediaOriginalsConfirmation(review: review, cancel: { trashReview = nil }) {
+                guard trashReview?.id == review.id else { return }
+                trashReview = nil
+                guard work == nil, review.matches(plan?.filtered(by: folderAge), selection: selection,
+                                                  receipts: receipts, removed: removed) else {
+                    status = "Verify both files again before moving the original."
+                    return
+                }
+                run(review.files, in: review.plan, action: .trash)
+            }
+        }
     }
 
     private var controls: some View {
@@ -296,9 +306,8 @@ struct MediaMigrationWorkspace: View {
     }
 
     private func actions(_ plan: MediaMigrationPlan) -> some View {
-        let selected = plan.files.filter { selection.contains($0.id) && !removed.contains($0.id) }
+        let selected = plan.selectedFiles(selection, excluding: removed)
         let unverified = selected.filter { receipts[$0.id] == nil }
-        let verified = selected.filter { receipts[$0.id] != nil }
         return VStack(alignment: .leading, spacing: 8) {
             WrappingControls {
                 Menu("Select files") {
@@ -319,42 +328,14 @@ struct MediaMigrationWorkspace: View {
                     .disabled(unverified.isEmpty)
                     .help("Compare files at matching relative paths without writing to either folder.")
                 Button("Review originals for Trash…") {
-                    trashReview = verified
-                    showingTrashReview = true
-                }.disabled(verified.isEmpty)
+                    trashReview = MediaOriginalsReview(plan: plan, selection: selection, receipts: receipts, removed: removed)
+                }.disabled(selected.count == unverified.count)
             }
         }.disabled(work != nil)
     }
 
-    private var trashConfirmation: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Group {
-                if trashReview.count == 1 { Text("Move this original to Trash?") }
-                else { Text("Move \(trashReview.count) originals to Trash?") }
-            }.font(.headline)
-            Text("Quit the chat app first. Naveway will recheck both files before moving each original. Verified copies stay at the destination.")
-            Text("Verification compares the file contents and resource forks. Check any tags and other metadata you need to keep.")
-                .font(.callout).foregroundStyle(.secondary)
-            if let plan {
-                Text("From \(plan.source.path)\nCopies at \(plan.destination.path)").font(.callout).textSelection(.enabled)
-            }
-            List(trashReview) { file in
-                LabeledContent { Text(size(file.stamp.bytes)) } label: { Text(file.id).textSelection(.enabled) }
-            }.frame(minHeight: 96)
-            HStack {
-                Button("Cancel") { showingTrashReview = false }.keyboardShortcut(.cancelAction)
-                Spacer()
-                Button("Move listed originals to Trash", role: .destructive) {
-                    showingTrashReview = false
-                    if let plan { run(trashReview, in: plan, action: .trash) }
-                }
-            }
-        }
-        .padding(20)
-        .frame(minWidth: 460, minHeight: 300)
-    }
-
     private func resetPreview() {
+        trashReview = nil
         plan = nil; folderAge = .all; selection = []; receipts = [:]; removed = []; issues = [:]
         removedOriginals = [:]
         availableBytes = nil; status = nil
@@ -460,6 +441,39 @@ struct MediaMigrationWorkspace: View {
     }
 }
 
+struct MediaOriginalsConfirmation: View {
+    let review: MediaOriginalsReview
+    let cancel: () -> Void
+    let confirm: () -> Void
+    @Environment(\.locale) private var locale
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Group {
+                if review.files.count == 1 { Text("Move this original to Trash?") }
+                else { Text("Move \(review.files.count) originals to Trash?") }
+            }.font(.headline)
+            Text("Quit the chat app first. Naveway will recheck both files before moving each original. Verified copies stay at the destination.")
+            Text("Verification compares the file contents and resource forks. Check any tags and other metadata you need to keep.")
+                .font(.callout).foregroundStyle(.secondary)
+            Text("From \(review.plan.source.path)\nCopies at \(review.plan.destination.path)")
+                .font(.callout).textSelection(.enabled)
+            List(review.files) { file in
+                LabeledContent {
+                    Text(file.stamp.bytes.formatted(.byteCount(style: .file, spellsOutZero: false).locale(locale)))
+                } label: { Text(file.id).textSelection(.enabled) }
+            }.frame(minHeight: 96)
+            HStack {
+                Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Move listed originals to Trash", role: .destructive, action: confirm)
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 460, minHeight: 300)
+    }
+}
+
 private struct ChatMediaAccountPicker: View {
     let discovery: ChatMediaDiscovery
     let select: (ChatMediaChoice) -> Void
@@ -467,14 +481,7 @@ private struct ChatMediaAccountPicker: View {
     @ViewState private var query = ""
 
     private var matches: [ChatMediaChoice] {
-        let filter = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !filter.isEmpty else { return discovery.choices }
-        return discovery.choices.filter { choice in
-            let title = choice.shared ? NavewayPreferences.shared.text("Shared QQ cache") : choice.account.lastPathComponent
-            return title.localizedCaseInsensitiveContains(filter)
-                || NavewayPreferences.shared.text(choice.category.rawValue).localizedCaseInsensitiveContains(filter)
-                || choice.account.pathComponents.suffix(2).joined(separator: "/").localizedCaseInsensitiveContains(filter)
-        }
+        discovery.choices(matching: query) { NavewayPreferences.text($0, in: .simplifiedChinese) }
     }
 
     var body: some View {

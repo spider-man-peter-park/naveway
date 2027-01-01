@@ -4,7 +4,6 @@ import SwiftUI
 
 struct MacDownloadLog: Sendable {
     static let filename = "com.apple.LaunchServices.QuarantineEventsV2"
-    private static let databaseHeader = Data("SQLite format 3\0".utf8)
 
     let item: InventoryItem
     let folder: URL
@@ -63,7 +62,7 @@ struct MacDownloadLog: Sendable {
         let protectedFlags = UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND)
         guard owner != 0, fstat(input.fileDescriptor, &info) == 0,
               info.st_uid == owner, info.st_nlink == 1, info.st_flags & protectedFlags == 0,
-              try input.read(upToCount: Self.databaseHeader.count) == Self.databaseHeader else {
+              try SQLiteFileHeader.matches(input, bytes: info.st_size) else {
             throw Failure.unavailable
         }
     }

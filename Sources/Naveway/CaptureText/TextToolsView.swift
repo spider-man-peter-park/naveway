@@ -16,7 +16,7 @@ struct TextPageOCRFiles {
     }
 
     func matches(_ text: String, processing: OCRProcessing) -> Bool {
-        displayed == text && self.processing == processing
+        self.processing == processing && displayed.utf8.elementsEqual(text.utf8)
     }
 
     mutating func update(after batch: ImageTextRecognition.Batch, text: String) {
@@ -27,7 +27,7 @@ struct TextPageOCRFiles {
 
 extension ImageTextRecognition.Batch {
     @MainActor func applyToTextPage(_ text: inout String, appendingTo prefix: String,
-                                    clipboardRevision: Int?, board: NSPasteboard = .general) -> [LocalizedStringKey] {
+                                    target: OCRClipboardTarget?, board: NSPasteboard = .general) -> [LocalizedStringKey] {
         var messages: [LocalizedStringKey] = []
         if let warning = failureSummary?.label ?? notice.map({ LocalizedStringKey($0) }) {
             messages.append(warning)
@@ -38,8 +38,8 @@ extension ImageTextRecognition.Batch {
             return messages.isEmpty ? ["No text was recognized."] : messages
         }
         text = prefix.isEmpty ? block : prefix + "\n" + block
-        if let clipboardRevision {
-            let issue = QuickOCRResult.copy(text, expectedRevision: clipboardRevision, to: board)
+        if let target {
+            let issue = target.copy(text, to: board)
             messages.append(issue ?? "OCR result copied.")
         }
         return messages
@@ -130,10 +130,9 @@ struct TextToolsView: View {
                 ImageTranslationWorkspace()
             }
         }
-        .onChange(of: text) {
-            if fileRetry?.displayed != text { fileRetry = nil }
+        .onChange(of: fileRetry?.matches(text, processing: processing)) { _, matches in
+            if matches == false { fileRetry = nil }
         }
-        .onChange(of: processing) { fileRetry = nil }
         .onDisappear { cancelRecognition() }
     }
 
@@ -249,7 +248,7 @@ struct TextToolsView: View {
         do {
             let image = try ImageTextRecognition.ClipboardImage(from: clipboard)
             let selected = processing
-            recognize(imageRevision: image.revision) {
+            recognize(target: .image(image)) {
                 let output = try await selected.recognize(image.data)
                 return ImageTextRecognition.Batch(outputs: [output])
             }
@@ -265,20 +264,10 @@ struct TextToolsView: View {
         }
         let selected = processing
         recognize {
-            guard let capture = try await captureRegion() else { return nil }
+            guard let capture = try await ScreenCapture.capture(.region) else { return nil }
             let output = try await selected.recognize(capture)
             return ImageTextRecognition.Batch(outputs: [output])
         }
-    }
-
-    private func captureRegion() async throws -> Data? {
-        NSApp.hide(nil)
-        defer {
-            NSApp.unhide(nil)
-            NSApp.activate()
-        }
-        try await Task.sleep(for: .milliseconds(200))
-        return try await ScreenCapture.capture(.region)
     }
 
     private func cancelRecognition() {
@@ -288,7 +277,7 @@ struct TextToolsView: View {
         recognizing = false
     }
 
-    private func recognize(files: TextPageOCRFiles? = nil, imageRevision: Int? = nil,
+    private func recognize(files: TextPageOCRFiles? = nil, target: OCRClipboardTarget? = nil,
                            load: @escaping @MainActor () async throws -> ImageTextRecognition.Batch?) {
         guard !recognizing else { return }
         fileRetry = nil
@@ -297,7 +286,7 @@ struct TextToolsView: View {
         let selectedAtStart = inbox.revision
         let original = text
         let prefix = files?.prefix ?? (continuous ? original : "")
-        let clipboardRevision = autoCopy ? (imageRevision ?? clipboard.changeCount) : nil
+        let destination = autoCopy ? (target ?? .revision(clipboard.changeCount)) : nil
         recognitionTask = Task {
             defer {
                 if !Task.isCancelled, inbox.acceptsOCR(startedAt: selectedAtStart) {
@@ -307,9 +296,10 @@ struct TextToolsView: View {
             }
             do {
                 guard let batch = try await load(), !Task.isCancelled,
-                      inbox.acceptsOCR(startedAt: selectedAtStart), text == original else { return }
+                      inbox.acceptsOCR(startedAt: selectedAtStart),
+                      text.utf8.elementsEqual(original.utf8) else { return }
                 if let files, !files.matches(text, processing: processing) { return }
-                messages = batch.applyToTextPage(&text, appendingTo: prefix, clipboardRevision: clipboardRevision, board: clipboard)
+                messages = batch.applyToTextPage(&text, appendingTo: prefix, target: destination, board: clipboard)
                 if var files, !batch.failures.isEmpty {
                     files.update(after: batch, text: text)
                     fileRetry = files

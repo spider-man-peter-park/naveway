@@ -129,6 +129,27 @@ struct WindowCaptureDiagnosticTests {
         #expect(check.selection?.window == back.window && check.selection?.point == point)
     }
 
+    @Test func scrollDiagnosticRequiresTheWholeRegionToStayUncovered() {
+        let pair = testGroup()
+        let target = pair.selections[0]
+        let group = WindowPickerGroup(scope: pair.scope, selections: [target])
+        let region = target.window.frame.insetBy(dx: 8, dy: 12)
+        for layer in [0, 3, 1000] {
+            var check = WindowCaptureDiagnostic.PanelCheck(group: group, requiredRegion: region)
+            let cover = CaptureWindowCandidate(identity: .init(id: 51, owner: 169),
+                frame: CGRect(x: region.maxX - 0.5, y: region.midY, width: 32, height: 16), layer: layer)
+            let outside = CaptureWindowCandidate(identity: cover.identity,
+                frame: cover.frame.offsetBy(dx: 1, dy: 0), layer: layer)
+            let clear = [outside, target.window]
+            #expect(check.observe(clear) { _ in target.owner } == .settling)
+            #expect(check.observe(clear) { _ in target.owner } == .settling)
+            #expect(check.observe([cover, target.window]) { _ in target.owner } == .panelsCovered)
+            #expect(check.observe([target.window, cover]) { _ in target.owner } == .settling)
+            #expect(check.observe(clear) { _ in target.owner } == .settling)
+            #expect(check.observe(clear) { _ in target.owner } == .ready)
+        }
+    }
+
     @Test func coveredChecksNeverSelectThroughTheCoverOrDiscloseWindowIdentities() {
         let group = testGroup()
         let target = group.selections[0]
@@ -320,6 +341,22 @@ struct WindowCaptureDiagnosticTests {
         #expect(regular.visible.contains(regular.hitPoint) && !regular.front.contains(regular.hitPoint))
         #expect(regular.frame(for: .cover) == nil)
         #expect(WindowBoundsCheckLayout.onDisplay(CGRect(x: 0, y: 0, width: 160, height: 100)) == nil)
+    }
+
+    @Test func diagnosticPanelPreservesAFrameSpanningTheTopMenuBar() throws {
+        guard let screen = NSScreen.screens.first else { return }
+        let main = CGRect(origin: .zero, size: screen.frame.size)
+        let above = main.offsetBy(dx: 0, dy: -main.height)
+        let layout = try #require(WindowBoundsCheckLayout.spanning(main, adjacent: above))
+        for rect in [layout.back, layout.front] {
+            let requested = CGRect(x: rect.minX, y: screen.frame.maxY - rect.maxY,
+                                   width: rect.width, height: rect.height)
+            let panel = CaptureCheckWindow(contentRect: requested, styleMask: [.borderless, .nonactivatingPanel],
+                                           backing: .buffered, defer: false)
+            panel.isReleasedWhenClosed = false
+            defer { panel.close() }
+            #expect(panel.constrainFrameRect(requested, to: screen) == requested)
+        }
     }
 
     @Test func boundsCheckClipsAgainstAllFourAdjacentDisplayEdges() throws {

@@ -25,6 +25,10 @@ final class BobPluginHTTP {
             if onChunk != nil, spec["files"] != nil { throw BobPluginFailure("Streaming requests cannot upload multipart files.") }
             if cancelled?() == true { throw URLError(.cancelled) }
             let request = try BobHTTPRequest.make(spec, hosts: hosts, localModel: localModel)
+            // Some local servers label event streams as plain text. If the
+            // caller specifically requested SSE, never discard corrupt bytes.
+            let expectsEvents = request.value(forHTTPHeaderField: "Accept")?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "text/event-stream"
             let collector = Collector(limit: (imageTranslation && onChunk == nil ? 10 : 6) * 1024 * 1024)
             let config = URLSessionConfiguration.ephemeral
             config.httpCookieStorage = nil
@@ -50,11 +54,20 @@ final class BobPluginHTTP {
                 for bytes in chunks {
                     if let onChunk {
                         // JS callbacks run on the evaluating thread, never the URLSession delegate queue.
-                        guard onChunk(bytes, decoder.consume(bytes)) else { throw CancellationError() }
+                        let text = decoder.consume(bytes)
+                        if text == nil && (expectsEvents || task.response?.mimeType?.lowercased() == "text/event-stream") {
+                            throw StreamText.invalidEncoding
+                        }
+                        guard onChunk(bytes, text ?? "") else { throw CancellationError() }
+                        if cancelled?() == true { throw URLError(.cancelled) }
                     } else { body.append(bytes) }
                 }
             }
+            if cancelled?() == true { throw URLError(.cancelled) }
             guard let response = task.response as? HTTPURLResponse else { throw BobPluginFailure("Missing HTTPS response.") }
+            if expectsEvents || response.mimeType?.lowercased() == "text/event-stream", !decoder.isComplete {
+                throw StreamText.invalidEncoding
+            }
             var metadata: [String: Any] = ["url": response.url?.absoluteString ?? "", "statusCode": response.statusCode,
                 "expectedContentLength": response.expectedContentLength, "headers": response.allHeaderFields as? [String: String] ?? [:]]
             metadata["MIMEType"] = response.mimeType
@@ -84,9 +97,11 @@ final class BobPluginHTTP {
     }
 
     private struct StreamText {
+        static let invalidEncoding = BobPluginFailure("The service returned an invalid UTF-8 event stream.")
         // A UTF-8 scalar can straddle two URLSession callbacks.
         private var tail = Data()
-        mutating func consume(_ bytes: Data) -> String {
+        var isComplete: Bool { tail.isEmpty }
+        mutating func consume(_ bytes: Data) -> String? {
             var combined = tail
             combined.append(bytes)
             tail.removeAll(keepingCapacity: true)
@@ -106,7 +121,9 @@ final class BobPluginHTTP {
                     break
                 }
             }
-            return String(data: combined, encoding: .utf8) ?? ""
+            // Binary plugins still get every raw byte. An event stream must
+            // never silently skip a corrupt delta and then report success.
+            return String(data: combined, encoding: .utf8)
         }
     }
 

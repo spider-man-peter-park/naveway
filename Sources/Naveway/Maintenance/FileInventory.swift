@@ -1,6 +1,20 @@
 import Darwin
 import Foundation
 
+enum DirectoryCreationTime {
+    // Some folders are restamped after creation via a Unix TimeInterval. Accept
+    // only that precise conversion of the saved timestamp, never a time range.
+    // Callers also verify the directory's volume and file ID.
+    static func matches(_ saved: timespec, _ current: timespec) -> Bool {
+        if saved.tv_sec == current.tv_sec && saved.tv_nsec == current.tv_nsec { return true }
+        guard saved.tv_sec > 0, (0..<1_000_000_000).contains(saved.tv_nsec) else { return false }
+        let timestamp = TimeInterval(saved.tv_sec) + TimeInterval(saved.tv_nsec) / 1_000_000_000
+        let seconds = timestamp.rounded(.down)
+        return Int(exactly: seconds) == current.tv_sec
+            && Int((timestamp - seconds) * 1_000_000_000) == current.tv_nsec
+    }
+}
+
 // A write generation changes even when an editor preserves the file's size and
 // modification date. Unlike ctime, it is unaffected by permission changes.
 enum FileWriteVersion: Codable, Equatable, Sendable {
@@ -8,6 +22,18 @@ enum FileWriteVersion: Codable, Equatable, Sendable {
     case changeTime(seconds: Int, nanoseconds: Int)
 
     init(_ path: String, relativeTo directory: Int32 = AT_FDCWD, info: stat) {
+        self.init(info: info) { attributes, reply, size in
+            getattrlistat(directory, path, attributes, reply, size, UInt(FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED))
+        }
+    }
+
+    init(descriptor: Int32, info: stat) {
+        self.init(info: info) { attributes, reply, size in
+            fgetattrlist(descriptor, attributes, reply, size, UInt32(FSOPT_ATTR_CMN_EXTENDED))
+        }
+    }
+
+    private init(info: stat, read: (UnsafeMutablePointer<attrlist>, UnsafeMutableRawPointer, Int) -> Int32) {
         var attributes = attrlist()
         attributes.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
         attributes.commonattr = ATTR_CMN_RETURNED_ATTRS | attrgroup_t(ATTR_CMN_GEN_COUNT | ATTR_CMN_FILEID)
@@ -19,14 +45,31 @@ enum FileWriteVersion: Codable, Equatable, Sendable {
             var fileID: (UInt32, UInt32) = (0, 0)
         }
         var reply = Reply()
-        if getattrlistat(directory, path, &attributes, &reply, MemoryLayout<Reply>.size,
-                         UInt(FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED)) == 0,
+        if read(&attributes, &reply, MemoryLayout<Reply>.size) == 0,
            reply.length == MemoryLayout<Reply>.size, reply.returned.commonattr == attributes.commonattr,
            withUnsafeBytes(of: reply.fileID, { $0.loadUnaligned(as: UInt64.self) }) == info.st_ino {
             self = .generation(reply.generation)
         } else {
             self = .changeTime(seconds: info.st_ctimespec.tv_sec, nanoseconds: info.st_ctimespec.tv_nsec)
         }
+    }
+}
+
+// A directory's identity alone does not tell us whether a cached list of sibling files is still current.
+struct DirectoryListingVersion: Equatable, Sendable {
+    let identity: InventoryItem.Identity
+    private let modifiedSeconds: Int
+    private let modifiedNanoseconds: Int
+    private let changedSeconds: Int
+    private let changedNanoseconds: Int
+
+    init?(_ folder: URL) throws {
+        guard let info = try InventoryItem.attributes(at: folder), info.st_mode & S_IFMT == S_IFDIR else { return nil }
+        identity = .init(device: info.st_dev, inode: info.st_ino)
+        modifiedSeconds = info.st_mtimespec.tv_sec
+        modifiedNanoseconds = info.st_mtimespec.tv_nsec
+        changedSeconds = info.st_ctimespec.tv_sec
+        changedNanoseconds = info.st_ctimespec.tv_nsec
     }
 }
 
@@ -38,9 +81,11 @@ struct InventoryItem: Identifiable, Equatable, Sendable {
     let bytes: Int64
     let created: TimeInterval
     let modifiedSeconds: Int
-    let lastAccessSeconds: Int
+    let lastAccessTime: TimeInterval
+    var lastAccessSeconds: Int { Int(lastAccessTime.rounded(.down)) }
     let modifiedNanoseconds: Int
     let writeVersion: FileWriteVersion?
+    var modifiedTime: TimeInterval { TimeInterval(modifiedSeconds) + TimeInterval(modifiedNanoseconds) / 1e9 }
     struct Identity: Hashable {
         let device: dev_t
         let inode: ino_t
@@ -87,7 +132,7 @@ struct InventoryItem: Identifiable, Equatable, Sendable {
         inode = info.st_ino
         bytes = info.st_size
         created = TimeInterval(info.st_birthtimespec.tv_sec) + TimeInterval(info.st_birthtimespec.tv_nsec) / 1e9
-        lastAccessSeconds = info.st_atimespec.tv_sec
+        lastAccessTime = TimeInterval(info.st_atimespec.tv_sec) + TimeInterval(info.st_atimespec.tv_nsec) / 1e9
         modifiedSeconds = info.st_mtimespec.tv_sec
         modifiedNanoseconds = info.st_mtimespec.tv_nsec
         writeVersion = !directory && trackWrites ? FileWriteVersion(url.path, info: info) : nil
@@ -134,12 +179,26 @@ struct InventoryItem: Identifiable, Equatable, Sendable {
     }
 
     func verify(in root: URL, directory: Bool, unchanged: Bool = false, requiresSingleLink: Bool = false) throws {
+        try verify(in: root, directory: directory, matching: unchanged ? .metadata : .identity,
+                   requiresSingleLink: requiresSingleLink)
+    }
+
+    // A displayed preview must still describe these bytes, even after an editor
+    // rewrites the same inode and restores its size and modification date.
+    func verifyReviewed(in root: URL, directory: Bool = false, requiresSingleLink: Bool = false) throws {
+        try verify(in: root, directory: directory, matching: .review, requiresSingleLink: requiresSingleLink)
+    }
+
+    private enum Match { case identity, metadata, review }
+
+    private func verify(in root: URL, directory: Bool, matching: Match, requiresSingleLink: Bool) throws {
         let expected = Self.physicalSystemPath(url)
         let parent = Self.physicalSystemPath(root).pathComponents
         guard expected.pathComponents.starts(with: parent),
               expected.pathComponents.count > parent.count,
               let current = try Self.currentItem(at: url, directory: directory, requiresSingleLink: requiresSingleLink),
-              unchanged ? current.matchesVersion(of: self) : current.identity == identity else {
+              matching == .identity ? current.identity == identity : current.matchesVersion(of: self),
+              matching != .review || current.writeVersion == writeVersion else {
             throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey:
                 "The item or its location changed. Refresh the list before moving it to Trash."])
         }

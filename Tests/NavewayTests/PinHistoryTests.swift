@@ -120,6 +120,29 @@ struct PinHistoryTests {
         #expect(try await library.closedImages().count == 2)
     }
 
+    @Test func staleBatchRejectsAnInPlaceEditToTheLastPinBeforeMovingAnyFiles() async throws {
+        let base = try temporaryDirectory(), files = FileManager.default
+        defer { try? files.removeItem(at: base) }
+        let history = PinHistory(baseDirectory: base)
+        let journal = TrashRecoveryJournal(directory: base.appending(path: "Recovery"), requiresSystemTrash: false)
+        let first = UUID(), date = Date(timeIntervalSince1970: 1_700_000_000)
+        let image = try pixels(gray: 0.5), size = CGSize(width: 32, height: 16)
+        try await history.save(id: first, title: "First", closedAt: date, size: size, pixels: image)
+        try await history.save(id: UUID(), title: "Last", closedAt: date.addingTimeInterval(2), size: size, pixels: image)
+        let url = base.appendingPathComponent("Naveway/Closed Image Pins/\(first.uuidString).pin")
+        try files.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        let batch = try await history.reviewAll(history.entries())
+        try #require(batch.pins.last?.id == first && batch.pins.count == 2)
+        let file = try FileHandle(forWritingTo: url)
+        try file.write(contentsOf: Data([0xff]))
+        try file.close()
+        try files.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        await #expect(throws: PinHistory.Failure.changed) {
+            try await history.trash(batch, journal: journal) { _ in Issue.record("Move before preflight"); return nil }
+        }
+        #expect(journal.snapshot().receipts.isEmpty)
+    }
+
     @Test func historyBatchRejectsAReplacedLastPinBeforeMovingAnyFiles() async throws {
         let base = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: base) }
@@ -199,6 +222,26 @@ struct PinHistoryTests {
         await next.value
         #expect(try await library.closedImages().count == 1)
         #expect(journal.snapshot().receipts.isEmpty)
+    }
+
+    @Test func interruptedPNGsCannotReplaceOrReopenAPin() async throws {
+        let base = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let history = PinHistory(baseDirectory: base)
+        let id = UUID(), image = try pixels(gray: 0.25)
+        try await history.save(id: id, title: "Pin", closedAt: Date(), size: CGSize(width: 32, height: 16), pixels: image)
+        let file = base.appending(path: "Naveway/Closed Image Pins/" + id.uuidString + ".pin")
+        let complete = try Data(contentsOf: file)
+        try complete.dropLast(12).write(to: file)
+        await #expect(throws: PinHistory.Failure.invalidImage) { try await history.read(id) }
+        let replacement = base.appendingPathComponent("Replacement.png")
+        let png = try CaptureExport.png(image, dpi: 72)
+        try png.dropLast(12).write(to: replacement)
+        #expect(throws: PinReplacement.Failure.unreadable) { try PinReplacement.read(replacement) }
+        try png.write(to: replacement)
+        #expect(try PinReplacement.read(replacement).pixels.width == image.width)
+        try complete.write(to: file)
+        #expect(try await history.read(id).pixels.height == image.height)
     }
 
     @Test func historyReopensAfterNewStoreAndReclosingUpdatesTheSameSnapshot() async throws {

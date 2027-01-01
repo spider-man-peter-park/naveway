@@ -127,6 +127,56 @@ struct TrackedLeftoverTests {
         #expect(FileManager.default.fileExists(atPath: data.path))
     }
 
+    @MainActor @Test func restartingAWatchWithdrawsOnlyTheSupersededRequestBeforeReusingItsID() async throws {
+        var steps: [String] = []
+        var reply: CheckedContinuation<Void, Never>?
+        let delivery = ReviewNotificationDelivery(submit: { request in
+            steps.append(request.content.title)
+            if request.content.title == "Old" { await withCheckedContinuation { reply = $0 } }
+        }, withdraw: { steps.append("Withdraw " + $0) })
+        defer { reply?.resume() }
+        let filter = LeftoverReviewFilter(["org.example.qa"])
+        let old = Task { try await delivery.post(AppRemovalNotification.request(filter, title: "Old")) }
+        for _ in 0..<100 where reply == nil { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(reply != nil)
+        delivery.invalidate()
+        let new = Task { try await delivery.post(AppRemovalNotification.request(filter, title: "New")) }
+        await Task.yield()
+        #expect(steps == ["Old"])
+        reply?.resume()
+        reply = nil
+        try await old.value
+        try await new.value
+        #expect(steps == ["Old", "Withdraw " + AppRemovalNotification.identifier, "New"])
+    }
+
+    @MainActor @Test func disablingFolderMonitoringIgnoresLateDeliveryFailure() async throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = "org.example.qa-" + UUID().uuidString.lowercased()
+        let sample = try app("Monitored.app", in: root, id: id)
+        var pending: CheckedContinuation<Void, Never>?
+        let tracker = AppFootprintTracker(isolatedRoot: root) { request in
+            #expect(AppRemovalNotification.identifiers(in: request.content) == [id])
+            await withCheckedContinuation { pending = $0 }
+            throw CocoaError(.fileWriteUnknown)
+        }
+        defer { pending?.resume(); tracker.setWatching(false) }
+        tracker.setWatching(true)
+        for _ in 0..<150 where tracker.busy { try await Task.sleep(for: .milliseconds(20)) }
+        try #require(tracker.history.known[id]?.count == 1)
+        try FileManager.default.removeItem(at: sample)
+        tracker.refresh()
+        for _ in 0..<150 where pending == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let reply = try #require(pending)
+        tracker.setWatching(false)
+        pending = nil
+        reply.resume()
+        for _ in 0..<150 where tracker.busy { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(!tracker.busy && !tracker.watching)
+        if case .failure = tracker.notice { Issue.record("A disabled watch published its delivery error") }
+    }
+
     private func folder() throws -> URL {
         let base = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
@@ -500,6 +550,28 @@ struct TrackedLeftoverTests {
         #expect(review.allocatedBytes == Decimal(Int64(directory.st_blocks + document.st_blocks)) * 512)
         try Data("outside".utf8).write(to: outside, options: .atomic)
         try review.verifyReady()
+    }
+
+    @Test func stalePreferencesReviewRejectsAnInPlaceEditWithRestoredTime() throws {
+        let base = try folder(), files = FileManager.default
+        defer { try? files.removeItem(at: base) }
+        let root = base.appendingPathComponent("Library/Preferences")
+        try files.createDirectory(at: root, withIntermediateDirectories: true)
+        let url = root.appendingPathComponent("org.example.Fixture.plist")
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        try Data("hello".utf8).write(to: url)
+        try files.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        let catalog = try OrphanedAppDataCatalog.scan(home: base, installedIDs: [])
+        let item = try #require(catalog.groups.first?.items.first)
+        let review = try ReviewedLeftover(item)
+        let file = try FileHandle(forWritingTo: url)
+        try file.write(contentsOf: Data("there".utf8))
+        try file.close()
+        try files.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        #expect(throws: CocoaError.self) { try review.verifyReady() }
+        #expect(throws: CocoaError.self) { try ReviewedLeftover(item) }
+        let updated = try OrphanedAppDataCatalog.scan(home: base, installedIDs: [])
+        try ReviewedLeftover(#require(updated.groups.first?.items.first)).verifyReady()
     }
 
     @Test func aReplacedPreferencesFileInvalidatesTheReviewedSize() throws {

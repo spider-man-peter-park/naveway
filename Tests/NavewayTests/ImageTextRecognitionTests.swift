@@ -7,6 +7,7 @@ import Foundation
 import ImageIO
 import Testing
 import UniformTypeIdentifiers
+import os
 @testable import Naveway
 
 struct ImageTextRecognitionTests {
@@ -50,11 +51,25 @@ struct ImageTextRecognitionTests {
         #expect(recovered.text == "finished\n\nnext" && recovered.speechText == recovered.text)
     }
 
+    private final class WorkerSignal: Sendable {
+        private let value = OSAllocatedUnfairLock(initialState: false)
+        var isSet: Bool { value.withLock { $0 } }
+        func signal() { value.withLock { $0 = true } }
+
+        func wait() async throws -> Bool {
+            let deadline = ContinuousClock.now + .seconds(1)
+            while !isSet && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            return isSet
+        }
+    }
+
     @Test func stalledVisionRequestIsTrackedUntilTheWorkerReturns() async throws {
-        let started = DispatchSemaphore(value: 0)
+        let started = WorkerSignal()
         let release = DispatchSemaphore(value: 0)
-        let returned = DispatchSemaphore(value: 0)
-        let cancelled = DispatchSemaphore(value: 0)
+        let returned = WorkerSignal()
+        let cancelled = WorkerSignal()
         defer { release.signal() }
         let operation = VisionRequestOperation(work: {
             started.signal()
@@ -65,9 +80,9 @@ struct ImageTextRecognitionTests {
         await #expect(throws: VisionRequestExecution.Failure.timedOut) {
             try await VisionRequestExecution.perform(operation, containsText: true, timeout: .milliseconds(300))
         }
-        #expect(started.wait(timeout: .now()) == .success)
-        #expect(cancelled.wait(timeout: .now() + .seconds(1)) == .success)
-        #expect(returned.wait(timeout: .now()) == .timedOut)
+        #expect(started.isSet)
+        #expect(try await cancelled.wait())
+        #expect(!returned.isSet)
         #expect(operation.isRunning)
         #expect(VisionRequestExecution.hasStalledTextWork)
 
@@ -83,10 +98,10 @@ struct ImageTextRecognitionTests {
     @Test func cancellingVisionRequestsReleasesTheCallerAndAllowsAnotherRequest() async throws {
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 2
-        let started = DispatchSemaphore(value: 0)
+        let started = WorkerSignal()
         let release = DispatchSemaphore(value: 0)
-        let returned = DispatchSemaphore(value: 0)
-        let cancelled = DispatchSemaphore(value: 0)
+        let returned = WorkerSignal()
+        let cancelled = WorkerSignal()
         defer { release.signal() }
         let operation = VisionRequestOperation(work: {
             started.signal()
@@ -96,14 +111,14 @@ struct ImageTextRecognitionTests {
 
         let waiting = Task.detached { try await operation.wait(on: queue, timeout: .seconds(2)) }
         defer { waiting.cancel() }
-        try #require(started.wait(timeout: .now() + .seconds(1)) == .success)
+        try #require(await started.wait())
         waiting.cancel()
         await #expect(throws: CancellationError.self) { try await waiting.value }
-        #expect(cancelled.wait(timeout: .now() + .seconds(1)) == .success)
+        #expect(try await cancelled.wait())
 
         let retry = VisionRequestOperation(work: {}, cancel: {})
         try await retry.wait(on: queue, timeout: .seconds(1))
-        #expect(returned.wait(timeout: .now()) == .timedOut)
+        #expect(!returned.isSet)
     }
 
     @MainActor @Test func readsTextFromGeneratedImageAndJPEGPasteboard() async throws {
@@ -171,6 +186,33 @@ struct ImageTextRecognitionTests {
         #expect(model.text == "Notes\n\ncode\n\ncode" && board.string(forType: .string) == model.text)
     }
 
+    @MainActor @Test func quickClipboardOCRDoesNotOverwriteChangesMadeByTheCurrentOwner() async throws {
+        let domain = "naveway.ocr.owner." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally(); defaults.removePersistentDomain(forName: domain) }
+        defaults.set(ImageTextRecognition.Mode.qrOnly.rawValue, forKey: QuickOCRConfiguration.modeKey)
+        defaults.set(true, forKey: QuickOCRConfiguration.autoCopyKey)
+        let model = QuickOCRWindow(speech: SpeechPlayback(), defaults: defaults, clipboard: board)
+        let original = try qrImage("original")
+        let newer = try qrImage("newer")
+        for addedFormat in [false, true] {
+            board.clearContents()
+            try #require(board.setData(original, forType: .png))
+            let revision = board.changeCount
+            model.recognizeClipboard(service: "", language: nil)
+            if addedFormat { try #require(board.setString("new format", forType: .string)) }
+            else { try #require(board.setData(newer, forType: .png)) }
+            try #require(board.changeCount == revision)
+            while model.recognizing { await Task.yield() }
+            #expect(model.text == "original")
+            #expect(model.copyNotice == "The clipboard changed. Use Copy Text to copy this result.")
+            #expect(board.changeCount == revision)
+            #expect(board.data(forType: .png) == (addedFormat ? original : newer))
+            if addedFormat { #expect(board.string(forType: .string) == "new format") }
+        }
+    }
+
     @MainActor @Test func clipboardOCRRejectsAnOlderImageRevisionEvenIfTheClipboardIsStableDuringRecognition() async throws {
         let domain = "naveway.ocr.snapshot." + UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))
@@ -183,11 +225,109 @@ struct ImageTextRecognitionTests {
         let source = try ImageTextRecognition.ClipboardImage(from: board)
         board.clearContents()
         #expect(board.setString("later", forType: .string))
-        model.begin(service: "", language: nil, imageRevision: source.revision) { _ in
+        model.begin(service: "", language: nil, target: .image(source)) { _ in
             .init(outputs: [.init(text: "first")])
         }
         while model.recognizing { await Task.yield() }
         #expect(model.text == "first" && model.copyNotice != nil && board.string(forType: .string) == "later")
+    }
+
+    @MainActor @Test func textPageOCRChecksTheImageBeforeAutoCopyAndPreservesAnUpdatedFormat() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let png = try qrImage("first")
+        let newer = try qrImage("later")
+        let batch = ImageTextRecognition.Batch(outputs: [.init(text: "first")])
+        for changed in [true, false] {
+            board.clearContents()
+            try #require(board.setData(png, forType: .png))
+            let source = try ImageTextRecognition.ClipboardImage(from: board)
+            if changed { try #require(board.setData(newer, forType: .png)) }
+            try #require(board.changeCount == source.revision)
+            var result = "Previous"
+            let messages = batch.applyToTextPage(&result, appendingTo: result, target: .image(source), board: board)
+            #expect(result == "Previous\nfirst")
+            if changed {
+                #expect(messages == ["The clipboard changed. Use Copy Text to copy this result."])
+                #expect(board.data(forType: .png) == newer && board.changeCount == source.revision)
+            } else {
+                #expect(messages == ["OCR result copied."])
+                #expect(board.string(forType: .string) == result)
+            }
+        }
+    }
+
+    @MainActor @Test func quickScreenOCRDoesNotOverwriteACopyMadeWhilePickingTheRegion() async throws {
+        let domain = "naveway.ocr.selection." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally(); defaults.removePersistentDomain(forName: domain) }
+        defaults.set(true, forKey: QuickOCRConfiguration.autoCopyKey)
+        let model = QuickOCRWindow(speech: SpeechPlayback(), defaults: defaults, clipboard: board)
+        let beforePicking = board.changeCount
+        board.clearContents()
+        try #require(board.setString("Later copy", forType: .string))
+        model.begin(service: "", language: nil, target: .revision(beforePicking)) { _ in
+            .init(outputs: [.init(text: "Screen result")])
+        }
+        while model.recognizing { await Task.yield() }
+        #expect(model.text == "Screen result" && model.copyNotice != nil)
+        #expect(board.string(forType: .string) == "Later copy")
+    }
+
+    @MainActor @Test func invalidFileSelectionOrChangedOptionsRetireAnInFlightQuickRecognition() async throws {
+        let domain = "naveway.ocr.retire." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally(); defaults.removePersistentDomain(forName: domain) }
+        defaults.set(true, forKey: QuickOCRConfiguration.autoCopyKey)
+        for change in ["empty", "oversized", "service", "language"] {
+            let model = QuickOCRWindow(speech: SpeechPlayback(), defaults: defaults, clipboard: board)
+            model.text = "Retain this draft"
+            board.clearContents()
+            try #require(board.setString("Retain this copy", forType: .string))
+            var resume: CheckedContinuation<Void, Never>?
+            var cancelled: Bool?
+            model.begin(service: "", language: nil) { _ in
+                await withCheckedContinuation { resume = $0 }
+                cancelled = Task.isCancelled
+                return .init(outputs: [.init(text: "Stale output")])
+            }
+            while resume == nil { await Task.yield() }
+            switch change {
+            case "empty": model.recognize(files: [])
+            case "oversized": model.recognize(files: Array(repeating: URL(fileURLWithPath: "/image.png"), count: 129))
+            case "service": model.service = "alternate"
+            default: model.language = .english
+            }
+            #expect(!model.recognizing && !model.canRetry)
+            resume?.resume()
+            while cancelled == nil || model.recognizing { await Task.yield() }
+            #expect(cancelled == true)
+            #expect(model.text == "Retain this draft")
+            #expect(board.string(forType: .string) == "Retain this copy")
+            if change == "empty" || change == "oversized" {
+                #expect(model.detail == "Select between 1 and 128 image files in Finder.")
+            }
+        }
+    }
+
+    @MainActor @Test func cancellingQuickRecognitionBeforeItStartsAvoidsCallingTheService() async throws {
+        let domain = "naveway.ocr.cancel." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally(); defaults.removePersistentDomain(forName: domain) }
+        let model = QuickOCRWindow(speech: SpeechPlayback(), defaults: defaults, clipboard: board)
+        var calls = 0
+        model.begin(service: "alternate", language: nil) { _ in
+            calls += 1
+            return .init(outputs: [.init(text: "Retried")])
+        }
+        model.stop()
+        #expect(model.canRetry)
+        model.retry()
+        while model.recognizing { await Task.yield() }
+        #expect(calls == 1 && model.text == "Retried")
     }
 
     @Test func readsQRCodePayload() async throws {
@@ -261,6 +401,26 @@ struct ImageTextRecognitionTests {
         #expect(board.changeCount == second.revision)
         copy.clear(second, on: board)
         #expect(copy.collection(on: board) == nil && board.string(forType: .string) == nil)
+    }
+
+    @MainActor @Test func collectedQRPayloadsKeepTheirLineEndingsWithoutAddingABlankLine() async throws {
+        let domain = "naveway.ocr.endings." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally(); defaults.removePersistentDomain(forName: domain) }
+        defaults.set(true, forKey: ScreenTextCopy.accumulateKey)
+        let copy = ScreenTextCopy(defaults: defaults) { input in
+            .init(text: "", codes: [String(decoding: input, as: UTF8.self)])
+        }
+        for ending in ["\n", "\r\n", "\r", "\u{85}", "\u{2028}", "\u{2029}"] {
+            for (left, right) in [("END:VCARD" + ending, "Next"), ("First", ending + "Second")] {
+                copy.resetCollection()
+                _ = try await copy.copy(Data(left.utf8), to: board, allowsProgress: false)
+                _ = try await copy.copy(Data(right.utf8), to: board, allowsProgress: false)
+                #expect(board.string(forType: .string) == left + right)
+                #expect(copy.collection(on: board)?.count == 2)
+            }
+        }
     }
 
     @MainActor @Test func aNewPasteboardOwnerCannotBeClearedOrIncludedInScreenCopies() async throws {
@@ -377,6 +537,60 @@ struct ImageTextRecognitionTests {
         #expect(!copy.isRecognizing && board.changeCount == revision && board.string(forType: .string) == "Keep this")
         _ = try await copy.copy(Data([1]), to: board)
         #expect(board.string(forType: .string) == "Recognized")
+    }
+
+    @MainActor @Test func cancellingCallerAtRecognitionCompletionDoesNotPublishOrExtendClipboardCollection() async throws {
+        let domain = "naveway.screen-copy.completion." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally(); defaults.removePersistentDomain(forName: domain) }
+        defaults.set(true, forKey: ScreenTextCopy.accumulateKey)
+        var pending: Task<ImageTextRecognition.Output, Error>?
+        let copy = ScreenTextCopy(defaults: defaults) { input in
+            if input == Data([1]) {
+                try #require(pending).cancel()
+                return .init(text: "Cancelled")
+            }
+            return .init(text: input.isEmpty ? "Initial" : "Retry")
+        }
+        _ = try await copy.copy(Data(), to: board, allowsProgress: false)
+        let initial = try #require(copy.collection(on: board))
+        pending = Task { try await copy.copy(Data([1]), to: board, allowsProgress: false) }
+        let caller = try #require(pending)
+        await #expect(throws: CancellationError.self) { try await caller.value }
+        pending = nil
+        #expect(!copy.isRecognizing && copy.collection(on: board) == initial)
+        #expect(board.changeCount == initial.revision && board.string(forType: .string) == "Initial")
+        _ = try await copy.copy(Data([2]), to: board, allowsProgress: false)
+        #expect(board.string(forType: .string) == "Initial\nRetry")
+    }
+
+    @MainActor @Test(arguments: [false, true])
+    func restoringCollectionPreferencesCannotReplaceEarlierTextWithALateResult(disable: Bool) async throws {
+        let domain = "naveway.screen-copy.restore." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally(); defaults.removePersistentDomain(forName: domain) }
+        defaults.set(true, forKey: ScreenTextCopy.accumulateKey)
+        defaults.set(false, forKey: ScreenTextCopy.showsProgressKey)
+        var restore: (() -> Void)?
+        let copy = ScreenTextCopy(defaults: defaults) { data in
+            if data == Data([2]) { restore?() }
+            return .init(text: String(data[0]))
+        }
+        for index: UInt8 in [0, 1] { _ = try await copy.copy(Data([index]), to: board) }
+        try #require(copy.collection(on: board)?.count == 2)
+        let previous = board.changeCount
+        restore = { [weak copy] in
+            if disable { defaults.set(false, forKey: ScreenTextCopy.accumulateKey) }
+            else { copy?.resetCollection() }
+        }
+        await #expect(throws: CancellationError.self) { try await copy.copy(Data([2]), to: board) }
+        #expect(board.changeCount == previous && board.string(forType: .string) == "0\n1")
+        #expect(!copy.isRecognizing && copy.collection(on: board) == nil)
+        defaults.set(true, forKey: ScreenTextCopy.accumulateKey)
+        _ = try await copy.copy(Data([3]), to: board)
+        #expect(board.string(forType: .string) == "3" && copy.collection(on: board)?.count == 1)
     }
 
     @MainActor @Test func cancellingScreenCopyAllowsRetryBeforeTheOldRecognizerReturns() async throws {

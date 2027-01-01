@@ -26,14 +26,20 @@ final class ThermalMenu: ObservableObject {
     private var polling: Task<Void, Never>?
     static let enabledKey = "naveway.deviceHealth.thermalMenu"
 
+    @Sendable private nonisolated static func readSensors() async -> HardwareReadings {
+        await HardwareSensors.shared.read()
+    }
+
     init(defaults: UserDefaults = .standard,
-         read: @escaping @Sendable () async -> HardwareReadings = { await HardwareSensors.shared.read() }) {
+         read: @escaping @Sendable () async -> HardwareReadings = ThermalMenu.readSensors) {
         self.defaults = defaults
         self.read = read
         enabled = defaults.bool(forKey: Self.enabledKey)
         monitoringEnabled = MonitorDemand.isEnabled(in: defaults)
         schedule()
     }
+
+    deinit { polling?.cancel() }
 
     var menuInserted: Bool { enabled && monitoringEnabled }
 

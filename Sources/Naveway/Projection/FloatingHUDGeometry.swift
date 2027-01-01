@@ -1,7 +1,7 @@
 // Adapted from CodexMeter (MIT). See Packaging/CodexMeter-LICENSE.txt.
 import AppKit
 
-enum FloatingHUDEdge: CaseIterable {
+enum FloatingHUDEdge: String, Codable, CaseIterable {
     case left, right, bottom, top
 }
 
@@ -32,7 +32,7 @@ enum FloatingHUDGeometry {
         return distances.min(by: { $0.1 < $1.1 })?.0 ?? .right
     }
 
-    static func snappedOrb(_ proposed: NSRect, on screen: NSRect) -> NSRect {
+    static func snappedOrb(_ proposed: NSRect, on screen: NSRect, edge: FloatingHUDEdge? = nil) -> NSRect {
         var orb = clampedOrb(proposed, on: screen)
         let marginX = min(edgeMargin, max(0, (screen.width - orb.width) / 2))
         let marginY = min(edgeMargin, max(0, (screen.height - orb.height) / 2))
@@ -40,7 +40,7 @@ enum FloatingHUDGeometry {
         let maxX = screen.maxX - marginX - orb.width
         let minY = screen.minY + marginY
         let maxY = screen.maxY - marginY - orb.height
-        let edge = nearestEdge(to: orb, on: screen)
+        let edge = edge ?? nearestEdge(to: orb, on: screen)
         orb.origin.x = min(max(orb.minX, minX), maxX)
         orb.origin.y = min(max(orb.minY, minY), maxY)
         switch edge {

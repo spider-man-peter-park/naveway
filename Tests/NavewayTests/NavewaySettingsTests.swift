@@ -419,6 +419,24 @@ struct NavewaySettingsTests {
         let english = try catalog("en")
         let chinese = try catalog("zh-Hans")
         #expect(Set(english.keys) == Set(chinese.keys))
+        // The Chinese sentence can reorder arguments (for example %2$lld
+        // before %1$@). Compare their types by argument index, not position.
+        func arguments(_ format: String) -> [String] {
+            let matches = format.matches(of: #/%(?:([1-9][0-9]*)\$)?([-+0-9.]*[hljztL]*[@diuoxXfFeEgGaAcsSp%])/#)
+            return matches.filter { $0.2 != "%" }.enumerated().map { offset, match in
+                let index = match.1.flatMap { Int($0) } ?? offset + 1
+                return "\(index):\(match.2)"
+            }.sorted()
+        }
+        for (key, source) in english {
+            let translation = try #require(chinese[key])
+            #expect(!translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "Empty translation for \(key)")
+            if key.contains("%") || source.contains("%") || translation.contains("%") {
+                let original = arguments(key)
+                #expect(arguments(source) == original, "English arguments for \(key)")
+                #expect(arguments(translation) == original, "Chinese arguments for \(key)")
+            }
+        }
         for service in BundledServices.all {
             let brand = try #require(service.title.split(separator: " ").first)
             let label = chinese[service.title] ?? service.title
@@ -439,6 +457,9 @@ struct NavewaySettingsTests {
             "Recognized pin text",
             "Click for details. Right-click or Control-click for commands.",
             "Accessibility access needed",
+            "Naveway can only control selected apps. Check the app you want to use in System Settings → Accessibility.",
+            "Model Reasoning for %@",
+            "Retry %@",
             "Open System Settings…",
             "Focus an editable text field and try again.",
             "Choose a save folder in After Capture.",

@@ -8,6 +8,26 @@ struct TranslationServiceDisplayTests {
     private typealias Display = TranslationServiceDisplay
     private let plugin = "bob.fixture.service"
 
+    @Test func streamingReasoningControlsKeepTheirServiceAndResultLabels() throws {
+        let services = [
+            TranslationComparisonService.Identity(id: "bob.example.first", title: "Same display name"),
+            TranslationComparisonService.Identity(id: "bob.example.second", title: "Same display name")
+        ]
+        let locale = Locale(identifier: "en")
+        let previews = services.map { service in
+            QuickTranslationPreview(payload: .init(text: "**Result**", format: .markdown, reasoning: "Checking"),
+                                    serviceID: service.id, textPointSize: 16,
+                                    serviceName: service.choiceLabel(among: services, locale: locale)).body
+        }
+        #expect(previews.map(\.reasoningServiceID) == services.map(\.id))
+        #expect(previews[0].reasoningAccessibilityLabel != previews[1].reasoningAccessibilityLabel)
+        #expect(previews.allSatisfy { $0.text == "**Result**" && $0.reasoning == "Checking" && $0.format == .markdown })
+        let anonymous = QuickTranslationPreview(payload: .init(text: "", reasoning: "Checking"),
+                                                serviceID: nil, textPointSize: 16).body
+        #expect(anonymous.reasoningAccessibilityLabel == Text("Model Reasoning"))
+        #expect(anonymous.reasoningAccessibilityLabel != previews[0].reasoningAccessibilityLabel)
+    }
+
     @MainActor
     private final class Store {
         var data = Data()

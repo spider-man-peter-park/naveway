@@ -60,7 +60,7 @@ final class AppFootprintTracker: ObservableObject {
     static let shared = AppFootprintTracker()
     private let store: UserDefaults?
     private let isolatedRoot: URL?
-    private let deliver: @MainActor (UNNotificationRequest) async throws -> Void
+    private let delivery: ReviewNotificationDelivery
     var optionalRootPaths: Set<String> { isolatedRoot == nil ? history.optionalRootPaths : [] }
     var roots: [URL] { isolatedRoot.map { [$0] } ?? history.roots }
     private let key = "appMaintenance.history.v1"
@@ -81,15 +81,17 @@ final class AppFootprintTracker: ObservableObject {
         let defaults = UserDefaults.standard
         store = defaults
         isolatedRoot = nil
-        deliver = { try await UNUserNotificationCenter.current().add($0) }
+        delivery = ReviewNotificationDelivery(submit: { try await UNUserNotificationCenter.current().add($0) },
+                                              withdraw: ReviewNotificationDelivery.withdrawSystemRequest)
         history = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(InstallHistory.self, from: $0) } ?? InstallHistory()
         watching = defaults.bool(forKey: watchKey)
     }
 
     // The diagnostic uses one temporary root, in-memory history and a local notification receiver.
-    init(isolatedRoot: URL, deliver: @escaping @MainActor (UNNotificationRequest) async throws -> Void) {
+    init(isolatedRoot: URL, withdraw: @escaping ReviewNotificationDelivery.Withdraw = { _ in },
+         deliver: @escaping ReviewNotificationDelivery.Submit) {
         self.isolatedRoot = isolatedRoot
-        self.deliver = deliver
+        delivery = ReviewNotificationDelivery(submit: deliver, withdraw: withdraw)
         store = nil
         history = InstallHistory()
         watching = false
@@ -117,6 +119,11 @@ final class AppFootprintTracker: ObservableObject {
     }
 
     func setWatching(_ enabled: Bool) {
+        guard watching != enabled else {
+            if enabled { restore() }
+            return
+        }
+        delivery.invalidate()
         watching = enabled
         store?.set(enabled, forKey: watchKey)
         removalCheck = AppRemovalCheck()
@@ -141,7 +148,7 @@ final class AppFootprintTracker: ObservableObject {
                     let filter = LeftoverReviewFilter(Array(missing))
                     notice = .removed(filter)
                     let title = NavewayPreferences.shared.text("Review app leftovers")
-                    try await deliver(AppRemovalNotification.request(filter, title: title))
+                    try await delivery.post(AppRemovalNotification.request(filter, title: title))
                 } else if !scan.incomplete.isEmpty {
                     notice = .failure(scan.firstDeniedPath == nil
                         ? "Some installation folders could not be verified. Cleanup stays unavailable until a complete scan."

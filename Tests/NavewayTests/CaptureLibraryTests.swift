@@ -30,6 +30,26 @@ struct CaptureLibraryTests {
         #expect(try await history.entries().count == 2)
     }
 
+    @MainActor @Test func staleThumbnailCannotPinAnInPlaceEditWithRestoredTime() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let history = CaptureHistory(directory: root)
+        let url = try await history.add(png(dpi: 144))
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        let entry = try #require(try await history.entries().first)
+        _ = try await history.thumbnail(for: entry)
+        let replacement = try png(dpi: 72)
+        try #require(replacement.count == entry.bytes)
+        let file = try FileHandle(forWritingTo: url)
+        try file.write(contentsOf: replacement)
+        try file.close()
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        await #expect(throws: CaptureHistory.Failure.changed) { try await entry.imageForPin(in: history) }
+        await #expect(throws: CaptureHistory.Failure.changed) { try await history.thumbnail(for: entry) }
+        #expect(try await history.read(url) == replacement)
+    }
+
     @MainActor @Test func anOldThumbnailCannotAuthorizePinningAReplacementOrLinkedCapture() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -240,6 +260,53 @@ struct CaptureLibraryTests {
         #expect(board.changeCount == revision && board.string(forType: .string) == "newer")
     }
 
+    @MainActor @Test func postCaptureRecognizeKeepsSameOwnerImageEditsAndAdditionalFormats() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let original = try png(), newer = try png(patterned: true)
+        for addFormat in [false, true] {
+            let clipboard = PostCaptureClipboard(board: board)
+            try clipboard.copyPNG(original)
+            let revision = board.changeCount
+            var displayed = ""
+            let outcome = await PostCaptureActions.run(.init(steps: [.copyOCR])) { _ in
+                try await clipboard.recognizeAndCopy(onRecognized: { displayed = $0 }) {
+                    if addFormat { try #require(board.setString("Additional text", forType: .string)) }
+                    else { try #require(board.setData(newer, forType: .png)) }
+                    try #require(board.changeCount == revision)
+                    return "Still available"
+                }
+            }
+            #expect(displayed == "Still available")
+            #expect(outcome.status == .failed(.copyOCR, "The clipboard changed. Use Copy Text to copy this result."))
+            #expect(board.changeCount == revision && board.data(forType: .png) == (addFormat ? original : newer))
+            if addFormat { #expect(board.string(forType: .string) == "Additional text") }
+        }
+    }
+
+    @MainActor @Test func postCaptureImageStepsDoNotReplaceSameOwnerTextOrJPEGEdits() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let data = try png()
+        let jpeg = NSPasteboard.PasteboardType(UTType.jpeg.identifier)
+        let clipboard = PostCaptureClipboard(board: board)
+        try await clipboard.copyJPEG(data, options: .init())
+        let first = board.changeCount
+        let replacement = try CaptureExport.encode(png(patterned: true), format: .jpeg, resolution: .original)
+        try #require(board.setData(replacement, forType: jpeg) && board.changeCount == first)
+        #expect(throws: (any Error).self) { try clipboard.copyPNG(data) }
+        #expect(board.data(forType: jpeg) == replacement && board.changeCount == first)
+
+        let next = PostCaptureClipboard(board: board)
+        try await next.recognizeAndCopy(onRecognized: { _ in }) { "Copied text" }
+        let second = board.changeCount
+        try #require(board.setString("Updated", forType: .string) && board.changeCount == second)
+        await #expect(throws: CaptureExport.Failure.clipboardChanged) {
+            try await next.copyJPEG(data, options: .init())
+        }
+        #expect(board.changeCount == second && board.string(forType: .string) == "Updated")
+    }
+
     @MainActor @Test func postCaptureCanReplaceItsOwnPNGJPEGAndTextInOrder() async throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
@@ -436,8 +503,8 @@ struct CaptureLibraryTests {
 
     @MainActor @Test func draggingAPreviewAdvertisesAFilePromiseAndOriginalPNG() throws {
         let original = try png(dpi: 288, patterned: true)
-        let provider = CapturePNGDragProvider(png: original, filenameTemplate: "Reviewed Screenshot",
-                                              onFileWritten: { _ in }, onFailure: { _ in })
+        let provider = try #require(CapturePNGDragProvider(png: original, filenameTemplate: "Reviewed Screenshot",
+                                                           onFileWritten: { _ in }, onFailure: { _ in }))
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         try #require(board.writeObjects([provider]))
@@ -454,8 +521,8 @@ struct CaptureLibraryTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
         let original = try png(patterned: true)
-        let provider = CapturePNGDragProvider(png: original, filenameTemplate: "../Invalid",
-                                              onFileWritten: { _ in }, onFailure: { _ in })
+        let provider = try #require(CapturePNGDragProvider(png: original, filenameTemplate: "../Invalid",
+                                                           onFileWritten: { _ in }, onFailure: { _ in }))
         let delegate = try #require(provider.delegate)
         #expect(delegate.filePromiseProvider(provider, fileNameForType: provider.fileType) == "Naveway Screenshot.png")
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
@@ -559,6 +626,34 @@ struct CaptureLibraryTests {
         #expect(throws: CaptureExport.Failure.destinationChanged) { try CaptureExport.Destination(url) }
         #expect(try manager.destinationOfSymbolicLink(atPath: url.path) == regular.path)
         #expect(try Data(contentsOf: regular) == later)
+    }
+
+    @MainActor @Test(arguments: [false, true])
+    func movingASelectedFolderBeforePublicationCannotLeaveAScreenshotOrRecordingBehind(pngExport: Bool) throws {
+        let manager = FileManager.default
+        let root = try exportDirectory()
+        defer { try? manager.removeItem(at: root) }
+        let folder = root.appendingPathComponent("Selected", isDirectory: true)
+        let archived = root.appendingPathComponent("Moved", isDirectory: true)
+        try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+        func moveFolder() throws {
+            try manager.moveItem(at: folder, to: archived)
+            try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+        }
+        if pngExport {
+            let data = try png()
+            #expect(throws: CaptureExport.Failure.destinationChanged) {
+                try CaptureExport.writeNewPNG(data, in: folder, named: "Preview.png") { _ in try moveFolder() }
+            }
+        } else {
+            let selected = try CaptureExport.Destination(folder.appendingPathComponent("Draft.mov"))
+            #expect(throws: CaptureExport.Failure.destinationChanged) {
+                try selected.write(validateSource: moveFolder) { try $0.write(contentsOf: Data("draft".utf8)) }
+            }
+        }
+        for directory in [folder, archived] {
+            #expect(try manager.contentsOfDirectory(atPath: directory.path).isEmpty)
+        }
     }
 
     @MainActor @Test func choosingTheDestinationAgainCanReplaceItsUnchangedFile() async throws {
@@ -739,6 +834,96 @@ struct CaptureLibraryTests {
         #expect(try await history.read(first) == a)
         #expect(try await history.read(next) == b)
         #expect(try await history.entries().count == 2)
+    }
+
+    @Test func anInterruptedPNGDoesNotEvictTheLastCompleteCapture() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let history = CaptureHistory(directory: root, maxEntries: 1)
+        let data = try png(patterned: true)
+        let original = try await history.add(data)
+        let interrupted = data.prefix(data.count / 2)
+        await #expect(throws: CaptureHistory.Failure.invalidImage) { try await history.remember(interrupted) }
+        #expect(try await history.entries().map(\.url) == [original])
+        #expect(try await history.read(original) == data)
+    }
+
+    @MainActor @Test func anInterruptedPNGDoesNotReplaceTheClipboardOrReachAnExportOrReceiver() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        try #require(board.setString("before", forType: .string))
+        let revision = board.changeCount
+        let original = try png(patterned: true)
+        for missing in [1, 12, original.count / 2] {
+            let data = original.dropLast(missing)
+            #expect(!CaptureAutomationPayload.validatePNG(data))
+            #expect(!CaptureExport.copyPNG(data, to: board))
+            #expect(throws: CaptureExport.Failure.unreadable) {
+                try CaptureExport.writeNewPNG(data, in: root, named: "partial-\(missing).png")
+            }
+            for format in CaptureFormat.allCases {
+                #expect(throws: CaptureExport.Failure.unreadable) {
+                    try CaptureExport.encode(data, format: format, resolution: .original)
+                }
+            }
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
+        #expect(board.changeCount == revision && board.string(forType: .string) == "before")
+        let slice = (Data([0]) + original).dropFirst()
+        #expect(CaptureAutomationPayload.validatePNG(slice))
+        #expect(CaptureExport.copyPNG(slice, to: board))
+        #expect(board.data(forType: .png) == original)
+    }
+
+    @MainActor @Test func intactEndsCannotHideMissingOrCorruptPNGChunks() async throws {
+        let bytes = try png(patterned: true)
+        let idat = try #require(bytes.range(of: Data("IDAT".utf8)))
+        var changed = bytes
+        changed[idat.upperBound + 2] ^= 1
+        var shortened = bytes
+        shortened.remove(at: idat.upperBound)
+        var oversized = bytes
+        oversized[idat.lowerBound - 4] = 0xff
+        var earlyEnd = bytes
+        earlyEnd.insert(contentsOf: bytes.suffix(12), at: idat.lowerBound - 4)
+        var repeatedHeader = bytes
+        repeatedHeader.insert(contentsOf: bytes[8..<33], at: 33)
+        let noData = bytes.prefix(33) + bytes.suffix(12)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        try #require(CaptureExport.copyPNG(bytes, to: board))
+        let revision = board.changeCount
+        for broken in [changed, shortened, oversized, earlyEnd, repeatedHeader, noData] {
+            #expect(!CaptureExport.copyPNG(broken, to: board))
+            #expect(!CaptureAutomationPayload.validatePNG(broken))
+            #expect(throws: CaptureHistory.Failure.invalidImage) { try CaptureHistory.imageSource(broken) }
+            #expect(throws: CaptureExport.Failure.unreadable) {
+                try CaptureExport.encode(broken, format: .png, resolution: .original)
+            }
+            await #expect(throws: CaptureExport.Failure.unreadable) {
+                try await ShareableScreenshot(png: broken).renderPNG()
+            }
+            let drag = CapturePNGDragProvider(png: broken, filenameTemplate: "", onFileWritten: { _ in }, onFailure: { _ in })
+            #expect(drag == nil)
+        }
+        #expect(board.changeCount == revision && board.data(forType: .png) == bytes)
+    }
+
+    @Test func emptyPNGDataChunksAreAllowedOnlyInAContinuousImageStream() throws {
+        let bytes = try png(patterned: true)
+        let offset = try #require(bytes.range(of: Data("IDAT".utf8))).lowerBound - 4
+        // Empty IDAT and an ancillary chunk, both with valid checksums.
+        let empty = Data([0, 0, 0, 0, 73, 68, 65, 84, 0x35, 0xaf, 0x06, 0x1e])
+        let extra = Data([0, 0, 0, 0, 122, 90, 90, 122, 0xb4, 0x69, 0x19, 0x7e])
+        let before = bytes.prefix(offset), after = bytes.suffix(from: offset)
+        let valid = before + extra + empty + after
+        #expect(CaptureExport.hasValidPNGChunks(valid))
+        #expect(CaptureExport.hasValidPNGChunks((Data([0]) + valid).dropFirst()))
+        #expect(!CaptureExport.hasValidPNGChunks(before + empty + extra + after))
+        #expect(!CaptureExport.hasValidPNGChunks(before + empty + bytes.suffix(12)))
     }
 
     @Test func pausingAtTheByteLimitLeavesExistingPNGsIntact() async throws {

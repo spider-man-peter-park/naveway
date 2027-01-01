@@ -10,6 +10,7 @@ struct LibraryPhoto: Equatable, Identifiable, Sendable {
 }
 
 struct LibraryMatchGroup: Identifiable, Sendable {
+    fileprivate let scanID: UUID
     let id: Int64
     let keeper: LibraryPhoto
     let count: Int
@@ -32,6 +33,7 @@ enum PhotoReviewError: LocalizedError {
 // Only signatures and PhotoKit identifiers enter the index; image pixels stay in memory.
 final class PhotoLibraryIndex {
     private let db: OpaquePointer
+    private let scanID = UUID()
     private static let bands = (0..<6).map { "b\($0)" }
     init() throws {
         var connection: OpaquePointer?
@@ -136,13 +138,19 @@ final class PhotoLibraryIndex {
         try statement("SELECT g.id,n,p.id,modified,created,w,h FROM g JOIN p ON p.id=g.keeper WHERE n>1 AND g.id>? ORDER BY g.id LIMIT ?") { s in
             sqlite3_bind_int64(s, 1, cursor); sqlite3_bind_int(s, 2, Int32(clamping: min(100,max(0,limit))))
             var result: [LibraryMatchGroup] = []
-            while try advance(s) { result.append(.init(id: sqlite3_column_int64(s,0), keeper: photo(s,at:2), count: Int(sqlite3_column_int64(s,1)))) }
+            while try advance(s) {
+                result.append(.init(scanID: scanID, id: sqlite3_column_int64(s, 0),
+                                    keeper: photo(s, at: 2), count: Int(sqlite3_column_int64(s, 1))))
+            }
             return result
         }
     }
 
     func members(_ group: LibraryMatchGroup, after cursor: String = "", limit: Int = 30) throws -> [LibraryPhoto] {
-        try statement("SELECT id,modified,created,w,h FROM p WHERE groupID=? AND id!=? AND id>? ORDER BY id LIMIT ?") { s in
+        // Group row numbers start over for each temporary database, including
+        // after the user changes which photos Naveway is allowed to see.
+        guard group.scanID == scanID else { throw PhotoReviewError.changed }
+        return try statement("SELECT id,modified,created,w,h FROM p WHERE groupID=? AND id!=? AND id>? ORDER BY id LIMIT ?") { s in
             sqlite3_bind_int64(s, 1, group.id); bind(group.keeper.id,s,2); bind(cursor,s,3); sqlite3_bind_int(s, 4, Int32(clamping:min(100,max(0,limit))))
             var result: [LibraryPhoto] = []
             while try advance(s) { result.append(photo(s,at:0)) }

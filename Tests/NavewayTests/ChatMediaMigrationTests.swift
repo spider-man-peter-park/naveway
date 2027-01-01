@@ -40,6 +40,11 @@ struct ChatMediaMigrationTests {
         #expect(ChatMediaFolderAge.all.includes(nil, asOf: now))
         #expect(!ChatMediaFolderAge.old.includes(nil, asOf: now))
         #expect(!ChatMediaFolderAge.recent.includes(nil, asOf: now))
+        let future = now.addingTimeInterval(0.25)
+        #expect(ChatMediaFolderAge.all.includes(future, asOf: now))
+        #expect(!ChatMediaFolderAge.recent.includes(future, asOf: now))
+        #expect(!ChatMediaFolderAge.old.includes(future, asOf: now))
+        #expect(ChatMediaFolderAge.recent.includes(now, asOf: now))
         #expect(ChatMediaFolderAge.recent.includes(cutoff, asOf: now))
         #expect(!ChatMediaFolderAge.old.includes(cutoff, asOf: now))
         #expect(ChatMediaFolderAge.old.includes(cutoff.addingTimeInterval(-1), asOf: now))
@@ -77,6 +82,58 @@ struct ChatMediaMigrationTests {
         #expect(newer.selectableIDs(verified: true, receipts: receipts, removed: []).isEmpty)
         #expect(newer.selectableIDs(verified: false, receipts: receipts, removed: []) == [recent])
         #expect(!FileManager.default.fileExists(atPath: f.destination.appendingPathComponent(recent).path))
+    }
+
+    @Test func originalReviewPresentsOnlyTheCurrentVerifiedSelectionAndNeverAnEmptyList() throws {
+        let f = try Folders()
+        defer { f.clean() }
+        for name in ["a.png", "b.png", "c.png"] { try f.put(name) }
+        let plan = try f.plan()
+        let selected = Set(plan.files.map(\.id))
+        var receipts: [String: MediaCopyReceipt] = [:]
+        func review(_ selection: Set<String>, removed: Set<String> = []) -> MediaOriginalsReview? {
+            MediaOriginalsReview(plan: plan, selection: selection, receipts: receipts, removed: removed)
+        }
+        #expect(review(selected) == nil)
+        for file in plan.files where file.id != "c.png" {
+            receipts[file.id] = try ChatMediaMigration.copy(file, in: plan)
+        }
+        #expect(review([]) == nil)
+        #expect(review(["c.png"]) == nil)
+        #expect(review(selected, removed: ["a.png", "b.png"]) == nil)
+        let both = try #require(review(selected))
+        #expect(both.files.map(\.id) == ["a.png", "b.png"])
+        #expect(both.matches(plan, selection: selected, receipts: receipts, removed: []))
+        #expect(!both.matches(plan, selection: ["a.png"], receipts: receipts, removed: []))
+        #expect(!both.matches(plan, selection: selected, receipts: receipts, removed: ["b.png"]))
+        let one = try #require(review(["b.png"]))
+        #expect(one.files.map(\.id) == ["b.png"])
+        #expect(one.id != both.id)
+        #expect(review(["b.png"])?.id != one.id)
+        #expect(!one.matches(plan, selection: selected, receipts: receipts, removed: []))
+        #expect(!one.matches(nil, selection: ["b.png"], receipts: receipts, removed: []))
+    }
+
+    @Test func originalReviewRequiresTheSamePreviewAndVerifiedCopyAfterReopening() throws {
+        let f = try Folders()
+        defer { f.clean() }
+        let source = try f.put("chat.jpg")
+        let plan = try f.plan()
+        let file = try #require(plan.files.first)
+        let selected: Set = [file.id]
+        let receipts = [file.id: try ChatMediaMigration.copy(file, in: plan)]
+        let review = try #require(MediaOriginalsReview(plan: plan, selection: selected, receipts: receipts, removed: []))
+        let refreshed = try f.plan()
+        #expect(!review.matches(refreshed, selection: selected, receipts: receipts, removed: []))
+        #expect(!review.matches(plan, selection: selected, receipts: [:], removed: []))
+        let copy = f.destination.appendingPathComponent(file.id)
+        try FileManager.default.moveItem(at: copy, to: f.root.appendingPathComponent("previous"))
+        try FileManager.default.copyItem(at: source, to: copy)
+        let replacement = [file.id: try ChatMediaMigration.verifyExistingCopy(file, in: plan)]
+        #expect(!review.matches(plan, selection: selected, receipts: replacement, removed: []))
+        let current = try #require(MediaOriginalsReview(plan: refreshed, selection: selected, receipts: replacement, removed: []))
+        #expect(current.matches(refreshed, selection: selected, receipts: replacement, removed: []))
+        #expect(try Data(contentsOf: source) == Data(contentsOf: copy))
     }
 
     @Test func ageGroupingHonorsEachLayoutAndDirectAttachmentsWithoutOpeningNeighboringChats() throws {
@@ -295,6 +352,29 @@ struct ChatMediaMigrationTests {
         #expect(try Data(contentsOf: original) == Data(contentsOf: lower))
     }
 
+    @Test func aHardLinkedSourceStillRequiresTheReviewedSpellingBeforeMigration() throws {
+        let f = try Folders()
+        defer { f.clean() }
+        let fm = FileManager.default
+        let original = try f.put("Album/Photo.png")
+        let otherName = f.root.appendingPathComponent("Other.png")
+        try fm.linkItem(at: original, to: otherName)
+        let plan = try f.plan()
+        let row = try #require(plan.files.first)
+        let receipt = try ChatMediaMigration.copy(row, in: plan)
+        _ = try ChatMediaMigration.verifyExistingCopy(row, in: plan)
+        let renamed = f.source.appendingPathComponent("Album/photo.png")
+        try fm.moveItem(at: original, to: renamed)
+        #expect(throws: (any Error).self) { try ChatMediaMigration.verifyExistingCopy(row, in: plan) }
+        #expect(throws: (any Error).self) {
+            try ChatMediaMigration.trashVerifiedOriginal(row, receipt: receipt, in: plan, trash: { _ in
+                Issue.record("A renamed source must be reviewed again.")
+                return nil
+            })
+        }
+        #expect(try Data(contentsOf: renamed) == Data(contentsOf: otherName))
+    }
+
     @Test func linkingAnAlreadyVerifiedCopyRequiresAnIndependentCopyAgain() throws {
         let f = try Folders()
         defer { f.clean() }
@@ -363,6 +443,34 @@ struct ChatMediaMigrationTests {
         }
         #expect(try Data(contentsOf: copy) == Data("edited".utf8))
         #expect(try Data(contentsOf: original) == Data("before".utf8))
+    }
+
+    @Test func systemFolderAliasesAreConsistentFromPreviewThroughVerification() throws {
+        let fm = FileManager.default
+        let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true).appendingPathComponent(UUID().uuidString)
+        let short = URL(fileURLWithPath: "/tmp", isDirectory: true).appendingPathComponent(root.lastPathComponent)
+        defer { try? fm.removeItem(at: root) }
+        for name in ["from", "to"] {
+            try fm.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: true)
+        }
+        let from = short.appendingPathComponent("from")
+        let to = short.appendingPathComponent("to")
+        let photo = root.appendingPathComponent("from/test.png")
+        try Data("sample".utf8).write(to: photo)
+        let plan = try ChatMediaMigration.preview(source: from, destination: to)
+        let file = try #require(plan.files.first)
+        let copy = try ChatMediaMigration.copy(file, in: plan)
+        let reopened = try ChatMediaMigration.preview(source: root.appendingPathComponent("from"), destination: to)
+        #expect(try ChatMediaMigration.verifyExistingCopy(file, in: reopened).content == copy.content)
+        #expect(try Data(contentsOf: root.appendingPathComponent("to/test.png")) == Data(contentsOf: photo))
+        #expect(throws: MediaMigrationError.self) {
+            try ChatMediaMigration.preview(source: from, destination: root.appendingPathComponent("from"))
+        }
+        let link = root.appendingPathComponent("link")
+        try fm.createSymbolicLink(at: link, withDestinationURL: to)
+        #expect(throws: (any Error).self) {
+            try ChatMediaMigration.preview(source: from, destination: short.appendingPathComponent("link"))
+        }
     }
 
     @Test func refusesEqualNestedAndSymbolicRootFolders() throws {

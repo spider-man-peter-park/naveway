@@ -63,7 +63,8 @@ struct BobPluginsWorkspace: View {
                     if !message.isEmpty { Text(BobServiceMessage(message).label).foregroundStyle(.secondary).textSelection(.enabled) }
                     if let service = services.first(where: { $0.id == selection }) {
                         BobServiceView(service: service, didSave: { await reload() }, remove: { remove = service })
-                            .id(service.id + ":" + service.package.info.version + ":" + String(backupRevision))
+                            .id(service.installation)
+                            .id(backupRevision)
                     } else if !loading && scope == .ocr {
                         ContentUnavailableView("OCR Services", systemImage: "text.viewfinder",
                                                description: Text("Apple Vision is built in. Choose a service or add one for external recognition."))
@@ -101,7 +102,7 @@ struct BobPluginsWorkspace: View {
         .confirmationDialog("Remove plugin?", isPresented: Binding(get: { remove != nil }, set: { if !$0 { remove = nil } }), presenting: remove) { service in
             Button("Remove", role: .destructive) {
                 Task {
-                    do { try await BobPluginStore.shared.remove(id: service.id); await reload() }
+                    do { try await BobPluginStore.shared.remove(id: service.id, expected: service.installation); await reload() }
                     catch { message = error.localizedDescription }
                 }
             }
@@ -453,7 +454,7 @@ private struct BobServiceView: View {
                    let port = localModel.port(in: options), port == localModel.port(in: service.options),
                    options["key"] == savedOptions["key"] {
                     BobLocalModelPicker(value: Binding(get: { options["model"] ?? "" }, set: { options["model"] = $0 })) {
-                        let job = try await BobPluginStore.shared.runnable(id: service.id, kind: .translate, version: service.package.info.version)
+                        let job = try await BobPluginStore.shared.runnable(id: service.id, kind: .translate, expected: service.installation)
                         return try await BobLocalModelList.load(job, expected: BobLocalModelAccess(server: localModel, port: port))
                     }
                     .id("\(service.id)-\(port)")
@@ -487,7 +488,7 @@ private struct BobServiceView: View {
                         do {
                             try await BobPluginStore.shared.configure(id: service.id, version: service.package.info.version, enabled: enabled,
                                                                       options: options, hosts: hosts.components(separatedBy: ","),
-                                                                      rememberSecrets: rememberSecrets)
+                                                                      rememberSecrets: rememberSecrets, expected: service.installation)
                             await didSave()
                             savedOptions = options
                             validation = nil
@@ -503,7 +504,8 @@ private struct BobServiceView: View {
                     task=Task {
                         defer { task=nil }
                         do {
-                            let job=try await BobPluginStore.shared.validationJob(id:service.id,version:service.package.info.version)
+                            let job = try await BobPluginStore.shared.validationJob(id: service.id, version: service.package.info.version,
+                                                                                    expected: service.installation)
                             let reply=try await BobPluginRunner.invoke(job,timeout:30)
                             try Task.checkCancellation()
                             validation=reply.validation
@@ -541,7 +543,8 @@ private struct BobServiceView: View {
             options = service.options
             rememberSecrets = service.credentialsAccount != nil
             do {
-                let privateOptions = try await BobPluginStore.shared.credentials(id: service.id, version: service.package.info.version)
+                let privateOptions = try await BobPluginStore.shared.credentials(id: service.id, version: service.package.info.version,
+                                                                                expected: service.installation)
                 options.merge(privateOptions) { _, current in current }
                 savedOptions = options
                 credentialsLoaded = true
@@ -639,7 +642,8 @@ private struct BobServiceView: View {
         task = Task {
             defer { task = nil }
             do {
-                var job = try await BobPluginStore.shared.runnable(id: service.id, kind: service.package.info.category, version: service.package.info.version)
+                var job = try await BobPluginStore.shared.runnable(id: service.id, kind: service.package.info.category,
+                                                                   expected: service.installation)
                 if job.service.package.info.category == .translate { markdownSource = BobMarkdownSource(job.service) }
                 job.sessionOptions.merge(typedSecrets) { _, typed in typed }
                 job.text = input

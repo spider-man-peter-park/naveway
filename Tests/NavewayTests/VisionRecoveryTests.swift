@@ -1,12 +1,45 @@
 import Foundation
 import Testing
 import Vision
+import VisionKit
 import os
 @testable import Naveway
 
 struct VisionRecoveryTests {
     private typealias Execution = VisionRequestExecution
     private typealias OCR = ImageTextRecognition
+
+    @Test func regionalOCRChoicesStayAvailableWhenTheSystemHasTheSameScript() throws {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        let primary = try request.supportedRecognitionLanguages()
+        let recovery = ImageAnalyzer.isSupported ? ImageAnalyzer.supportedTextRecognitionLanguages : []
+        let choices = ScreenshotTranslationOCR.languages(for: "")
+        for (region, equivalent) in [("zh-HK", "zh-Hant"), ("en-GB", "en-US"), ("es-MX", "es-ES"), ("pt-PT", "pt-BR")] {
+            let language = try #require(TranslationLanguage(rawValue: region))
+            if primary.contains(equivalent) { #expect(choices.contains(language)) }
+            if recovery.contains(equivalent) { #expect(ImageRecognitionWorker.canRecoverText(language: language)) }
+        }
+    }
+
+    @Test func bothOCREnginesPreferExactThenEquivalentLocalesAndNeverChangeScripts() throws {
+        for (code, supported, expected) in [
+            ("en-GB", ["en-US", "en-GB"], "en-GB"),
+            ("en", ["en-GB", "en-US"], "en-US"),
+            ("en-GB", ["fr-FR", "en_US"], "en_US"),
+            ("es-MX", ["es-ES"], "es-ES"),
+            ("zh-HK", ["zh-Hans", "zh-Hant"], "zh-Hant"),
+            ("zh-HK", ["zh-Hant", "zh-HK"], "zh-HK"),
+            ("yue", ["yue-Hans", "yue-Hant"], "yue-Hant"),
+            ("zh-HK", ["yue-Hant", "zh-Hans"], nil),
+            ("zh-Hans", ["zh-Hant", "zh-TW"], nil),
+            ("sr-Latn", ["sr-Cyrl"], nil),
+            ("ja", [], nil)
+        ] as [(String, [String], String?)] {
+            let language = try #require(TranslationLanguage(rawValue: code))
+            #expect(OCR.recognitionLocale(for: language, in: supported) == expected)
+        }
+    }
 
     private final class Pending: Sendable {
         private let gate = DispatchSemaphore(value: 0)
@@ -320,6 +353,46 @@ struct VisionRecoveryTests {
         }
         #expect(OCR.recoveredText(nil, transcript: text, layout: .lines) == text)
         #expect(OCR.recoveredText(nil, transcript: nil, layout: .lines) == nil)
+    }
+
+    @Test func imageTranslationTreatsOnlyFullyPositionedRowsAsComplete() throws {
+        let text = "Open\n文件 😀"
+        let rows = ["Open", "文件 😀"].enumerated().map { index, word in
+            OCR.PositionedText.Fragment(range: (text as NSString).range(of: word),
+                bounds: CGRect(x: 0.1, y: 0.2 + 0.3 * Double(index), width: 0.7, height: 0.1))
+        }
+        let placed = OCR.PositionedText(text: text, fragments: rows)
+        let complete = try ImageTranslationRecognition(positioned: placed, transcript: "Open 文件😀")
+        #expect(!complete.hasUnpositionedText)
+        #expect(complete.regions.map(\.source) == ["Open", "文件 😀"])
+        #expect(complete.regions[0].bounds.minY > complete.regions[1].bounds.minY)
+        let missingArea = try ImageTranslationRecognition(positioned: placed, transcript: "Open 文件 😀 Close")
+        #expect(missingArea.hasUnpositionedText && missingArea.regions == complete.regions)
+        let missingRow = OCR.PositionedText(text: text, fragments: [rows[0]])
+        let partial = try ImageTranslationRecognition(positioned: missingRow, transcript: text)
+        #expect(partial.hasUnpositionedText && partial.regions.map(\.source) == ["Open"])
+        #expect(throws: ImageTranslationError.noText) {
+            try ImageTranslationRecognition(positioned: .init(text: text, fragments: []), transcript: text)
+        }
+    }
+
+    @Test func partialImageTranslationWaitsForVisionAndSurvivesItsFailure() async throws {
+        let row = OCR.PositionedText.Fragment(range: NSRange(location: 0, length: 4),
+                                             bounds: CGRect(x: 0, y: 0, width: 1, height: 0.1))
+        let text = OCR.PositionedText(text: "Open", fragments: [row])
+        for shouldFail in [false, true] {
+            let operation = VisionRequestOperation(work: {
+                if shouldFail { throw visionError(.operationFailed) }
+            }, cancel: {})
+            let outcome = try await Execution.recognize(operation, preferRecovery: true, timeout: .seconds(2),
+                                                         isComplete: { !$0.hasUnpositionedText }) {
+                try ImageTranslationRecognition(positioned: text, transcript: "Open file")
+            }
+            switch outcome {
+            case .vision(let saved): #expect(!shouldFail && saved?.hasUnpositionedText == true)
+            case .recovered(let saved): #expect(shouldFail && saved.hasUnpositionedText)
+            }
+        }
     }
 
     @Test func onlyTouchingAlignedOverlayRowsCanCompensateForExtraLinePadding() {

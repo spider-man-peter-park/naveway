@@ -261,6 +261,7 @@ struct DeepLRequest: Encodable {
 
     static func translateBatch(_ texts: [String], for context: TranslationContext) async throws -> [String] {
         guard context.provider != .apple else { throw TranslationProviderError.unsupportedProvider }
+        try Task.checkCancellation()
         let key = try TranslationKeychain.read(for: context.provider)
         let batches = try batchRequests(texts, for: context, key: key, model: .selected(for: context.provider))
         var translations: [String] = []
@@ -275,9 +276,12 @@ struct DeepLRequest: Encodable {
 
     static func translate(_ context: TranslationContext) async throws -> TranslationComparisonPayload {
         guard context.provider != .apple else { throw TranslationProviderError.unsupportedProvider }
+        try Task.checkCancellation()
         let key = try TranslationKeychain.read(for: context.provider)
         let request = try request(for: context, key: key, model: .selected(for: context.provider))
+        try Task.checkCancellation()
         let data = try await response(to: request)
+        try Task.checkCancellation()
         let decoded = try JSONDecoder().decode(Response.self, from: data)
         guard let result = decoded.translations.first, !result.text.isEmpty else {
             throw TranslationProviderError.emptyResponse

@@ -137,6 +137,28 @@ struct MonitorDemandTests {
         #expect(model.snapshot == nil && !model.menuTitle(.cpu).contains("45%"))
     }
 
+    @MainActor @Test func pausingHardwareReplacesEveryStatusDescriptionInsteadOfReportingTheLastSample() throws {
+        let domain = "NavewayTests.PausedMenu." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let model = MonitorModel(defaults: defaults, deviceActivity: DeviceActivityObserver(defaults: defaults, discover: { [] }),
+                                 thermalMenu: ThermalMenu(defaults: defaults, read: { HardwareReadings() }), clearPendingCPUAlert: {})
+        model.accept(SystemMetricsSnapshot(sampledAt: .now, cpuUsagePercent: 78, gpuUsagePercent: 65), screenLocked: false)
+        #expect(model.menuTitle(.cpu).contains("78%"))
+        model.paused = true
+        // The floating monitor keeps its last reading, but the status item and its tooltip must agree.
+        #expect(model.snapshot?.cpuUsagePercent == 78)
+        let preferences = NavewayPreferences.shared
+        for readout in MonitorReadout.allCases {
+            let paused = String(format: preferences.text("%@ paused"), locale: preferences.locale, preferences.text(readout.rawValue))
+            #expect(model.menuTitle(readout) == paused)
+            #expect(model.menuItem(readout, language: .english) == nil)
+        }
+        model.paused = false
+        model.accept(SystemMetricsSnapshot(sampledAt: .now, cpuUsagePercent: 21), screenLocked: false)
+        #expect(model.menuTitle(.cpu).contains("21%"))
+    }
+
     @MainActor @Test func hidingOneMenuItemPreservesTheOtherIndicatorsAndTheirRefreshSettings() throws {
         let domain = "NavewayTests.IndicatorCommands." + UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))
@@ -510,6 +532,56 @@ struct MonitorDemandTests {
         demand.enabled = true
         #expect(demand.samples && demand.samplesDisk && demand.samplesApplicationMemory)
         #expect(demand.detailDemand == .all)
+    }
+
+    @MainActor @Test func devicePollingDoesNotKeepItsOwnerAliveBetweenSamples() async throws {
+        let name = "naveway.monitor-release." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        var observer: DeviceActivityObserver? = DeviceActivityObserver(defaults: defaults, discover: { [] })
+        let released = { [weak observer] in observer == nil }
+        observer?.setVisible(true)
+        for _ in 0..<100 {
+            if observer?.sampled == true { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(observer?.sampled == true)
+        observer = nil
+        #expect(released())
+    }
+
+    @MainActor @Test func releasingDeviceAndTemperatureObserversCancelsPendingReads() async throws {
+        let name = "naveway.monitor-cancel." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let samples = OSAllocatedUnfairLock(initialState: (started: 0, cancelled: 0))
+        @Sendable func suspendedRead() async {
+            samples.withLock { $0.started += 1 }
+            do { try await Task.sleep(for: .seconds(5)) }
+            catch { if Task.isCancelled { samples.withLock { $0.cancelled += 1 } } }
+        }
+        var observer: DeviceActivityObserver? = DeviceActivityObserver(defaults: defaults, discover: {
+            await suspendedRead()
+            return []
+        })
+        var thermal: ThermalMenu? = ThermalMenu(defaults: defaults, read: {
+            await suspendedRead()
+            return HardwareReadings()
+        })
+        observer?.setVisible(true)
+        thermal?.showSheet(true)
+        for _ in 0..<100 {
+            if samples.withLock({ $0.started }) == 2 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(samples.withLock { $0.started } == 2)
+        observer = nil
+        thermal = nil
+        for _ in 0..<100 {
+            if samples.withLock({ $0.cancelled }) == 2 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(samples.withLock { $0.cancelled } == 2)
     }
 
     @MainActor @Test func stopAndResumePreservePreferencesAndDiscardInFlightDeviceAndThermalSamples() async throws {

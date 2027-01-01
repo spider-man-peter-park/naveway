@@ -296,7 +296,7 @@ struct ClassifiedJunkView: View {
                                 VStack(alignment: .leading) {
                                     Text(verbatim: file.item.url.lastPathComponent)
                                         .lineLimit(1).truncationMode(.middle)
-                                    let modified = Date(timeIntervalSince1970: Double(file.item.modifiedSeconds))
+                                    let modified = Date(timeIntervalSince1970: file.item.modifiedTime)
                                     Text("Last modified \(modified.formatted(.dateTime.year().month().day().locale(locale)))")
                                         .font(.caption).foregroundStyle(.secondary)
                                     Text(verbatim: file.item.url.path)

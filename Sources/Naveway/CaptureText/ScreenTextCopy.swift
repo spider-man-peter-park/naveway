@@ -28,6 +28,9 @@ final class ScreenTextCopy: ObservableObject {
     }
 
     func resetCollection() {
+        // A settings restore can run while the old collection is being
+        // extended. Do not turn that pending append into a replacement.
+        if recognition?.accumulating == true { cancel() }
         lastCopy = nil
     }
 
@@ -83,10 +86,11 @@ final class ScreenTextCopy: ObservableObject {
         var result = text
         if let previous {
             guard let prior = collectedText(previous, on: clipboard) else {
-                resetCollection()
+                lastCopy = nil
                 throw Failure.changed
             }
-            let separator = prior.hasSuffix("\n") || text.hasPrefix("\n") ? "" : "\n"
+            // A barcode payload may already end in a line break, including a vCard's CRLF.
+            let separator = prior.last?.isNewline == true || text.first?.isNewline == true ? "" : "\n"
             guard prior.utf8.count + separator.utf8.count + text.utf8.count <= Self.collectionByteLimit else {
                 throw Failure.tooLarge
             }
@@ -94,6 +98,7 @@ final class ScreenTextCopy: ObservableObject {
         }
         if accumulate && result.utf8.count > Self.collectionByteLimit { throw Failure.tooLarge }
         let digest = accumulate ? SHA256.hash(data: Data(result.utf8)) : nil
+        try Task.checkCancellation()
         guard revision == clipboard.changeCount else { throw Failure.changed }
         try Self.write(result, to: clipboard)
         lastCopy = digest.map { Collection(name: clipboard.name, revision: clipboard.changeCount,
@@ -102,6 +107,7 @@ final class ScreenTextCopy: ObservableObject {
 
     private struct Recognition {
         let id: UUID
+        let accumulating: Bool
         let work: Task<Void, Never>
         let reply: CheckedContinuation<ImageTextRecognition.Output, Error>
     }
@@ -126,27 +132,35 @@ final class ScreenTextCopy: ObservableObject {
               expectedChangeCount: Int? = nil, allowsProgress: Bool = true) async throws -> ImageTextRecognition.Output {
         let revision = expectedChangeCount ?? clipboard.changeCount
         guard revision == clipboard.changeCount else { throw Failure.changed }
+        try Task.checkCancellation()
+        guard recognition == nil else { throw CaptureAutomationSession.Failure.busy }
         let accumulating = defaults.bool(forKey: Self.accumulateKey)
         let id = UUID()
+        let work = Task { @MainActor [weak self, recognize] in
+            do {
+                try Task.checkCancellation()
+                let output = try await recognize(image)
+                try Task.checkCancellation()
+                guard let self, recognition?.id == id else { return }
+                if accumulating && !defaults.bool(forKey: Self.accumulateKey) {
+                    lastCopy = nil
+                    throw CancellationError()
+                }
+                try publish(output.combined, to: clipboard, revision: revision, accumulate: accumulating)
+                finish(id, with: .success(output))
+            } catch {
+                self?.finish(id, with: .failure(Task.isCancelled ? CancellationError() : error))
+            }
+        }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { reply in
-                guard !Task.isCancelled else { reply.resume(throwing: CancellationError()); return }
-                guard recognition == nil else { reply.resume(throwing: CaptureAutomationSession.Failure.busy); return }
-                let work = Task { [weak self, recognize] in
-                    do {
-                        try Task.checkCancellation()
-                        let output = try await recognize(image)
-                        guard let self, recognition?.id == id, !Task.isCancelled else { return }
-                        try publish(output.combined, to: clipboard, revision: revision,
-                                    accumulate: accumulating && defaults.bool(forKey: Self.accumulateKey))
-                        finish(id, with: .success(output))
-                    } catch { self?.finish(id, with: .failure(error)) }
-                }
-                recognition = Recognition(id: id, work: work, reply: reply)
+                recognition = Recognition(id: id, accumulating: accumulating, work: work, reply: reply)
                 let showsProgress = defaults.object(forKey: Self.showsProgressKey) as? Bool ?? Self.showsProgressByDefault
                 if allowsProgress && showsProgress { progress.present { [weak self] in self?.cancel(id) } }
             }
         } onCancel: {
+            // Signal the recognizer immediately, even if its result is already running on the main actor.
+            work.cancel()
             Task { @MainActor in self.cancel(id) }
         }
     }

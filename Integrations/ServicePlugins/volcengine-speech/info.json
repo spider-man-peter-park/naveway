@@ -1,6 +1,6 @@
 {
   "identifier": "io.github.naveway.volcengine.speech",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "name": "Volcengine Speech",
   "category": "tts",
   "author": "Naveway contributors",

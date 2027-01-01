@@ -60,6 +60,55 @@ struct CPUThresholdTests {
         #expect(!model.cpuNotificationFailed && model.alert != nil)
     }
 
+    @MainActor @Test func writingTheSameLimitDoesNotRearmOrWithdrawAnActiveWarning() throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        let model = try fixture.makeModel()
+        model.accept(SystemMetricsSnapshot(sampledAt: .now, cpuUsagePercent: 89), screenLocked: false)
+        let message = try #require(model.alert)
+        let finish = try #require(fixture.completions.first)
+        model.cpuLimit = 85
+        #expect(model.alert == message && fixture.cleared == 0)
+        finish(false)
+        #expect(model.cpuNotificationFailed)
+        model.accept(SystemMetricsSnapshot(sampledAt: .now, cpuUsagePercent: 96), screenLocked: true)
+        #expect(fixture.requests.count == 1)
+        #expect(model.alert == message && model.cpuNotificationFailed)
+    }
+
+    @MainActor @Test func historyReplacesEqualTimestampsAndRestartsAfterAClockRewind() throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        let model = try fixture.makeModel()
+        let start = Date(timeIntervalSinceReferenceDate: 10_000)
+        func sample(_ second: Double, _ cpu: Double?) {
+            model.accept(SystemMetricsSnapshot(sampledAt: start.addingTimeInterval(second), cpuUsagePercent: cpu),
+                         screenLocked: true)
+        }
+        for offset in 0...60 {
+            sample(Double(offset * 2), 80)
+            sample(Double(offset * 2), Double(offset))
+        }
+        #expect(model.history.count == 61)
+        #expect(Set(model.history.map(\.id)).count == 61)
+        #expect(model.history.first?.date == start)
+        #expect(model.history.compactMap(\.cpu) == (0...60).map(Double.init))
+        sample(120, nil)
+        let chart = MonitorHistorySeries(readout: .cpu, history: model.history, end: start.addingTimeInterval(120))
+        #expect(chart.segments.first?.readings.count == 60)
+        #expect(chart.segments.last?.readings.last?.offset == -2)
+        sample(.infinity, 95)
+        #expect(fixture.requests.isEmpty && model.history.last?.cpu == nil)
+        sample(1, 78)
+        #expect(model.history.compactMap(\.cpu) == [78])
+        model.paused = true
+        sample(3, 83)
+        #expect(model.history.compactMap(\.cpu) == [78])
+        model.monitoringEnabled = false
+        sample(5, 96)
+        #expect(model.snapshot == nil && model.history.isEmpty)
+    }
+
     @MainActor @Test func thresholdEditsAndTurningOffWhilePausedDiscardOldNotificationCallbacks() throws {
         let fixture = Fixture()
         defer { fixture.cleanUp() }
@@ -96,6 +145,24 @@ struct CPUThresholdTests {
         model.accept(high, screenLocked: false)
         #expect(model.cpuAlerts && !model.cpuNotificationFailed && model.alert == nil)
         #expect(fixture.requests.count == 1)
+    }
+
+    @Test func invalidCPUReadingsCannotTriggerOrRearmAnAlert() {
+        var threshold = CPUThreshold()
+        func alerts(_ value: Double?) -> Bool { threshold.update(value, limit: 85) }
+        let invalid: [Double?] = [nil, .nan, .infinity, -.infinity, -1, 101]
+        for value in invalid {
+            #expect(!alerts(value))
+            #expect(!threshold.exceeded)
+        }
+        #expect(alerts(100))
+        for value in invalid {
+            #expect(!alerts(value))
+            #expect(threshold.exceeded)
+        }
+        #expect(!alerts(96))
+        #expect(!alerts(0))
+        #expect(alerts(85))
     }
 
     @Test func alertsOnceUntilUsageDropsBelowHysteresis() {

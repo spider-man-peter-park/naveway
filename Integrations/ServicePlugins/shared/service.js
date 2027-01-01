@@ -73,13 +73,23 @@ function pixelPolygon(vertices, width, height) {
 function sseMessages(onMessage) {
   let buffer = "";
   let data = [];
+  let first = true;
+  let afterCR = false;
   return chunk => {
-    buffer += chunk.text;
-    let newline;
-    while ((newline = buffer.indexOf("\n")) !== -1) {
-      const line = buffer.slice(0, newline).replace(/\r$/, "");
-      buffer = buffer.slice(newline + 1);
-      if (line.startsWith("data:")) {
+    let text = chunk.text;
+    if (!text) return;
+    // SSE permits a single initial BOM and LF, CR or CRLF boundaries, even across network reads.
+    if (first && text.startsWith("\uFEFF")) text = text.slice(1);
+    first = false;
+    if (afterCR && text.startsWith("\n")) text = text.slice(1);
+    afterCR = text.endsWith("\r");
+    const lines = text.split(/\r\n|\r|\n/);
+    lines[0] = buffer + lines[0];
+    buffer = lines.pop();
+    for (const line of lines) {
+      if (line === "data") {
+        data.push("");
+      } else if (line.startsWith("data:")) {
         data.push(line.slice(5).replace(/^ /, ""));
       } else if (line === "" && data.length) {
         const message = data.join("\n");

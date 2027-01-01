@@ -1,6 +1,30 @@
 import Foundation
 import SwiftUI
 
+// Only Translate Clipboard reads existing text. Other translation sources must
+// not inspect the pasteboard just to enable automatic copying.
+struct ClipboardTranslationInput {
+    let text: String
+    private let name: NSPasteboard.Name
+    private let revision: Int
+    private let formats: Set<NSPasteboard.PasteboardType>
+
+    @MainActor init?(from board: NSPasteboard) {
+        name = board.name
+        revision = board.changeCount
+        guard let text = board.string(forType: .string) else { return nil }
+        self.text = text
+        formats = Set(board.types ?? [])
+        guard board.changeCount == revision else { return nil }
+    }
+
+    @MainActor func isCurrent(on board: NSPasteboard) -> Bool {
+        guard board.name == name, board.changeCount == revision,
+              let current = board.string(forType: .string), current.utf8.elementsEqual(text.utf8) else { return false }
+        return Set(board.types ?? []) == formats && board.changeCount == revision
+    }
+}
+
 struct QuickTranslationAutoCopy {
     static let key = "translation.quickAutoCopy"
 
@@ -8,11 +32,14 @@ struct QuickTranslationAutoCopy {
         fileprivate let board: NSPasteboard
         fileprivate let revision: Int
         fileprivate let defaults: UserDefaults
+        fileprivate let input: ClipboardTranslationInput?
 
-        @MainActor init?(board: NSPasteboard? = nil, defaults: UserDefaults = .standard) {
+        @MainActor init?(board: NSPasteboard? = nil, defaults: UserDefaults = .standard,
+                         input: ClipboardTranslationInput? = nil) {
             guard defaults.bool(forKey: QuickTranslationAutoCopy.key) else { return nil }
             self.defaults = defaults
             self.board = board ?? .general
+            self.input = input
             revision = self.board.changeCount
         }
     }
@@ -43,7 +70,8 @@ struct QuickTranslationAutoCopy {
         let destination = pending.destination
         guard destination.defaults.bool(forKey: Self.key),
               !entry.result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        guard destination.board.changeCount == destination.revision else {
+        guard destination.board.changeCount == destination.revision,
+              destination.input?.isCurrent(on: destination.board) != false else {
             feedback = (entry.id, .changed)
             return
         }

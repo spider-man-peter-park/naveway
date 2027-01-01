@@ -22,6 +22,8 @@ struct FloatingHUDProjectionGeometry {
     }
 
     func containsRetentionPoint(_ point: CGPoint) -> Bool {
+        // The padded transit path can extend beyond a short screen.
+        guard projection.visibleFrame.contains(point) else { return false }
         if projection.orbFrame.contains(point) { return true }
         let local = CGPoint(x: point.x - projection.visibleFrame.minX, y: projection.visibleFrame.maxY - point.y)
         return hudBounds.contains(local) || HUDInteractionState.isInTransit(local,

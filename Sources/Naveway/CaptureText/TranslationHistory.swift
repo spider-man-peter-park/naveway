@@ -37,12 +37,16 @@ struct TranslationHistory: Codable {
     mutating func record(source: String, result: String, provider: String, language: String,
                          sourceLanguage: String? = nil, format: TranslationContentFormat = .plain,
                          dictionary: TranslationDictionary? = nil, markdownSource: BobMarkdownSource? = nil, recentLimit: Int = 50) {
-        let proposed = SavedTranslation(id: UUID(), source: source, result: result, provider: provider,
-                                        language: language, sourceLanguage: sourceLanguage, format: format,
-                                        dictionary: dictionary, markdownSource: markdownSource, favorite: false)
-        var entry = index(matching: proposed).map { entries.remove(at: $0) } ?? proposed
-        entry.markdownSource = markdownSource ?? entry.markdownSource
-        entry.savedOnlyAsFavorite = nil
+        // Keep one favorite across canonically equivalent spellings, but use
+        // the latest bytes for the source, translation, dictionary and exports.
+        func recent(keeping previous: SavedTranslation? = nil) -> SavedTranslation {
+            SavedTranslation(id: previous?.id ?? UUID(), source: source, result: result, provider: provider,
+                             language: language, sourceLanguage: sourceLanguage, format: format,
+                             dictionary: dictionary, markdownSource: markdownSource ?? previous?.markdownSource,
+                             favorite: previous?.favorite ?? false)
+        }
+        let proposed = recent()
+        let entry = index(matching: proposed).map { recent(keeping: entries.remove(at: $0)) } ?? proposed
         entries.insert(entry, at: 0)
         trimRecent(to: recentLimit)
     }
@@ -317,8 +321,20 @@ struct TranslationLanguage: RawRepresentable, CaseIterable, Hashable, Identifiab
     var deepLSourceCode: String { String(rawValue.split(separator: "-")[0]).uppercased() }
 }
 
+// Request matching, document updates and copy feedback must detect changes
+// between canonically equivalent spellings. Keep normal String equality for
+// searches and favorites.
+@propertyWrapper
+struct VerbatimTranslationText: Equatable, Sendable {
+    let wrappedValue: String
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.wrappedValue.utf8.elementsEqual(rhs.wrappedValue.utf8)
+    }
+}
+
 struct TranslationContext: Equatable {
-    let text: String
+    @VerbatimTranslationText var text: String
     let provider: TranslationProvider
     let sourceLanguage: TranslationLanguage?
     let target: TranslationLanguage

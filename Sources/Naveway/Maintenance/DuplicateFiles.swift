@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-struct DuplicateGroup: Identifiable, Sendable {
+struct DuplicateGroup: Identifiable, Equatable, Sendable {
     let files: [InventoryItem]
     let digest: FileContentDigest?
     var resourceForkBytes: Int64 { digest?.resourceForkBytes ?? 0 }

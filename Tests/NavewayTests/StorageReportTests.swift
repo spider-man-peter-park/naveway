@@ -316,6 +316,24 @@ struct StorageReportTests {
         return try #require(InventoryItem(url: url))
     }
 
+    @Test(arguments: ["en_US", "zh_Hans", "fr_FR"])
+    func roundedFileSizesCannotAppearToBelongToTheWrongBand(identifier: String) {
+        let locale = Locale(identifier: identifier)
+        let compact = ByteCountFormatStyle(style: .file, locale: locale)
+        let exact = ByteCountFormatStyle(style: .file, includesActualByteCount: true, locale: locale)
+        for (bytes, cutoff): (Int64, Int64) in [(50_000_001, 50_000_000), (99_999_999, 100_000_000),
+                                               (499_999_999, 500_000_000), (999_999_999, 1_000_000_000)] {
+            let label = LargeFileBand.sizeLabel(bytes, locale: locale)
+            #expect(label != cutoff.formatted(compact))
+            if bytes.formatted(compact) == cutoff.formatted(compact) {
+                #expect(label == bytes.formatted(exact))
+            }
+        }
+        for bytes: Int64 in [50_000_000, 61_234_567, 100_000_000, 500_000_000, 1_000_000_000, .max] {
+            #expect(LargeFileBand.sizeLabel(bytes, locale: locale) == bytes.formatted(compact))
+        }
+    }
+
     @Test func sizeGroupsPreserveAllBoundaryFilesAndTotals() throws {
         let root = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -349,6 +367,29 @@ struct StorageReportTests {
         }
         let movies = try #require(groups.first { $0.title == LargeFileKind.videos.rawValue })
         #expect(movies.files.map(\.url.lastPathComponent) == ["B.mkv", "A.MOV"])
+    }
+
+    @Test func accessGroupsAndFiltersRespectFractionsOfTheCutoffAndScanSecond() throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date(timeIntervalSince1970: 1_747_413_000.5)
+        let week = try #require(LargeFileAge.week.cutoff(now: now))
+        let cases = [("old", week, 250_000), ("z-cutoff", week, 500_000), ("a-after", week, 750_000),
+                     ("present", now, 500_000), ("future", now, 750_000)]
+        for (name, reference, microseconds) in cases {
+            let file = try groupedFile(name, in: root, bytes: 50_000_001, accessed: reference)
+            let stamp = timeval(tv_sec: Int(reference.timeIntervalSince1970), tv_usec: Int32(microseconds))
+            var times = [stamp, stamp]
+            try #require(utimes(file.url.path, &times) == 0)
+        }
+        let report = try StorageReport.scan(root, now: now)
+        let groups = LargeFileGrouping.access.groups(report.largest, scannedAt: now)
+        #expect(groups.map(\.title) == ["1–2 weeks ago", "Last 7 Days", "After the scan time"])
+        #expect(groups.map { $0.files.map(\.url.lastPathComponent) } ==
+                [["old"], ["z-cutoff", "a-after", "present"], ["future"]])
+        #expect(report.filtered(band: .all, age: .week).map(\.url.lastPathComponent) == ["old"])
+        #expect(Set(report.filtered(band: .all, age: .recent).map(\.url.lastPathComponent)) ==
+                ["z-cutoff", "a-after", "present"])
     }
 
     @Test func accessGroupsUseCalendarBoundariesAndKeepFutureReadingsSeparate() throws {

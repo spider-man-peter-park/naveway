@@ -58,7 +58,7 @@ enum PersonalStorage: String, Identifiable, Sendable {
             do {
                 switch self {
                 case .downloads:
-                    let download = try DownloadedItem.scan(item, in: root, progress: progress)
+                    let download = try DownloadedItem.scan(item, in: directory, progress: progress)
                     entries.append(.init(source: .download(download), reason: download.directory == nil
                                          ? "Downloaded File" : "Downloaded Folder"))
                 case .deviceBackups:
@@ -99,7 +99,12 @@ struct DownloadedItem: Sendable {
             let scope: Scope
         }
 
-        private let destinations = OSAllocatedUnfairLock(initialState: [Directory: Set<String>]())
+        private struct Listing {
+            let version: DirectoryListingVersion
+            let names: Set<String>
+        }
+
+        private let destinations = OSAllocatedUnfairLock(initialState: [Directory: Listing]())
 
         static func targets(in names: [String], scope: Scope = .downloads) -> Set<String> {
             let extensions = scope.extensions
@@ -109,12 +114,14 @@ struct DownloadedItem: Sendable {
             })
         }
 
-        func check(_ url: URL, scope: Scope = .downloads) throws {
+        func check(_ url: URL, scope: Scope = .downloads, expectedRoot: InventoryItem.Identity? = nil) throws {
             let folder = url.deletingLastPathComponent()
             let key = Directory(folder: folder, scope: scope)
             let names: Set<String>
-            if let cached = destinations.withLock({ $0[key] }) {
-                names = cached
+            guard let version = try DirectoryListingVersion(folder) else { throw changedFolder() }
+            if let expectedRoot, version.identity != expectedRoot { throw changedFolder() }
+            if let cached = destinations.withLock({ $0[key] }), cached.version == version {
+                names = cached.names
             } else {
                 let sensitive = try? folder.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
                 if sensitive?.volumeSupportsCaseSensitiveNames == false {
@@ -123,32 +130,40 @@ struct DownloadedItem: Sendable {
                 } else {
                     names = Self.targets(in: try FileManager.default.contentsOfDirectory(atPath: folder.path), scope: scope)
                 }
-                destinations.withLock { $0[key] = names }
+                // On case-sensitive volumes, exact suffix probes miss newly added mixed-case markers.
+                guard try DirectoryListingVersion(folder) == version else { throw changedFolder() }
+                destinations.withLock { $0[key] = Listing(version: version, names: names) }
             }
             if names.contains(url.lastPathComponent) { throw unfinishedDownload(scope) }
             try requireNoProgressFile(beside: url, scope: scope)
         }
+
+        private func changedFolder() -> CocoaError {
+            CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey:
+                "The item or its location changed. Refresh the list before moving it to Trash."])
+        }
     }
 
     let item: InventoryItem
-    let root: URL
+    let root: FinderNavigation.Folder
     let directory: ReviewedDirectory?
 
-    static func scan(_ item: InventoryItem, in root: URL, progress: ProgressFiles) throws -> Self {
+    static func scan(_ item: InventoryItem, in parent: InventoryItem, progress: ProgressFiles) throws -> Self {
+        let root = FinderNavigation.Folder(url: parent.url, identity: parent.identity)
         try requireFinishedName(item.url.lastPathComponent)
-        try progress.check(item.url)
-        if let directory = try ReviewedDirectory.scan(item.url, in: root, validateName: { try requireFinishedName($0) }) {
+        try progress.check(item.url, expectedRoot: root.identity)
+        if let directory = try ReviewedDirectory.scan(item.url, in: root.url, validateName: { try requireFinishedName($0) }) {
             return Self(item: directory.item, root: root, directory: directory)
         }
-        try item.verify(in: root, directory: false, unchanged: true)
+        try item.verify(in: root.url, directory: false, unchanged: true)
         return Self(item: item, root: root, directory: nil)
     }
 
     func verifyReady(progress: ProgressFiles) throws {
         try Self.requireFinishedName(item.url.lastPathComponent)
         if let directory { try directory.verifyReady() }
-        else { try item.verify(in: root, directory: false, unchanged: true) }
-        try progress.check(item.url)
+        else { try item.verify(in: root.url, directory: false, unchanged: true) }
+        try progress.check(item.url, expectedRoot: root.identity)
     }
 
     static func isProgressName(_ name: String) -> Bool {

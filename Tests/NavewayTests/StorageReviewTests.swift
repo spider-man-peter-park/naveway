@@ -197,18 +197,18 @@ struct StorageReviewTests {
         let open = try FileHandle(forReadingFrom: report)
         defer { try? open.close() }
 
-        let blocked = await UnifiedCleanup.move(entries, running: { ["org.example.Tool.helper.renderer"] }) { _ in
+        let blocked = await UnifiedCleanup.move(entries, running: { ["org.example.Tool.helper.renderer"] }, trash: { _ in
             Issue.record("A shared file moved during a rejected preview")
-        }
+        })
         #expect(blocked.moved == 0)
         #expect(Set(blocked.failures.map(\.id.path)) == Set([cache.path, report.path]))
         #expect(blocked.failures.contains { $0.message.hasPrefix("This shared file is open") })
         try open.close()
         try Data("changed".utf8).write(to: report, options: .atomic)
 
-        let changed = await UnifiedCleanup.move(entries, running: { [] }) { _ in
+        let changed = await UnifiedCleanup.move(entries, running: { [] }, trash: { _ in
             Issue.record("A shared file moved after a reviewed file changed")
-        }
+        })
         #expect(changed.moved == 0 && changed.failures.map(\.id.path) == [report.path])
         #expect(try Data(contentsOf: cache) == Data("cache".utf8))
     }
@@ -265,6 +265,28 @@ struct StorageReviewTests {
         #expect(refreshed.document.bytes == 15)
         #expect(!refreshed.hasConflicts)
         try refreshed.verifyDocument()
+    }
+
+    @Test func sketchReviewRejectsSameSizeEditsWithTheOriginalDateRestored() throws {
+        let volume = try fixtureRoot()
+        defer { try? files.removeItem(at: volume) }
+        let chosen = try write("before", to: "Cover.sketch", in: volume)
+        let date = Date(timeIntervalSince1970: 1_650_000_000)
+        try files.setAttributes([.modificationDate: date], ofItemAtPath: chosen.path)
+        let original = try SketchDocumentVersions.scan(chosen) { _ in [] }
+        #expect(throws: CocoaError.self) {
+            try SketchDocumentVersions.scan(chosen) { url in
+                let writer = try FileHandle(forWritingTo: url)
+                try writer.write(contentsOf: Data("update".utf8))
+                try writer.close()
+                try files.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+                return []
+            }
+        }
+        let changed = try SketchDocumentVersions.scan(chosen) { _ in [] }
+        #expect(original.document.matchesVersion(of: changed.document))
+        #expect(throws: CocoaError.self) { try original.verifyDocument() }
+        try changed.verifyDocument()
     }
 
     @Test func refusesSketchDirectoriesAliasesAndOtherFileTypesBeforeQueryingVersions() throws {

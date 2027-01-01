@@ -1,6 +1,6 @@
 {
   "identifier": "io.github.naveway.ollama.translation",
-  "version": "1.0.5",
+  "version": "1.0.7",
   "name": "Ollama",
   "category": "translate",
   "author": "Naveway contributors",

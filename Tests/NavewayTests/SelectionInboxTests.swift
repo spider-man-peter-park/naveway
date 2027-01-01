@@ -33,9 +33,24 @@ struct SelectionInboxTests {
     }
 
     @MainActor @Test func missingAccessibilityIsAnExplicitSelectionResult() async {
-        let result = await SelectedText.read(includesReplacement: true, isTrusted: { false })
+        let access = AccessibilityAuthorization(trusted: { false }, permitsTarget: { _ in true })
+        let result = await SelectedText.read(includesReplacement: true, authorization: access)
 
         #expect(result.response == .permissionRequired)
+        #expect(result.replacement == nil)
+    }
+
+    @MainActor @Test func aGrantForAnotherEditorDoesNotAttemptTheRead() async {
+        let access = AccessibilityAuthorization(trusted: { true }, permitsTarget: { _ in false })
+        let result = await SelectedText.read(includesReplacement: true, authorization: access)
+        #expect(result.response == .permissionRequired)
+        #expect(result.replacement == nil)
+    }
+
+    @MainActor @Test func losingTheFrontmostProcessDoesNotFallBackToAnyAccessibleEditor() async {
+        let access = AccessibilityAuthorization(trusted: { true }, permitsTarget: { _ in true })
+        let result = await SelectedText.read(includesReplacement: true, authorization: access, foreground: { nil })
+        #expect(result.response == .focusChanged)
         #expect(result.replacement == nil)
     }
 

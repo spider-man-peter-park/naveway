@@ -2,10 +2,11 @@ import Foundation
 
 struct TranslationComparisonRequest: Equatable, Sendable {
     let id = UUID()
-    let text: String
+    @VerbatimTranslationText var text: String
     let sourceLanguage: String?
     let targetLanguage: String
     var automaticallySelectedTarget = false
+    var systemTargetVariant: String?
 }
 
 struct TranslationComparisonPayload: Equatable, Sendable, Codable {
@@ -42,7 +43,11 @@ struct TranslationComparisonService: Sendable {
     }
 
     func translate(_ request: TranslationComparisonRequest, onProgress: Progress? = nil) async throws -> TranslationComparisonPayload {
-        try await operation(request, onProgress)
+        // Quick Translation and the workspace can also call an adapter directly.
+        try Task.checkCancellation()
+        let payload = try await operation(request, onProgress)
+        try Task.checkCancellation()
+        return payload
     }
 }
 
@@ -62,8 +67,9 @@ struct TranslationComparisonPlan {
 
     func retry(_ result: TranslationComparisonResult) -> TranslationComparisonRequest? {
         guard result.canRetry, identities.contains(result.service),
-              result.request.text == request.text, result.request.sourceLanguage == request.sourceLanguage,
+              result.request.text.utf8.elementsEqual(request.text.utf8), result.request.sourceLanguage == request.sourceLanguage,
               result.request.targetLanguage == request.targetLanguage,
+              result.request.systemTargetVariant == request.systemTargetVariant,
               result.request.automaticallySelectedTarget == request.automaticallySelectedTarget else { return nil }
         return newRequest()
     }
@@ -71,7 +77,8 @@ struct TranslationComparisonPlan {
     private func newRequest() -> TranslationComparisonRequest {
         TranslationComparisonRequest(text: request.text, sourceLanguage: request.sourceLanguage,
                                      targetLanguage: request.targetLanguage,
-                                     automaticallySelectedTarget: request.automaticallySelectedTarget)
+                                     automaticallySelectedTarget: request.automaticallySelectedTarget,
+                                     systemTargetVariant: request.systemTargetVariant)
     }
 }
 
@@ -169,9 +176,7 @@ enum TranslationComparison {
     ) async -> TranslationComparisonResult {
         let outcome: TranslationComparisonResult.Outcome
         do {
-            try Task.checkCancellation()
             let translation = try await service.translate(request, onProgress: onProgress)
-            try Task.checkCancellation()
             if !translation.hasTranslation {
                 outcome = .failed("The service returned no translated text.")
             } else {

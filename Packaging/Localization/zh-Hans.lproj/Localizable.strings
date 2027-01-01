@@ -200,6 +200,11 @@
 "Cancel Recognition" = "取消识别";
 "Cancel Starting" = "取消录制";
 "Cancel Translation" = "取消翻译";
+"Cancel All Translations" = "取消全部翻译";
+"Cancel translation by %@" = "取消 %@ 的翻译";
+"Close %@ result" = "关闭 %@ 的结果";
+"Translating with %@" = "%@ 正在翻译";
+"Model Reasoning for %@" = "%@ 的模型思考过程";
 "Cancel actions" = "取消后续操作";
 "Capture Appearance" = "截图外观";
 "Capture Next Scroll Frame" = "截取下一段滚动内容";
@@ -510,6 +515,7 @@
 "Above" = "上方";
 "AC Power" = "交流电源";
 "Access is limited to the photos you shared with Naveway." = "Naveway 只能访问你分享给它的照片。";
+"Naveway can only control selected apps. Check the app you want to use in System Settings → Accessibility." = "Naveway 只能控制所选应用。请在「系统设置 → 隐私与安全性 → 辅助功能」中确认已允许目标应用。";
 "Accessibility access changed. Scroll manually or Finish." = "辅助功能权限已变更。请手动滚动，或点按「完成」。";
 "Account allowance" = "账户额度";
 "Account checked" = "账户查询时间";
@@ -722,6 +728,7 @@
 "Comparing file contents…" = "正在比较文件内容…";
 "Comparing photos…" = "正在比较照片…";
 "Compatible settings and existing host grants carry forward. Changed private options need new values." = "兼容的设置和现有主机授权将保留。已变更的私密选项需要重新填写。";
+"Review model settings before updating." = "更新前请检查模型设置。";
 "Completed" = "完成时间";
 "Completed: %@." = "已完成：%@。";
 "Concave" = "内凹";
@@ -1596,6 +1603,7 @@
 "Tencent Cloud does not support the selected image or language." = "Tencent Cloud 不支持所选图像或语言。";
 "Check Tencent Cloud image translation activation and available quota." = "请检查 Tencent Cloud 图片翻译是否已开通，以及剩余配额。";
 "Tencent Cloud could not translate the image." = "Tencent Cloud 未能翻译这张图像。";
+"Tencent Cloud ImageTranslate is unavailable for this request. Check legacy service access." = "当前无法调用腾讯云 ImageTranslate。请检查账号是否有旧版图片翻译权限。";
 "Select a target language supported by Tencent Cloud Image Translation." = "请选择 Tencent Cloud 图片翻译支持的目标语言。";
 "Choose a readable image within the Tencent Cloud upload limit." = "请选择可读取且符合 Tencent Cloud 上传大小限制的图像。";
 "Choose a Tencent Cloud image translation mode." = "请选择 Tencent Cloud 图片翻译模式。";
@@ -2258,8 +2266,11 @@
 "Start Collapsed" = "开始时折叠";
 "Quick Windows" = "快速窗口";
 "Quick Translation Position" = "快速翻译窗口位置";
+"Translation Window Width" = "翻译窗口宽度";
+"%lld pt (Default)" = "%lld 磅（默认）";
+"Custom · %@ pt" = "自定 · %@ 磅";
 "Maximum Translation Window Height" = "翻译窗口最大高度";
-"Drag the edges of the translation window to adjust its width. The height limit is a percentage of the available screen height." = "拖动翻译窗口边缘可调整宽度。窗口高度随内容自动调整，上限按屏幕可用高度计算。";
+"The width applies the next time you open Quick Translation. You can also drag either side of the window. The height limit uses the available screen height." = "下次打开快速翻译时使用所选宽度。也可拖动窗口左右边缘调整宽度。高度上限按屏幕可用高度计算。";
 "Quick OCR Position" = "快速 OCR 窗口位置";
 "Translation Input Box" = "翻译输入框";
 "Remember Input Box State" = "记住输入框状态";
@@ -2520,6 +2531,7 @@
 "JavaScriptCore is unavailable." = "JavaScriptCore 不可用。";
 "Microsoft returned no translation." = "Microsoft 未返回译文。";
 "Missing HTTPS response." = "未收到 HTTPS 响应。";
+"The service returned an invalid UTF-8 event stream." = "服务返回的流式数据含有无效或不完整的 UTF-8 字符。";
 "Missing OCR lines." = "缺少 OCR 识别的文本行。";
 "Missing audio." = "缺少音频。";
 "Missing plugin result." = "插件未返回结果。";
@@ -2678,6 +2690,7 @@
 "In Finder, open Get Info and check Sharing & Permissions for the affected folder. Review Naveway’s access in Privacy & Security, then rescan." = "在 Finder 中打开相关文件夹的「显示简介」，检查「共享与权限」。在「隐私与安全性」中检查 Naveway 的访问权限后重新扫描。";
 "Open Privacy & Security Settings" = "打开「隐私与安全性」设置";
 "One item was excluded because Naveway could not read it." = "有 1 个项目因无法读取而未纳入清理。";
+"Unsaved Draft" = "未保存的草稿";
 "Unsaved Drafts" = "未保存的草稿";
 "Previous Draft" = "上一份草稿";
 "Next Draft" = "下一份草稿";

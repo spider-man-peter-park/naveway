@@ -21,6 +21,55 @@ struct RecordingExportTests {
         #expect(!remaining.contains { $0.hasPrefix(".naveway-") })
     }
 
+    @Test func oldReviewCannotExportOrDiscardAFilePlacedBackIntoARebuiltDraftDirectory() throws {
+        for ext in ["mp4", "mov", "m4a"] {
+            for replaceStore in [false, true] {
+                for discard in [false, true] {
+                    try withDraft(ext) { drafts, entry, output in
+                        let folder = entry.id.deletingLastPathComponent()
+                        let changed = replaceStore ? drafts.root : folder
+                        let child = replaceStore ? folder : entry.id
+                        let previous = changed.deletingLastPathComponent().appending(path: "parked")
+                        try files.moveItem(at: changed, to: previous)
+                        try files.createDirectory(at: changed, withIntermediateDirectories: false)
+                        try files.moveItem(at: previous.appending(path: child.lastPathComponent), to: child)
+
+                        #expect(!entry.isCurrent)
+                        let fresh = try #require(drafts.entries().first)
+                        #expect(fresh.isCurrent && fresh != entry)
+                        if discard {
+                            #expect(throws: RecordingDrafts.Changed.self) { try drafts.discard(entry) }
+                        } else {
+                            #expect(throws: RecordingDrafts.Changed.self) { try drafts.save(entry, to: output) }
+                        }
+                        #expect(!files.fileExists(atPath: output.path))
+                        #expect(fresh.isCurrent)
+                        if fresh.isCurrent {
+                            #expect(try drafts.save(fresh, to: output) == .saved)
+                            #expect(try Data(contentsOf: output) == Data([1, 2, 3]))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test func aSavedRecordingInAReplacedParentRequiresFreshReviewBeforeSharing() throws {
+        for ext in ["mp4", "mov", "m4a"] {
+            try withDraft(ext) { drafts, entry, output in
+                let file = try drafts.export(entry, to: drafts.destinationForSave(output)).file
+                let folder = output.deletingLastPathComponent()
+                let previous = folder.deletingLastPathComponent().appending(path: "parked")
+                try files.moveItem(at: folder, to: previous)
+                try files.createDirectory(at: folder, withIntermediateDirectories: false)
+                try files.moveItem(at: previous.appending(path: output.lastPathComponent), to: output)
+                #expect(!file.isCurrent)
+                #expect(file.shareProvider(onFailure: {}) == nil)
+                #expect(RecordingHandoffFile(url: output)?.isCurrent == true)
+            }
+        }
+    }
+
     @Test func changesToAnApprovedRecordingDestinationPreserveTheDraftAndOtherFile() throws {
         for ext in ["mov", "mp4", "m4a"] {
             for change in ["create", "edit", "replace", "delete", "redirect"] {
@@ -61,6 +110,49 @@ struct RecordingExportTests {
             let saved = try drafts.export(entry, to: drafts.destinationForSave(output))
             #expect(saved.outcome == .saved && saved.file.isCurrent && drafts.entries().isEmpty)
             #expect(try Data(contentsOf: output) == movie)
+        }
+    }
+
+    @Test func newOutputBehindALinkIntoDraftStorageKeepsTheReviewedRecording() throws {
+        for ext in ["mp4", "mov", "m4a"] {
+            try withDraft(ext) { drafts, entry, output in
+                let shortcut = output.deletingLastPathComponent().appending(path: "shortcut", directoryHint: .isDirectory)
+                try files.createSymbolicLink(at: shortcut, withDestinationURL: drafts.root)
+                let parent = shortcut.appending(path: entry.id.deletingLastPathComponent().lastPathComponent,
+                                                directoryHint: .isDirectory)
+                let unpublished = parent.appending(path: "finished." + ext)
+                #expect(throws: CocoaError.self) { try drafts.destinationForSave(unpublished) }
+                // The exporter also receives preselected destinations from asynchronous saves.
+                let selected = try CaptureExport.Destination(unpublished)
+                #expect(throws: CocoaError.self) { try drafts.export(entry, to: selected) }
+                #expect(entry.isCurrent && drafts.entries() == [entry])
+                #expect(!files.fileExists(atPath: unpublished.path))
+            }
+        }
+    }
+
+    @Test func newOutputInACaseAliasOfDraftStorageIsRejectedOnlyWhenItIsTheSameFolder() throws {
+        try withDraft { drafts, entry, _ in
+            let alternative = drafts.root.deletingLastPathComponent().appending(path: "DRAFTS", directoryHint: .isDirectory)
+            if files.fileExists(atPath: alternative.path) {
+                #expect(throws: CocoaError.self) { try drafts.destinationForSave(alternative.appending(path: "new.mp4")) }
+            } else {
+                try files.createDirectory(at: alternative, withIntermediateDirectories: false)
+                _ = try drafts.destinationForSave(alternative.appending(path: "new.mp4"))
+            }
+            #expect(entry.isCurrent)
+        }
+    }
+
+    @Test func anExternalFolderShortcutWithASimilarNameStillSavesTheRecording() throws {
+        try withDraft { drafts, entry, output in
+            let shortcut = drafts.root.appendingPathExtension("archive")
+            try files.createSymbolicLink(at: shortcut, withDestinationURL: output.deletingLastPathComponent())
+            let selected = try drafts.destinationForSave(shortcut.appending(path: output.lastPathComponent))
+            let saved = try drafts.export(entry, to: selected)
+            #expect(saved.outcome == .saved && saved.file.isCurrent)
+            #expect(try Data(contentsOf: output) == Data([1, 2, 3]))
+            #expect(drafts.entries().isEmpty)
         }
     }
 

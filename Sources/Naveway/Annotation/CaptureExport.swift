@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import ImageIO
 import UniformTypeIdentifiers
+import zlib
 
 enum CaptureFormat: String, CaseIterable, Identifiable {
     case png = "PNG"
@@ -28,8 +29,49 @@ enum CaptureExport {
     static let jpegClipboardResolutionKey = "capture.export.jpegClipboardResolution"
     static let defaultJPEGQuality = 0.9
 
+    static let pngSignature = Data([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    private static let pngEnd = Data([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82])
+
+    // ImageIO can report "complete" for a damaged stream. Check chunk boundaries
+    // and checksums before publishing the original bytes, without decompressing them.
+    // https://www.w3.org/TR/png-3/#5Chunk-layout
+    static func hasValidPNGChunks(_ data: Data) -> Bool {
+        guard data.starts(with: pngSignature), data.suffix(pngEnd.count) == pngEnd else { return false }
+        return data.withUnsafeBytes { bytes in
+            func word(at offset: Int) -> UInt32 {
+                bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self).bigEndian
+            }
+
+            guard let start = bytes.bindMemory(to: UInt8.self).baseAddress else { return false }
+            let end = bytes.count - pngEnd.count
+            var offset = pngSignature.count
+            var sawData = false, hasPayload = false, dataEnded = false
+            while offset < end {
+                guard end - offset >= 12 else { return false }
+                let length = Int(word(at: offset))
+                guard length <= Int32.max, length <= end - offset - 12 else { return false }
+                let type = word(at: offset + 4)
+                let isHeader = type == 0x49484452 // IHDR
+                guard isHeader == (offset == pngSignature.count), !isHeader || length == 13,
+                      type != 0x49454e44 else { return false } // Premature IEND
+                if type == 0x49444154 { // Consecutive IDAT chunks, possibly empty.
+                    guard !dataEnded else { return false }
+                    sawData = true
+                    hasPayload = hasPayload || length > 0
+                } else if sawData {
+                    dataEnded = true
+                }
+                let checksum = crc32(0, start.advanced(by: offset + 4), UInt32(length + 4))
+                guard checksum == word(at: offset + length + 8) else { return false }
+                offset += length + 12
+            }
+            return hasPayload
+        }
+    }
+
     @MainActor
     static func copyPNG(_ data: Data, to clipboard: NSPasteboard = .general) -> Bool {
+        guard hasValidPNGChunks(data) else { return false }
         clipboard.clearContents()
         return clipboard.setData(data, forType: .png)
     }
@@ -86,6 +128,7 @@ enum CaptureExport {
     static func encode(_ data: Data, format: CaptureFormat, resolution: CaptureResolution,
                        jpegQuality: Double = defaultJPEGQuality) throws -> Data {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetType(source) != UTType.png.identifier as CFString || hasValidPNGChunks(data),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = props[kCGImagePropertyPixelWidth] as? Int,
               let height = props[kCGImagePropertyPixelHeight] as? Int, width > 0, height > 0
@@ -163,8 +206,11 @@ enum CaptureExport {
         }
 
         private func matches(_ a: stat, _ b: stat) -> Bool {
-            a.st_dev == b.st_dev && a.st_ino == b.st_ino
-                && a.st_birthtimespec.tv_sec == b.st_birthtimespec.tv_sec
+            guard a.st_dev == b.st_dev, a.st_ino == b.st_ino, a.st_mode & S_IFMT == b.st_mode & S_IFMT else { return false }
+            if a.st_mode & S_IFMT == S_IFDIR {
+                return DirectoryCreationTime.matches(a.st_birthtimespec, b.st_birthtimespec)
+            }
+            return a.st_birthtimespec.tv_sec == b.st_birthtimespec.tv_sec
                 && a.st_birthtimespec.tv_nsec == b.st_birthtimespec.tv_nsec
         }
 
@@ -204,10 +250,10 @@ enum CaptureExport {
             try withStagedFile(in: folder, content: content, validateDirectory: { opened in
                 guard matches(parent, opened) else { throw Failure.destinationChanged }
             }) { fd, temporary in
-                try checkFolder()
                 let name = url.lastPathComponent
                 guard let original else {
                     try validateSource()
+                    try checkFolder()
                     try Task.checkCancellation()
                     guard renameatx_np(fd, temporary, fd, name, UInt32(RENAME_EXCL)) == 0 else {
                         if errno == EEXIST { throw Failure.destinationChanged }
@@ -217,6 +263,7 @@ enum CaptureExport {
                 }
 
                 // Reject redirects before coordinating. Another export can still win while we wait.
+                try checkFolder()
                 try checkFile(original, in: fd)
                 var error: NSError?
                 var result: Result<Void, Error>?
@@ -279,13 +326,21 @@ enum CaptureExport {
               !filename.contains("/"), !filename.utf8.contains(0) else {
             throw CocoaError(.fileWriteInvalidFileName)
         }
+        guard hasValidPNGChunks(png) else { throw Failure.unreadable }
         return try withStagedFile(in: directory, content: { try $0.write(contentsOf: png) },
                                   validateDirectory: validateDirectory) { parent, tempName in
+            // A pinned descriptor remains writable even after Finder moves the
+            // folder. Only publish while the returned path still names it.
+            var opened = stat()
+            guard fstat(parent, &opened) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             let stem = filename.dropLast(".png".count)
             for attempt in 1...1000 {
                 try Task.checkCancellation()
                 let candidate = attempt == 1 ? filename : "\(stem)-\(attempt).png"
                 let target = directory.appendingPathComponent(candidate)
+                var current = stat()
+                guard lstat(directory.path, &current) == 0, current.st_dev == opened.st_dev,
+                      current.st_ino == opened.st_ino else { throw Failure.destinationChanged }
                 if renameatx_np(parent, tempName, parent, candidate, UInt32(RENAME_EXCL)) == 0 { return target }
                 let code = errno
                 if !resolvesCollision || code != EEXIST || attempt == 1000 {
@@ -328,6 +383,14 @@ enum CaptureExport {
         let initialChange = board.changeCount
         try Task.checkCancellation()
         let source = try await load()
+        let data = try await writeJPEG(source, options: options, to: board) { board.changeCount == initialChange }
+        onCopied(source)
+        return data.count
+    }
+
+    @MainActor
+    static func writeJPEG(_ source: Data, options: CaptureJPEGOptions, to board: NSPasteboard,
+                          ifCurrent: () -> Bool) async throws -> Data {
         try Task.checkCancellation()
         let encoder = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
@@ -339,10 +402,9 @@ enum CaptureExport {
         let item = NSPasteboardItem()
         let jpeg = NSPasteboard.PasteboardType(CaptureFormat.jpeg.type.identifier)
         guard item.setData(data, forType: jpeg) else { throw Failure.clipboardWrite }
-        guard board.changeCount == initialChange else { throw Failure.clipboardChanged }
+        guard ifCurrent() else { throw Failure.clipboardChanged }
         board.clearContents()
         guard board.writeObjects([item]) else { throw Failure.clipboardWrite }
-        onCopied(source)
-        return data.count
+        return data
     }
 }

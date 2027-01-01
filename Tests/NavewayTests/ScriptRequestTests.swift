@@ -1,6 +1,7 @@
 import AppKit
 import CoreImage
 import Testing
+import Translation
 @testable import Naveway
 
 struct ScriptRequestTests {
@@ -184,6 +185,43 @@ struct ScriptRequestTests {
         #expect(board.string(forType: .string) == "More recent")
     }
 
+    @MainActor @Test func silentClipboardOCRReturnsTextAndKeepsFormatsAddedByTheSameOwner() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let image = try scriptQRCode()
+        try #require(board.setData(image, forType: .png))
+        let revision = board.changeCount
+        let request = try NavewayScriptRequest.parse(#"{"path":"ocr","body":{"action":"pasteboardOCR","isSilent":true}}"#)
+        let edit = Task { @MainActor in
+            board.setString("Updated caption", forType: .string) && board.changeCount == revision
+        }
+        let output = try await NavewayMacServices.shared.perform(request, clipboard: board)
+        try #require(await edit.value)
+        #expect(output.contains("Naveway Apple Events"))
+        #expect(board.changeCount == revision && board.data(forType: .png) == image)
+        #expect(board.string(forType: .string) == "Updated caption")
+    }
+
+    @MainActor @Test func silentTranslationWithInstalledLanguagesPreservesAnInPlaceClipboardEdit() async throws {
+        guard #available(macOS 26, *) else { return }
+        let from = Locale.Language(identifier: "en"), to = Locale.Language(identifier: "zh-Hans")
+        guard await LanguageAvailability().status(from: from, to: to) == .installed else { return }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        try #require(board.setString("Please open the window.", forType: .string))
+        let revision = board.changeCount
+        let request = try NavewayScriptRequest.parse(
+            #"{"path":"translate","body":{"action":"pasteboardTranslate","isSilent":true,"sourceLanguage":"en","targetLanguage":"zh-Hans"}}"#
+        )
+        let edit = Task { @MainActor in
+            board.setString("Another draft", forType: .string) && board.changeCount == revision
+        }
+        let output = try await NavewayMacServices.shared.perform(request, clipboard: board)
+        try #require(await edit.value)
+        #expect(!output.isEmpty && output != "Another draft")
+        #expect(board.changeCount == revision && board.string(forType: .string) == "Another draft")
+    }
+
     @MainActor @Test func silentOCRStillCopiesTheResultWhenTheClipboardIsUnchanged() async throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
@@ -295,6 +333,33 @@ struct ScriptRequestTests {
         #expect(throws: NavewayScriptRequest.Failure.self) {
             try selected.request(text: "sample", source: "invalid tag", target: "fr")
         }
+    }
+
+    @Test func systemTranslationTargetDoesNotPassTheMacsRegionAsAnUnsupportedLanguage() throws {
+        let name = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let prefs = SilentTranslationPreferences(defaults: defaults)
+        for (system, expected) in [
+            ("en-CN", "en"), ("fr-CA", "fr"), ("de-CH", "de"), ("es-419", "es"),
+            ("pt-AO", "pt"), ("zh-Hans-US", "zh-Hans"), ("zh-Hant-MO", "zh-Hant"),
+            ("sr-Latn-BA", "sr-Latn"), ("sr-Cyrl-BA", "sr-Cyrl"), ("zh-Hant-HK", "zh-HK"), ("en-US", "en-US"),
+            ("en-GB", "en-GB"), ("pt-BR", "pt-BR"), ("en-Cyrl-CN", "en-Cyrl-CN")
+        ] {
+            let request = try prefs.request(text: "bonjour", source: nil, target: nil, preferredLanguages: [system])
+            #expect(request.targetLanguage == expected, "system language: \(system)")
+            let normalized = SilentTranslationPreferences.language(from: system)?.rawValue
+            #expect(request.systemTargetVariant == (normalized == expected ? nil : normalized))
+            #expect(!request.automaticallySelectedTarget)
+        }
+        let explicit = try prefs.request(text: "hello", source: "en-CN", target: "fr-CA", preferredLanguages: ["en-CN"])
+        #expect(explicit.sourceLanguage == "en-CN" && explicit.targetLanguage == "fr-CA")
+        #expect(explicit.systemTargetVariant == nil)
+        defaults.set("fr-CA", forKey: SilentTranslationPreferences.targetKey)
+        let configured = try SilentTranslationPreferences(defaults: defaults).request(
+            text: "hello", source: nil, target: nil, preferredLanguages: ["en-CN"])
+        #expect(configured.targetLanguage == "fr-CA")
+        #expect(configured.systemTargetVariant == nil)
     }
 
     @Test func automaticTargetRecognizesTheFirstLanguageAndPreservesScriptDistinctions() throws {

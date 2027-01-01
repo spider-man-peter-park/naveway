@@ -141,6 +141,13 @@ struct ElementMeasurementTests {
                                                    modifierFlags: [], timestamp: 0, windowNumber: panel.windowNumber,
                                                    context: nil, eventNumber: 1, clickCount: 0, pressure: 0))
         view.mouseMoved(with: move)
+        for flags: NSEvent.ModifierFlags in [[], .command, .option, .function, .control] {
+            let key = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 1,
+                                                     windowNumber: panel.windowNumber, context: nil, characters: "c",
+                                                     charactersIgnoringModifiers: "c", isARepeat: flags.isEmpty, keyCode: 8))
+            view.keyDown(with: key)
+            #expect(copied == nil)
+        }
         for (code, characters) in [(UInt16(8), "c"), (36, "\r")] {
             let key = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1,
                                                    windowNumber: panel.windowNumber, context: nil, characters: characters,

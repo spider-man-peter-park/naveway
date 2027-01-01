@@ -63,6 +63,31 @@ struct BrowserPrivacyManagerTests {
         #expect(selection.selected == nil && selection.profiles.count == 1)
     }
 
+    @Test func replacingTheBrowserDataDirectoryRequiresReviewEvenWhenTheProfileReturns() throws {
+        let files = FileManager.default
+        let home = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: home) }
+        let root = home.appendingPathComponent("Library/Application Support/Google/Chrome")
+        let profile = root.appendingPathComponent("Profile 7")
+        let old = home.appendingPathComponent("previous")
+        try files.createDirectory(at: profile, withIntermediateDirectories: true)
+        var selection = BrowserProfileSelection()
+        func installed(_ id: String) -> Bool { id == "com.google.Chrome" }
+        selection.refresh(home: home, installed: installed)
+        let initial = try #require(selection.selected)
+        try initial.validate()
+        try files.moveItem(at: root, to: old)
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        try files.moveItem(at: old.appendingPathComponent("Profile 7"), to: profile)
+        #expect(throws: (any Error).self) { try initial.validate() }
+        selection.refresh(home: home, installed: installed)
+        #expect(selection.selected == nil)
+        selection.selectedID = initial.id
+        let fresh = try #require(selection.selected)
+        try fresh.validate()
+        #expect(fresh.directory?.identity == initial.directory?.identity)
+    }
+
     @Test func unavailableProfileShowsAccessGuidanceAndDoesNotFallBackToAnotherAccount() throws {
         guard geteuid() != 0 else { return }
         let files = FileManager.default

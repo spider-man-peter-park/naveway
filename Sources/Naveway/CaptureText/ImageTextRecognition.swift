@@ -72,9 +72,7 @@ enum ImageTextRecognition {
         return (try? request.supportedRecognitionLanguages()) ?? []
     }()
 
-    static var availableLanguages: [TranslationLanguage] {
-        TranslationLanguage.allCases.filter { visionLanguage(for: $0) != nil }
-    }
+    static let availableLanguages = TranslationLanguage.allCases.filter { visionLanguage(for: $0) != nil }
 
     struct Output: Sendable {
         let text: String
@@ -129,6 +127,9 @@ enum ImageTextRecognition {
 
         let data: Data
         let revision: Int
+        private let boardName: NSPasteboard.Name
+        private let format: NSPasteboard.PasteboardType
+        private let formats: Set<NSPasteboard.PasteboardType>
 
         @MainActor init(from board: NSPasteboard) throws(Failure) {
             revision = board.changeCount
@@ -141,9 +142,20 @@ enum ImageTextRecognition {
                 guard let bytes, !bytes.isEmpty else { continue }
                 guard bytes.count <= 16 * 1024 * 1024 else { failure = .oversized; continue }
                 data = bytes
+                boardName = board.name
+                format = type
+                formats = Set(board.types ?? [])
+                guard board.changeCount == revision else { throw .changed }
                 return
             }
             throw failure
+        }
+
+        // A pasteboard owner can replace the image or add formats without giving up ownership.
+        @MainActor func isCurrent(on board: NSPasteboard) -> Bool {
+            guard board.name == boardName, board.changeCount == revision,
+                  Set(board.types ?? []) == formats, board.data(forType: format) == data else { return false }
+            return Set(board.types ?? []) == formats && board.changeCount == revision
         }
     }
 
@@ -299,9 +311,12 @@ enum ImageTextRecognition {
         guard let lines = positioned?.physicalLines() else { return transcript }
         let formatted = format(lines, layout: layout, fromOverlay: true)
         // The transcript may join rows. A partial overlay must never drop words from the transcript.
-        if let transcript, !transcript.isEmpty,
-           formatted.filter({ !$0.isWhitespace }) != transcript.filter({ !$0.isWhitespace }) { return transcript }
-        return formatted
+        return coversTranscript(transcript, with: formatted) ? formatted : transcript
+    }
+
+    static func coversTranscript(_ transcript: String?, with positioned: String) -> Bool {
+        guard let transcript, !transcript.isEmpty else { return true }
+        return positioned.filter { !$0.isWhitespace } == transcript.filter { !$0.isWhitespace }
     }
 
     struct Recovery: Sendable {
@@ -346,7 +361,8 @@ enum ImageTextRecognition {
     static func recognizePositionedText(_ image: CGImage) async throws -> PositionedText {
         try Task.checkCancellation()
         let request = try textRequest(language: nil)
-        if let recovered = try await performWithPositions(request, on: image, positions: .characters, language: nil) {
+        if let recovered = try await performWithPositions(request, on: image, positions: .characters, language: nil,
+                                                        isComplete: { _ in true }, project: { text, _ in text }) {
             return recovered
         }
         try Task.checkCancellation()
@@ -365,23 +381,31 @@ enum ImageTextRecognition {
         return PositionedText(text: text, fragments: fragments)
     }
 
-    static func performWithPositions(_ request: VNRecognizeTextRequest, on image: CGImage, positions: TextPositions,
-                                     language: TranslationLanguage?) async throws -> PositionedText? {
+    static func performWithPositions<Value: Sendable>(
+        _ request: VNRecognizeTextRequest, on image: CGImage, positions: TextPositions,
+        language: TranslationLanguage?, isComplete: (Value) -> Bool,
+        project: @escaping @Sendable (PositionedText, String?) throws -> Value
+    ) async throws -> Value? {
         try Task.checkCancellation()
         guard ImageRecognitionWorker.isAvailable, ImageRecognitionWorker.canRecoverText(language: language) else {
             try await VisionRequestExecution.perform([request], on: image)
             return nil
         }
         let result = try await VisionRequestExecution.recognize([request], on: image, canRecoverText: true,
-                                                                isComplete: { _ in true }) {
+                                                                isComplete: isComplete) {
             let data = try CaptureExport.png(image, dpi: nil)
-            guard let recognized = try await ImageRecognitionWorker.recoverPositions(data, positions: positions, language: language)
+            guard let (positioned, transcript) = try await ImageRecognitionWorker.recoverPositions(
+                data, positions: positions, language: language)
             else { throw VisionRequestExecution.Failure.timedOut }
-            return recognized
+            return try project(positioned, transcript)
         }
         try Task.checkCancellation()
         switch result {
-        case .vision: return nil
+        case .vision(let supplement):
+            // Keep a partial layout only when the accurate scan has no usable text.
+            guard let supplement else { return nil }
+            let hasText = request.results?.contains { $0.topCandidates(1).first?.string.isEmpty == false } ?? false
+            return hasText ? nil : supplement
         case .recovered(let recognized): return recognized
         }
     }
@@ -465,8 +489,21 @@ enum ImageTextRecognition {
     }
 
     private static func visionLanguage(for language: TranslationLanguage) -> String? {
+        recognitionLocale(for: language, in: visionLanguages)
+    }
+
+    // Vision and Live Text often provide one region per script. Keep the actual
+    // system identifier, including for a regional selection made in a plugin.
+    static func recognitionLocale(for language: TranslationLanguage, in supported: [String]) -> String? {
+        if let exact = supported.first(where: { $0 == language.rawValue }) { return exact }
         let requested = Locale.Language(identifier: language.rawValue).minimalIdentifier
-        return visionLanguages.first { Locale.Language(identifier: $0).minimalIdentifier == requested }
+        if let equivalent = supported.first(where: { Locale.Language(identifier: $0).minimalIdentifier == requested }) {
+            return equivalent
+        }
+        return supported.first { code in
+            guard let option = TranslationLanguage(rawValue: code.replacingOccurrences(of: "_", with: "-")) else { return false }
+            return TranslationLanguagePair.matches(language, option)
+        }
     }
 
     enum RecognitionError: LocalizedError {

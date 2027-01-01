@@ -27,7 +27,7 @@ enum UserCacheDirectory {
 
     private static func isOwnedDirectory(_ url: URL) -> Bool {
         var info = stat()
-        return url.resolvingSymlinksInPath().path == url.path
+        return InventoryItem.physicalSystemPath(url.resolvingSymlinksInPath()).path == InventoryItem.physicalSystemPath(url).path
             && lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR && info.st_uid == getuid()
     }
 }

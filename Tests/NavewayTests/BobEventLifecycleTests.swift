@@ -51,7 +51,7 @@ struct BobEventLifecycleTests {
         let stop = ContinuousClock.now + .milliseconds(60)
         var events: [String] = []
         #expect(throws: CancellationError.self) {
-            try BobPluginWorker.evaluate(plugin,cancelled:{ ContinuousClock.now >= stop }) { events.append($0.text) }
+            try BobPluginWorker.evaluate(plugin, cancelled: { ContinuousClock.now >= stop }, onProgress: { events.append($0.text) })
         }
         #expect(events == ["cancelled"])
     }

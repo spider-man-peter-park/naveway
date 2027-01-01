@@ -28,7 +28,8 @@ struct SilentTranslationPreferences {
         if let source, source != "auto", sourceLanguage == nil {
             throw NavewayScriptRequest.Failure.languageUnavailable
         }
-        guard let targetID = target ?? targetLanguage ?? preferredLanguages.first else {
+        let selected = target ?? targetLanguage
+        guard let targetID = selected ?? preferredLanguages.first else {
             throw NavewayScriptRequest.Failure.languageUnavailable
         }
         if targetID == TranslationLanguagePair.automaticTarget {
@@ -37,8 +38,27 @@ struct SilentTranslationPreferences {
         guard let language = Self.language(from: targetID) else {
             throw NavewayScriptRequest.Failure.languageUnavailable
         }
-        return TranslationDirection(source: sourceLanguage, target: language, automaticallySelectedTarget: false)
+        let resolved = selected == nil ? Self.systemTarget(language) : language
+        var request = TranslationDirection(source: sourceLanguage, target: resolved, automaticallySelectedTarget: false)
             .request(text: input)
+        if resolved != language { request.systemTargetVariant = language.rawValue }
+        return request
+    }
+
+    // A Mac set to English in China can advertise en-CN. Only the implicit
+    // system choice may shed a region. Preserve the script and any known variant.
+    static func systemTarget(_ language: TranslationLanguage) -> TranslationLanguage {
+        guard !TranslationLanguage.allCases.contains(language),
+              Locale.Language(identifier: language.rawValue).region != nil else { return language }
+        let stripped = language.rawValue.split(separator: "-").dropLast().joined(separator: "-")
+        if let exact = TranslationLanguage(rawValue: stripped), TranslationLanguage.allCases.contains(exact),
+           TranslationLanguagePair.matches(language, exact) {
+            return exact
+        }
+        return TranslationLanguage.allCases.first { option in
+            let locale = Locale.Language(identifier: option.rawValue)
+            return locale.region == nil && TranslationLanguagePair.matches(language, option)
+        } ?? language
     }
 
     static func language(from identifier: String) -> TranslationLanguage? {
@@ -48,6 +68,29 @@ struct SilentTranslationPreferences {
         return TranslationLanguage.allCases.first {
             Locale.Language(identifier: $0.rawValue).maximalIdentifier == requested
         } ?? explicit
+    }
+}
+
+struct TranslationWidthPicker: View {
+    @AppStorage(QuickTranslationSizing.widthKey) private var stored = QuickTranslationSizing.defaultWidth
+    @Environment(\.locale) private var locale
+
+    var body: some View {
+        let width = QuickTranslationSizing.effectiveWidth(stored)
+        Picker("Translation Window Width", selection: Binding(get: { width }, set: { stored = $0 })) {
+            ForEach(QuickTranslationSizing.widthPresets, id: \.self) { value in
+                if value == QuickTranslationSizing.defaultWidth {
+                    Text("\(Int(value)) pt (Default)").tag(value)
+                } else {
+                    Text("\(Int(value)) pt").tag(value)
+                }
+            }
+            // Keep an exact drag size selected without snapping it to a preset.
+            if !QuickTranslationSizing.widthPresets.contains(width) {
+                let size = width.formatted(.number.precision(.fractionLength(0...2)).locale(locale))
+                Text("Custom · \(size) pt").tag(width)
+            }
+        }
     }
 }
 
@@ -116,6 +159,7 @@ struct TranslationPreferencesPane: View {
                 Picker("Quick Translation Position", selection: $translationWindowLocation) {
                     ForEach(ScriptPanelLocation.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
+                TranslationWidthPicker()
                 TranslationHeightPicker()
                 Picker("Quick OCR Position", selection: $ocrWindowLocation) {
                     ForEach(ScriptPanelLocation.allCases, id: \.self) { Text($0.title).tag($0) }
@@ -125,7 +169,7 @@ struct TranslationPreferencesPane: View {
             } header: {
                 Text("Quick Windows")
             } footer: {
-                Text("Drag the edges of the translation window to adjust its width. The height limit is a percentage of the available screen height.")
+                Text("The width applies the next time you open Quick Translation. You can also drag either side of the window. The height limit uses the available screen height.")
             }
             Section {
                 Toggle("Render Markdown", isOn: $rendersMarkdown)

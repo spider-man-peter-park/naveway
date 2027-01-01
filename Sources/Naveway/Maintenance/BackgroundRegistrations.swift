@@ -84,7 +84,7 @@ struct BackgroundRegistrationCatalog: Sendable {
         private var items: [RegisteredBackgroundItem] = []
         private var ids: Set<String> = []
         private var labels: Set<String> = []
-        private var overflowed = false
+        private var incomplete = false
         private var inEmbeddedList = false
 
         init(uid: uid_t, allowedTargetRoots: [URL] = []) {
@@ -97,8 +97,17 @@ struct BackgroundRegistrationCatalog: Sendable {
             if let prefix = ["records for uid", "items for uid"].first(where: { lower.hasPrefix($0) }) {
                 finishItem()
                 inEmbeddedList = false
-                let remainder = s.dropFirst(prefix.count).trimmingCharacters(in: CharacterSet(charactersIn: ": \t"))
-                section = Int(remainder.prefix { $0 == "-" || $0.isNumber })
+                section = nil
+                let suffix = s.dropFirst(prefix.count)
+                let remainder = suffix.trimmingCharacters(in: CharacterSet(charactersIn: ": \t"))
+                // Require the entire UID. A numeric prefix in an unknown header
+                // must never make the following section look like this account.
+                guard suffix.first == ":" || suffix.first?.isWhitespace == true,
+                      let number = Int(remainder.prefix { $0 != ":" && !$0.isWhitespace }) else {
+                    incomplete = true
+                    return
+                }
+                section = number
                 if section == Int(uid) { recognized = true }
                 return
             }
@@ -120,7 +129,7 @@ struct BackgroundRegistrationCatalog: Sendable {
                 if value.isEmpty {
                     finishItem()
                     inEmbeddedList = false
-                } else if inEmbeddedList, value.utf8.count <= 512 {
+                } else if inEmbeddedList {
                     protect(value)
                 }
                 return
@@ -129,13 +138,20 @@ struct BackgroundRegistrationCatalog: Sendable {
             if key == "uuid" { finishItem() }
             // Global records supply only identifier collisions. No global names or paths reach the UI.
             guard section == Int(uid) || key == "identifier" || key == "uuid" else { return }
+            if key == "identifier" {
+                guard !value.isEmpty, value.utf8.count <= 512,
+                      fields[key] == nil || fields[key] == value else {
+                    incomplete = true
+                    return
+                }
+            }
             if ["uuid","name","identifier","type","disposition","url","executable path"].contains(key), !value.isEmpty, value.utf8.count <= 512 {
                 fields[key] = value
             }
         }
 
         private mutating func protect(_ identifier: String) {
-            if labels.count >= 8_000 { overflowed = true; return }
+            if labels.count >= 8_000 || identifier.utf8.count > 512 { incomplete = true; return }
             labels.insert(identifier.lowercased())
         }
 
@@ -145,7 +161,7 @@ struct BackgroundRegistrationCatalog: Sendable {
             protect(identifier)
             guard section == Int(uid) else { return }
             let id = fields["uuid"] ?? identifier
-            guard items.count < 2_000 else { overflowed = true; return }
+            guard items.count < 2_000 else { incomplete = true; return }
             guard ids.insert(id).inserted else { return }
             let name = fields["name"].flatMap { $0 == "(null)" ? nil : $0 } ?? identifier
             items.append(.init(id: id, name: name, identifier: identifier,
@@ -174,7 +190,7 @@ struct BackgroundRegistrationCatalog: Sendable {
 
         mutating func finish() throws -> BackgroundRegistrationCatalog {
             finishItem()
-            guard recognized, !overflowed else { throw Failure.unrecognized }
+            guard recognized, !incomplete else { throw Failure.unrecognized }
             return BackgroundRegistrationCatalog(items: items.sorted { ($0.name, $0.id) < ($1.name, $1.id) },
                                                  protectedLabels: labels, policyPresent: policyPresent)
         }

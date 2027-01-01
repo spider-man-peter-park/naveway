@@ -86,12 +86,14 @@ final class NavewayMacServices: NSObject {
         try Task.checkCancellation()
         if try openInteractivePanel(request) { return "opened" }
         let revision = request.body.isSilent == true ? clipboard.changeCount : nil
+        var inputStillMatches: @MainActor () -> Bool = { true }
 
         // Silent scripts receive the full result even when a newer copy takes priority.
         func finish(_ text: String) throws -> String {
             try Task.checkCancellation()
             if let revision, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               clipboard.changeCount == revision {
+               clipboard.changeCount == revision, inputStillMatches(), clipboard.changeCount == revision {
+                try Task.checkCancellation()
                 _ = copyToClipboard(text, to: clipboard)
             }
             return text
@@ -105,10 +107,11 @@ final class NavewayMacServices: NSObject {
             case "ocrImage": result = try await ImageTextRecognition.recognizeOutput(request.image())
             case "snipOCR": result = try await ImageTextRecognition.recognizeOutput(selectScreenshot())
             case "pasteboardOCR":
-                guard let image = ImageTextRecognition.clipboardImage(from: clipboard) else {
+                guard let image = try? ImageTextRecognition.ClipboardImage(from: clipboard) else {
                     throw NavewayScriptRequest.Failure.invalidImage
                 }
-                result = try await ImageTextRecognition.recognizeOutput(image)
+                inputStillMatches = { image.isCurrent(on: clipboard) }
+                result = try await ImageTextRecognition.recognizeOutput(image.data)
             case "fileOCR":
                 let picker = NSOpenPanel()
                 picker.allowedContentTypes = [.image]
@@ -154,7 +157,10 @@ final class NavewayMacServices: NSObject {
             case .unavailable: throw NavewayScriptRequest.Failure.noSelection
             case .focusChanged: throw NavewayScriptRequest.Failure.cancelled
             }
-        case "pasteboardTranslate": source = try NavewayScriptRequest.validatedText(clipboard.string(forType: .string))
+        case "pasteboardTranslate":
+            guard let input = ClipboardTranslationInput(from: clipboard) else { throw NavewayScriptRequest.Failure.missingText }
+            source = try NavewayScriptRequest.validatedText(input.text)
+            inputStillMatches = { input.isCurrent(on: clipboard) }
         case "translateText": source = try NavewayScriptRequest.validatedText(request.body.text)
         case "translateImage": source = try await ImageTextRecognition.recognize(request.image(), mode: .textOnly)
         case "snipTranslate":
@@ -207,9 +213,14 @@ final class NavewayMacServices: NSObject {
               let requestedTarget = targetLanguage ?? Locale.preferredLanguages.first else {
             throw NavewayScriptRequest.Failure.languageUnavailable
         }
-        let target = requestedTarget == TranslationLanguagePair.automaticTarget
-            ? TranslationLanguagePair().target(for: SilentTranslationPreferences.language(from: source)).rawValue
-            : requestedTarget
+        let target: String
+        if requestedTarget == TranslationLanguagePair.automaticTarget {
+            target = TranslationLanguagePair().target(for: SilentTranslationPreferences.language(from: source)).rawValue
+        } else if targetLanguage == nil, let language = SilentTranslationPreferences.language(from: requestedTarget) {
+            target = SilentTranslationPreferences.systemTarget(language).rawValue
+        } else {
+            target = requestedTarget
+        }
         let from = Locale.Language(identifier: source), to = Locale.Language(identifier: target)
         if from.maximalIdentifier == to.maximalIdentifier { return text }
         let status = await LanguageAvailability().status(from: from, to: to)

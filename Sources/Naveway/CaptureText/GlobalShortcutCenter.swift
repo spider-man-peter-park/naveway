@@ -141,6 +141,9 @@ final class GlobalShortcutCenter: ObservableObject {
                 catch { errors[action] = error; continue }
             }
             bindings[action] = savedBinding(for: action)
+            // An inactive binding can still have a registration error. A
+            // disabled replacement will not go through install() in start().
+            errors[action] = nil
         }
         if let dispatch { start(dispatch) }
     }

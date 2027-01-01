@@ -95,6 +95,11 @@ struct CodexMetricsModelTests {
         #expect(display.earliestExpiry == next && !display.allExpiriesKnown)
         let zero = ResetCreditDisplay(.init(availableCount: 0, credits: cards), now: now, cached: false)
         #expect(zero.details == .inconsistent && zero.earliestExpiry == nil)
+        let repeated = ResetCreditDisplay(.init(availableCount: 2, credits: [cards[0], cards[0]]), now: now, cached: false)
+        #expect(repeated.details == .inconsistent && repeated.earliestExpiry == nil && !repeated.allExpiriesKnown)
+        let spent = ResetCredit(id: "a", resetType: "full", status: "used", expiresAt: next)
+        let conflicting = ResetCreditDisplay(.init(availableCount: 1, credits: [cards[0], spent]), now: now, cached: false)
+        #expect(conflicting.details == .inconsistent && conflicting.earliestExpiry == nil && !conflicting.allExpiriesKnown)
     }
 
     @Test func creditCoverageDistinguishesNoListAnEmptyListAndAReportedZero() {
@@ -537,6 +542,39 @@ struct CodexMetricsModelTests {
         #expect(model.accountError != nil)
         let requestedHomes = await fixture.requestedHomes
         #expect(requestedHomes == Array(repeating: home.resolvingSymlinksInPath().standardizedFileURL, count: 2))
+    }
+
+    @MainActor
+    @Test func cachedCreditDetailsKeepDuplicateWarningsWithoutStoringServerIdentifiers() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+        let now = Date()
+        let first = ResetCredit(id: "server-card-one", resetType: "full", status: "available",
+                                expiresAt: now.addingTimeInterval(90_000), description: "private-field")
+        let next = ResetCredit(id: "server-card-two", resetType: "full", status: "available",
+                               expiresAt: first.expiresAt)
+        let used = ResetCredit(id: first.id, resetType: "full", status: "used")
+        let readings = QuotaReads([[first, next, used], [first, next]].map { cards in
+            .success(QuotaSnapshot(fiveHour: nil, weekly: nil, updatedAt: now, source: .appServer,
+                                   resetCredits: .init(availableCount: 2, credits: cards)))
+        })
+        let live = CodexMetricsModel(home: home, defaults: defaults, readQuota: { _ in try await readings.next() })
+        for expected in [ResetCreditDisplay.Details.inconsistent, .complete] {
+            _ = try await live.refreshQuota(codexHome: home)
+            let current = try #require(live.readings.resetCreditSnapshot?.resetCredits)
+            #expect(ResetCreditDisplay(current, now: now, cached: false).details == expected)
+            let restored = cacheOnlyModel(home: home, defaults: defaults)
+            let cached = try #require(restored.readings.resetCreditSnapshot?.resetCredits)
+            let display = ResetCreditDisplay(cached, now: now, cached: true)
+            #expect(display.details == expected)
+            #expect(display.earliestExpiry == nil)
+            let cards = try #require(cached.credits)
+            #expect(Set(cards.map(\.id)).count == 2)
+            #expect(cards.map(\.status) == current.credits?.map(\.status))
+            #expect(cards.allSatisfy { $0.description == nil && $0.id != first.id && $0.id != next.id })
+        }
     }
 
     @MainActor

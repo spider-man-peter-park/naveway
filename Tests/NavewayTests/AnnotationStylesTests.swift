@@ -35,6 +35,26 @@ struct AnnotationStylesTests {
         return Array(bytes[offset..<offset + 4])
     }
 
+    @Test func dashedAndDottedShaftsKeepThePlainArrowheadConnected() throws {
+        let source = try fixture()
+        let mid = 48.5 / CGFloat(size)
+        var arrow = AnnotationMark(tool: .arrow, start: CGPoint(x: 9.5 / CGFloat(size), y: mid),
+                                   end: CGPoint(x: 77.5 / CGFloat(size), y: mid), weight: 2)
+        for stroke in [AnnotationStyle.Stroke.dashed, .dotted] {
+            arrow.style.stroke = stroke
+            let bytes = try raster(source, arrow)
+            // A 3 px stroke gives a 15 px head. Follow each wing all the way to the tip.
+            for dx in stride(from: 0, through: 14, by: 2) {
+                for y in [48 - dx / 2, 48 + dx / 2] {
+                    #expect(pixel(bytes, 77 - dx, y)[1] < 120)
+                }
+            }
+            let shaft = (10...55).map { pixel(bytes, $0, 48)[1] }
+            #expect(shaft.contains { $0 < 120 })
+            #expect(shaft.contains { $0 > 240 })
+        }
+    }
+
     @Test func shapeFillAndLineStylesChangeInteriorAndGaps() throws {
         let source = try fixture(), original = try raster(source)
         for tool in [AnnotationTool.rectangle, .oval] {
@@ -120,7 +140,7 @@ struct AnnotationStylesTests {
         }
         var measure = AnnotationMark(tool: .measure, start: label.start, end: label.end, style: label.style)
         measure.style.measurement = .area
-        measure.measurement = try #require(AnnotationMeasurement.resolve(measure, source: source))
+        measure.measurement = AnnotationMeasurement.resolve(measure, source: source)
         let baseline = try raster(source, measure)
         measure.style.textBackground = nil
         measure.style.textOutline = nil
@@ -228,7 +248,7 @@ struct AnnotationStylesTests {
                                       label: tool == .step ? "72" : "图 7")
             if tool == .measure {
                 mark.style.measurement = .horizontal
-                mark.measurement = try #require(AnnotationMeasurement.resolve(mark, source: source))
+                mark.measurement = AnnotationMeasurement.resolve(mark, source: source)
             }
             mark.style.fontSize = 16
             for arrow in tool == .text ? [false, true] : [false] {

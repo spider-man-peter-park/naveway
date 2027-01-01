@@ -382,6 +382,63 @@ struct DiskMapTests {
         #expect(alerts.state == .monitoring && checks >= 3)
     }
 
+    @MainActor @Test func lateTrashNotificationIsWithdrawnOnRevocationOrExplicitStop() async throws {
+        for revoke in [true, false] {
+            let f = try Fixture()
+            let suite = "naveway.trash." + UUID().uuidString
+            let defaults = try #require(UserDefaults(suiteName: suite))
+            let trash = try #require(DiskMapScope.homeTrash(home: f.root).trashFolder)
+            _ = try f.file("Before", bytes: 3, in: trash)
+            var allowed = true
+            var pending: CheckedContinuation<Void, Never>?
+            var withdrawn: [String] = []
+            let alerts = TrashReminders(home: f.root, defaults: defaults, allowed: { allowed },
+                                        withdraw: { withdrawn.append($0) }, deliver: { _ in
+                await withCheckedContinuation { pending = $0 }
+            })
+            defer {
+                alerts.update(.off)
+                pending?.resume()
+                defaults.removePersistentDomain(forName: suite)
+                f.clean()
+            }
+            alerts.update(.additions)
+            try await waitUntil { alerts.state == .monitoring }
+            _ = try f.file("After", bytes: 3, in: trash)
+            try await waitUntil { pending != nil }
+            if revoke {
+                allowed = false
+                alerts.recheckPermission()
+                try await waitUntil { alerts.state == .notifications }
+            } else {
+                alerts.update(.off)
+            }
+            #expect(withdrawn.isEmpty)
+            pending?.resume()
+            pending = nil
+            try await waitUntil { !withdrawn.isEmpty }
+            #expect(withdrawn == [TrashReminders.identifier])
+            #expect(alerts.state == (revoke ? .notifications : .off))
+        }
+    }
+
+    @MainActor @Test func repeatedTrashPreferenceKeepsThePendingAddition() async throws {
+        let f = try Fixture()
+        let suite = "naveway.trash." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let trash = try #require(DiskMapScope.homeTrash(home: f.root).trashFolder)
+        _ = try f.file("Before", bytes: 3, in: trash)
+        var delivered = 0
+        let alerts = TrashReminders(home: f.root, defaults: defaults, allowed: { true }, deliver: { _ in delivered += 1 })
+        defer { alerts.update(.off); defaults.removePersistentDomain(forName: suite); f.clean() }
+        alerts.update(.additions)
+        try await waitUntil { alerts.state == .monitoring }
+        _ = try f.file("After", bytes: 3, in: trash)
+        alerts.update(.additions)
+        #expect(alerts.state == .monitoring)
+        try await waitUntil { delivered == 1 }
+    }
+
     @MainActor @Test func delayedPermissionChecksCannotPauseANewerTrashWatch() async throws {
         let f = try Fixture()
         let suite = "naveway.trash." + UUID().uuidString

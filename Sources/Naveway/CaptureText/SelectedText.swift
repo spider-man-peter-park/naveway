@@ -3,9 +3,16 @@ import ApplicationServices
 
 enum SelectedText {
     @MainActor
-    static func read(includesReplacement: Bool, isTrusted: () -> Bool = AXIsProcessTrusted) async -> AccessibilitySelectionRead {
-        guard isTrusted() else { return AccessibilitySelectionRead(response: .permissionRequired) }
-        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    static func read(includesReplacement: Bool, authorization: AccessibilityAuthorization = .system,
+                     foreground: () -> NSRunningApplication? = { NSWorkspace.shared.frontmostApplication }) async -> AccessibilitySelectionRead {
+        let source = foreground()
+        guard authorization.permits(bundleID: source?.bundleIdentifier) else {
+            return AccessibilitySelectionRead(response: .permissionRequired)
+        }
+        guard let source, !source.isTerminated, source.processIdentifier > 0 else {
+            return AccessibilitySelectionRead(response: .focusChanged)
+        }
+        let frontmostPID = source.processIdentifier
         let worker = Task.detached(priority: .userInitiated) {
             AXTextSelection.read(fallbackPID: frontmostPID, includesReplacement: includesReplacement)
         }
@@ -14,10 +21,12 @@ enum SelectedText {
         } onCancel: {
             worker.cancel()
         }
-        guard !Task.isCancelled, frontmostPID == NSWorkspace.shared.frontmostApplication?.processIdentifier else {
+        guard !Task.isCancelled, !source.isTerminated, frontmostPID == foreground()?.processIdentifier else {
             return AccessibilitySelectionRead(response: .focusChanged)
         }
-        guard isTrusted() else { return AccessibilitySelectionRead(response: .permissionRequired) }
+        guard authorization.permits(bundleID: source.bundleIdentifier) else {
+            return AccessibilitySelectionRead(response: .permissionRequired)
+        }
         return result
     }
 }

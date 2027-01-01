@@ -83,9 +83,8 @@ struct StartupLocations: Sendable {
         guard agent.root.path == expected.path else { throw CocoaError(.fileWriteNoPermission) }
         try agent.file.verify(in: expected, directory: false, unchanged: true)
         let matches = inventory().items.filter { $0.agent.label == agent.label }
-        guard matches.count == 1, let match = matches.first, match.agent.file.url == agent.file.url,
-              match.agent.file.matchesVersion(of: agent.file),
-              Self.mayChange(match, uid: uid, registrations: registrations) else {
+        guard matches.count == 1, let match = matches.first,
+              Self.mayChange(match, uid: uid, registrations: registrations), match.agent.matchesReview(agent) else {
             throw CocoaError(.fileWriteNoPermission, userInfo: [NSLocalizedDescriptionKey: Self.changedMessage])
         }
         return match

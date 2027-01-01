@@ -52,10 +52,16 @@ struct RecordingRegionGeometry {
         guard !selection.isNull, !selection.isEmpty else { return nil }
         let pixelWidth = displaySize.width * scale
         let pixelHeight = displaySize.height * scale
-        let x = (selection.minX * pixelWidth).rounded(.down)
-        let y = (selection.minY * pixelHeight).rounded(.down)
-        width = Int((selection.maxX * pixelWidth).rounded(.down) - x) / 2 * 2
-        height = Int((selection.maxY * pixelHeight).rounded(.down) - y) / 2 * 2
+        // Normalizing a window and adding its extent can put an integer edge a few
+        // floating-point steps below the original pixel. Preserve real subpixel crops.
+        func edge(_ coordinate: CGFloat) -> CGFloat {
+            let nearest = coordinate.rounded()
+            return abs(nearest - coordinate) <= 4 * coordinate.ulp ? nearest : coordinate.rounded(.down)
+        }
+        let x = edge(selection.minX * pixelWidth)
+        let y = edge(selection.minY * pixelHeight)
+        width = Int(edge(selection.maxX * pixelWidth) - x) / 2 * 2
+        height = Int(edge(selection.maxY * pixelHeight) - y) / 2 * 2
         guard width >= 16, height >= 16 else { return nil }
         sourceRect = CGRect(x: x / scale, y: y / scale,
                             width: CGFloat(width) / scale, height: CGFloat(height) / scale)

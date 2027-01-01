@@ -42,6 +42,48 @@ struct BobUpdateReview: Identifiable {
         return Self(installed: installed, package: package, source: package.id + ".bobplugin")
     }
 
+    // A menu entry can survive an update but cease to be valid for the
+    // selected model. The review and the store must check the same values.
+    var carriedOptions: [String: String] {
+        let old = Dictionary(uniqueKeysWithValues: (installed.package.info.options ?? []).map { ($0.id, $0) })
+        var result = [String: String]()
+        for field in package.info.options ?? [] {
+            guard !field.secret, old[field.id]?.secret == false, old[field.id]?.type == field.type,
+                  let value = installed.options[field.id] else { continue }
+            // Keep a removed model option visible until the user replaces it.
+            if field.type == "menu", field.navewayMenuByModel == nil,
+               field.menuValues?.contains(where: { $0.value == value }) != true { continue }
+            result[field.id] = value
+        }
+        return result
+    }
+
+    var modelMenus: [BobPluginOption] {
+        let needsDelivery = package.info.generation?.thinkingRequiresStream(model: carriedOptions["model"]) == true
+        return (package.info.options ?? []).filter {
+            $0.type == "menu" && ($0.navewayMenuByModel != nil || (needsDelivery && $0.id == "responseMode"))
+        }
+    }
+
+    var needsPromptCorrection: Bool {
+        package.info.supportsCustomPrompt && BobTranslationPrompt.validationError(carriedOptions) != nil
+    }
+
+    func optionsForInstallation(corrected: [String: String]?) throws -> [String: String] {
+        let info = package.info
+        var result = carriedOptions
+        if let corrected, info.modelSettingsError(result) != nil {
+            // Only the controls in the update review can change. Private
+            // options never enter the serialized public settings.
+            var keys = Set(modelMenus.map(\.id))
+            keys.formUnion(info.generation?.keys ?? [])
+            if needsPromptCorrection { keys.formUnion(["promptMode", "rolePrompt", "userPrompt"]) }
+            for key in keys { result[key] = corrected[key] }
+        }
+        if let error = info.modelSettingsError(result) { throw BobPluginFailure(error) }
+        return result
+    }
+
     var changes: [ScopeChange] {
         let old = installed.package.info, new = package.info
         let before = Dictionary(uniqueKeysWithValues:(old.options ?? []).map { ($0.id,$0) })

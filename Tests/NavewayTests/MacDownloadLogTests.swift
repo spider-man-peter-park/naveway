@@ -56,6 +56,57 @@ struct MacDownloadLogTests {
         #expect(fixture.journal.snapshot().receipts.isEmpty)
     }
 
+    @Test func aTruncatedOrInvalidDatabaseDoesNotOfferRemoval() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        let source = try Data(contentsOf: fixture.file)
+        var invalid = source
+        invalid[16] = 3
+        invalid[17] = 0
+        for damaged in [source.prefix(16), source.dropLast(), invalid] {
+            try damaged.write(to: fixture.file)
+            #expect(throws: MacDownloadLog.Failure.unavailable) { try MacDownloadLog.load(home: fixture.home) }
+            #expect(try Data(contentsOf: fixture.file) == damaged)
+        }
+        #expect(fixture.journal.snapshot().receipts.isEmpty)
+    }
+
+    @Test func aMissingOrOutdatedPageCountDoesNotHideAnOtherwiseCompleteFile() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        var bytes = try Data(contentsOf: fixture.file)
+        bytes.replaceSubrange(28..<32, with: [0, 0, 0, 0])
+        try bytes.write(to: fixture.file)
+        #expect(try MacDownloadLog.load(home: fixture.home) != nil)
+        bytes.replaceSubrange(28..<32, with: [255, 255, 255, 255])
+        try bytes.write(to: fixture.file)
+        #expect(throws: MacDownloadLog.Failure.unavailable) { try MacDownloadLog.load(home: fixture.home) }
+        bytes[92] ^= 1
+        try bytes.write(to: fixture.file)
+        #expect(try MacDownloadLog.load(home: fixture.home) != nil)
+        #expect(try Data(contentsOf: fixture.file) == bytes)
+    }
+
+    @Test func rejectsUnsupportedReadSchemaAndEncodingNumbersWithoutOpeningTheDatabase() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.home) }
+        let original = try Data(contentsOf: fixture.file)
+        for (offset, value) in [(18, 0), (19, 0), (19, 3), (44, 1), (47, 5), (56, 1), (59, 255)] {
+            var invalid = original
+            invalid[offset] = UInt8(value)
+            try invalid.write(to: fixture.file)
+            #expect(throws: MacDownloadLog.Failure.unavailable) {
+                try MacDownloadLog.load(home: fixture.home)
+            }
+            #expect(try Data(contentsOf: fixture.file) == invalid)
+        }
+        // A newer writer alone need not prevent a read-only header review.
+        var readable = original
+        readable[18] = 3
+        try readable.write(to: fixture.file)
+        #expect(try MacDownloadLog.load(home: fixture.home) != nil)
+    }
+
     @Test func rejectsSubstituteFilesAndShowsMissingAsEmpty() throws {
         let fixture = try makeFixture()
         let files = FileManager.default

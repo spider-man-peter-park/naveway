@@ -65,6 +65,22 @@ struct TranslationComparisonTests {
         #expect(results.map(\.outcome) == [.cancelled])
     }
 
+    @Test func cancelledDirectTranslationCannotStartOrReturnALateResult() async {
+        let request = TranslationComparisonRequest(text: "hello", sourceLanguage: "en", targetLanguage: "fr")
+        for cancelledAtStart in [true, false] {
+            let adapter = service("fixture") { _ in
+                #expect(!cancelledAtStart)
+                withUnsafeCurrentTask { $0?.cancel() }
+                return .init(text: "late")
+            }
+            let task = Task {
+                if cancelledAtStart { withUnsafeCurrentTask { $0?.cancel() } }
+                return try await adapter.translate(request)
+            }
+            await #expect(throws: CancellationError.self) { try await task.value }
+        }
+    }
+
     @Test func comparisonPreservesTheTemplateAndArgumentsOfAProviderFailure() async throws {
         let request = TranslationComparisonRequest(text: "Fixture text", sourceLanguage: "en", targetLanguage: "fr")
         let selection = try TranslationComparisonSelection([
@@ -154,6 +170,24 @@ struct TranslationComparisonTests {
             .init(text: "hello", sourceLanguage: nil, targetLanguage: "fr", automaticallySelectedTarget: true)
         ] {
             #expect(plan.retry(.init(service: manual, request: other, outcome: .cancelled)) == nil)
+        }
+    }
+
+    @Test func retryAndOnDemandRetainTheExactTextAndRegionalTarget() throws {
+        let request = TranslationComparisonRequest(text: "Café", sourceLanguage: "fr", targetLanguage: "en",
+                                                   systemTargetVariant: "en-CN")
+        let id = service("manual").identity
+        let plan = TranslationComparisonPlan(request: request, identities: [id], onDemand: [id.id])
+        let once = try #require(plan.requestOnDemand(id))
+        #expect(once.systemTargetVariant == "en-CN")
+        let retry = try #require(plan.retry(.init(service: id, request: once, outcome: .cancelled)))
+        #expect(retry.id != once.id && retry.systemTargetVariant == "en-CN")
+        let edited = TranslationComparisonRequest(text: "Cafe\u{301}", sourceLanguage: "fr", targetLanguage: "en",
+                                                  systemTargetVariant: "en-CN")
+        var otherRegion = request
+        otherRegion.systemTargetVariant = "en-FR"
+        for changed in [edited, otherRegion] {
+            #expect(plan.retry(.init(service: id, request: changed, outcome: .failed("Offline"))) == nil)
         }
     }
 

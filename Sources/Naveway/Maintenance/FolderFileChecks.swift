@@ -22,30 +22,12 @@ struct FolderScanExclusions: Sendable {
 
 // The same folder can be checked hundreds of times during a single comparison or preflight.
 struct FolderFileChecks: Sendable {
-    private struct Version: Equatable {
-        let identity: InventoryItem.Identity
-        let modifiedSeconds: Int
-        let modifiedNanoseconds: Int
-        let changedSeconds: Int
-        let changedNanoseconds: Int
-
-        init(_ folder: URL) throws {
-            guard let info = try InventoryItem.attributes(at: folder), info.st_mode & S_IFMT == S_IFDIR
-            else { throw ComparisonFolders.Failure.changed }
-            identity = .init(device: info.st_dev, inode: info.st_ino)
-            modifiedSeconds = info.st_mtimespec.tv_sec
-            modifiedNanoseconds = info.st_mtimespec.tv_nsec
-            changedSeconds = info.st_ctimespec.tv_sec
-            changedNanoseconds = info.st_ctimespec.tv_nsec
-        }
-    }
-
     private struct Markers {
-        let version: Version
+        let version: DirectoryListingVersion
         let names: Set<String>
         let caseSensitive: Bool
 
-        init(in folder: URL, version: Version) throws {
+        init(in folder: URL, version: DirectoryListingVersion) throws {
             self.version = version
             let entries = try FileManager.default.contentsOfDirectory(atPath: folder.path)
             let targets = DownloadedItem.ProgressFiles.targets(in: entries)
@@ -62,11 +44,11 @@ struct FolderFileChecks: Sendable {
     private let listings = OSAllocatedUnfairLock(initialState: [URL: Markers]())
 
     private func markers(in directory: URL) throws -> Markers {
-        let version = try Version(directory)
+        guard let version = try DirectoryListingVersion(directory) else { throw ComparisonFolders.Failure.changed }
         if let known = listings.withLock({ $0[directory] }), version == known.version { return known }
         // Keep disk reads outside the lock. A marker can appear even after the review opens.
         let fresh = try Markers(in: directory, version: version)
-        guard try Version(directory) == version else { throw ComparisonFolders.Failure.changed }
+        guard try DirectoryListingVersion(directory) == version else { throw ComparisonFolders.Failure.changed }
         listings.withLock {
             if $0.count >= 256 { $0.removeAll(keepingCapacity: true) }
             $0[directory] = fresh

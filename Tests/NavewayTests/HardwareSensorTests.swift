@@ -1,7 +1,40 @@
+import Foundation
 import Testing
 @testable import Naveway
 
 struct HardwareSensorTests {
+    @Test func diskCacheMaintenanceChecksTheFixedCommandAndDistinguishesExitFromLaunchFailure() async throws {
+        // Inspect the invocation only. Never run a cache purge from a test.
+        try await DiskCacheRelease.run { process in
+            #expect(process.executableURL?.path == "/usr/sbin/purge")
+            #expect(process.arguments?.isEmpty != false)
+            #expect(process.standardInput as? FileHandle === FileHandle.nullDevice)
+            #expect(process.standardOutput as? FileHandle === FileHandle.nullDevice)
+            #expect(process.standardError as? FileHandle === FileHandle.nullDevice)
+            return 0
+        }
+        do {
+            try await DiskCacheRelease.run { _ in 77 }
+            Issue.record("An unsuccessful maintenance command appeared to succeed")
+        } catch DiskCacheRelease.Failure.declined(let status) {
+            #expect(status == 77)
+        }
+        await #expect(throws: CocoaError.self) {
+            try await DiskCacheRelease.run { _ in throw CocoaError(.executableNotLoadable) }
+        }
+    }
+
+    @Test func cancellingBeforeDiskCacheMaintenanceDoesNotStartAnyProcess() async {
+        let request = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await DiskCacheRelease.run { _ in
+                Issue.record("An already cancelled action tried to start maintenance")
+                return 0
+            }
+        }
+        await #expect(throws: CancellationError.self) { try await request.value }
+    }
+
     @Test func chipProfilesUseDistinctCaseSensitiveCPUProbeKeys() {
         let m1 = CPUTemperatureKeys.keys(for: "Apple M1 Max")
         #expect(m1.count == 30)

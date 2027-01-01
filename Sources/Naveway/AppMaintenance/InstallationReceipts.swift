@@ -185,7 +185,7 @@ struct ReviewedLeftover: Sendable, Identifiable {
 
     init(_ file: OrphanedAppDataItem) throws {
         try Task.checkCancellation()
-        try file.item.verify(in: file.root, directory: file.isDirectory, unchanged: true)
+        try file.item.verifyReviewed(in: file.root, directory: file.isDirectory)
         try file.item.verifyReadable()
         self.file = file
         if file.isDirectory {
@@ -209,7 +209,7 @@ struct ReviewedLeftover: Sendable, Identifiable {
     }
 
     func verifyReady() throws {
-        try file.item.verify(in: file.root, directory: file.isDirectory, unchanged: true)
+        try file.item.verifyReviewed(in: file.root, directory: file.isDirectory)
         try file.item.verifyReadable()
         try directory?.verifyReady()
         try Task.checkCancellation()

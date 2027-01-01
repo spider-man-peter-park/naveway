@@ -34,6 +34,16 @@ struct RecordingDraftPicker: View {
                 }.disabled(index + 1 == entries.count)
             }
             .labelStyle(.iconOnly)
+        } else if entries.first == selected {
+            // The format picker describes the next recording. Keep the current
+            // draft identifiable even after saving the second-to-last one.
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("Unsaved Draft").fontWeight(.medium)
+                Text(verbatim: selected.details(in: locale)).foregroundStyle(.secondary)
+            }
+            .font(.callout)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityElement(children: .combine)
         }
     }
 }

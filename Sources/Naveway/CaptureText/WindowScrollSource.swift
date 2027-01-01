@@ -88,7 +88,7 @@ struct PinnedWindowScrollSource {
         config.ignoreShadowsSingleWindow = true
         config.ignoreGlobalClipSingleWindow = true
         if #available(macOS 14.2, *) { config.includeChildWindows = false }
-        let frame = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        let frame = try await PinnedDisplayCapture.captureImage(contentFilter: filter, configuration: config)
         if target.coverage.displays.count > 1 { _ = try await verifiedFilter() }
         else { try target.validate() }
         guard frame.width == config.width, frame.height == config.height else { throw WindowScrollTarget.Failure.changed }

@@ -68,6 +68,7 @@ final class TrashReminders {
     static let key = "naveway.trash.reminders"
     static let shared = TrashReminders(home: FileManager.default.homeDirectoryForCurrentUser, defaults: .standard,
         allowed: { await NavewayNotifications.shared.isAuthorized() },
+        withdraw: ReviewNotificationDelivery.withdrawSystemRequest,
         deliver: { try await UNUserNotificationCenter.current().add($0) })
 
     private(set) var rule: TrashReminderRule
@@ -75,17 +76,18 @@ final class TrashReminders {
     private let home: URL
     private let defaults: UserDefaults
     private let allowed: () async -> Bool
-    private let deliver: (UNNotificationRequest) async throws -> Void
+    private let delivery: ReviewNotificationDelivery
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var activation: AnyCancellable?
     @ObservationIgnored private var permissionCheck: Task<Void, Never>?
 
     init(home: URL, defaults: UserDefaults, allowed: @escaping () async -> Bool,
-         deliver: @escaping (UNNotificationRequest) async throws -> Void) {
+         withdraw: @escaping ReviewNotificationDelivery.Withdraw = { _ in },
+         deliver: @escaping ReviewNotificationDelivery.Submit) {
         self.home = home
         self.defaults = defaults
         self.allowed = allowed
-        self.deliver = deliver
+        delivery = ReviewNotificationDelivery(submit: deliver, withdraw: withdraw)
         rule = TrashReminderRule(rawValue: defaults.integer(forKey: Self.key)) ?? .off
         activation = NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             .receive(on: DispatchQueue.main)
@@ -108,6 +110,7 @@ final class TrashReminders {
             if authorized && state == .notifications {
                 self.start()
             } else if !authorized && state == .monitoring {
+                self.delivery.invalidate()
                 self.task?.cancel()
                 self.task = nil
                 self.state = .notifications
@@ -116,18 +119,20 @@ final class TrashReminders {
     }
 
     func update(_ value: TrashReminderRule) {
+        if value == rule && (state == .checking || state == .monitoring) { return }
         rule = value
         defaults.set(value.rawValue, forKey: Self.key)
         start()
     }
 
     func start() {
+        delivery.invalidate()
         permissionCheck?.cancel()
         permissionCheck = nil
         task?.cancel()
         guard rule != .off else { task = nil; state = .off; return }
         state = .checking
-        task = Task { [weak self, home, rule, allowed, deliver] in
+        task = Task { [weak self, home, rule, allowed, delivery] in
             guard await allowed() else {
                 if !Task.isCancelled { self?.state = .notifications }
                 return
@@ -174,7 +179,7 @@ final class TrashReminders {
                     defer { last = next }
                     guard rule.shouldNotify(from: last, to: next) else { continue }
                     do {
-                        try await deliver(Self.request(rule: rule, bytes: next.bytes))
+                        try await delivery.post(Self.request(rule: rule, bytes: next.bytes))
                     } catch {
                         if !Task.isCancelled { self?.state = .failed }
                         return

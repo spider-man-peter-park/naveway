@@ -39,7 +39,7 @@ struct SketchDocumentVersions: Sendable {
 
     func verifyDocument() throws {
         do {
-            try document.verify(in: document.url.deletingLastPathComponent(), directory: false, unchanged: true)
+            try document.verifyReviewed(in: document.url.deletingLastPathComponent())
         } catch {
             throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "This file changed. Refresh the list."])
         }

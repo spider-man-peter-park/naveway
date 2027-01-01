@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import Testing
 @testable import Naveway
 
@@ -25,6 +26,168 @@ struct CaptureAutomationTests {
 
     private let recipient = CaptureAutomationReceiver(applicationURL: URL(fileURLWithPath: "/private/tmp/Receiver.app"),
                                                       bundleIdentifier: "example.naveway.receiver", name: "Fixture Receiver")
+
+    @MainActor private final class RequestWindow: NSWindow {
+        var shown = true
+        var actions: [String] = []
+        override var isVisible: Bool { shown }
+        override func orderOut(_ sender: Any?) { actions.append("hide"); shown = false }
+        override func orderFront(_ sender: Any?) { actions.append("show"); shown = true }
+        override func makeKeyAndOrderFront(_ sender: Any?) { actions.append("focus"); shown = true }
+    }
+
+    @MainActor private func requestWindow() -> RequestWindow {
+        _ = NSApplication.shared
+        return RequestWindow(contentRect: .zero, styleMask: .titled, backing: .buffered, defer: true)
+    }
+
+    @MainActor private func sessionBeforeReturn() -> CaptureAutomationSession {
+        CaptureAutomationSession(resolve: { _ in recipient }, write: { _ in Issue.record("Unexpected copy"); return nil },
+            clipboardIsCurrent: { _ in false }, open: { _, _ in Issue.record("Unexpected callback") },
+            recognize: { _ in "Local text" })
+    }
+
+    @MainActor @Test func compactRequestKeepsEnoughRoomToInspectTheScreenshot() async throws {
+        _ = NSApplication.shared
+        let session = sessionBeforeReturn()
+        session.receive(try #require(CaptureAutomationRequest(url: url())))
+        let token = try #require(session.request?.token)
+        func minimumHeight() -> CGFloat {
+            let content = CaptureAutomationView(session: session, capture: { _ in nil }, openRecorder: { _ in })
+            let renderer = ImageRenderer(content: content)
+            renderer.proposedSize = .init(width: 440, height: 0)
+            var height: CGFloat = 0
+            renderer.render { size, _ in height = size.height }
+            return height
+        }
+        await session.selectRegion(for: token) { nil }
+        let cancelled = minimumHeight()
+        await session.selectRegion(for: token, again: true) { try png() }
+        guard case .review(.screenshot) = session.phase else { Issue.record("Missing preview"); return }
+        #expect(minimumHeight() >= cancelled + 150)
+    }
+
+    @MainActor @Test(arguments: ["screenshot", "ocr"])
+    func pickerReturnsToTheRequestEvenIfItLostKeyBeforeSelection(action: String) async throws {
+        let owner = requestWindow()
+        let focus = CaptureRequestWindow { true }
+        focus.anchor = owner.contentView
+        let session = sessionBeforeReturn()
+        session.receive(try #require(CaptureAutomationRequest(url: url(action: action))))
+        let token = try #require(session.request?.token)
+        #expect(!owner.isKeyWindow)
+        await session.selectRegion(for: token) {
+            try await focus.select(for: session) {
+                #expect(!owner.isVisible)
+                return nil
+            }
+        }
+        guard case .outcome(.cancelled) = session.phase else { Issue.record("Missing cancellation"); return }
+        #expect(owner.actions == ["hide", "focus"])
+        await session.selectRegion(for: token, again: true) {
+            try await focus.select(for: session) { try png() }
+        }
+        guard case .review = session.phase else { Issue.record("Missing replacement preview"); return }
+        #expect(session.request?.token != token)
+        #expect(owner.actions == ["hide", "focus", "hide", "focus"])
+    }
+
+    @MainActor @Test(arguments: ["screenshot", "ocr"])
+    func cancelledPickerOrRecognitionReturnsOnlyCancellation(action: String) async throws {
+        let command = try #require(CaptureAutomationRequest(url: url(action: action)))
+        var callbacks = [URL]()
+        let session = CaptureAutomationSession(resolve: { _ in recipient },
+            write: { _ in Issue.record("Cancelled capture reached the clipboard"); return nil },
+            clipboardIsCurrent: { _ in false }, open: { url, _ in callbacks.append(url) },
+            recognize: { _ in throw CancellationError() })
+        session.receive(command)
+        let token = try #require(session.request?.token)
+        await session.selectRegion(for: token) {
+            if action == "screenshot" { throw CocoaError(.userCancelled) }
+            return try png()
+        }
+        #expect(session.message == nil)
+        #expect(session.canReselectRegion)
+        #expect(await session.returnToApp(for: token))
+        #expect(callbacks == [command.callback(status: .cancelled, type: nil)])
+    }
+
+    @MainActor @Test(arguments: ["screenshot", "ocr"])
+    func lateImageOrTextAfterTaskCancellationCannotBecomeAPreview(action: String) async throws {
+        let session = CaptureAutomationSession(resolve: { _ in recipient }, write: { _ in nil },
+            clipboardIsCurrent: { _ in false }, open: { _, _ in },
+            onScreenshotReady: { _ in Issue.record("Cancelled screenshot was announced") },
+            recognize: { _ in
+                withUnsafeCurrentTask { $0?.cancel() }
+                return "Late text"
+            })
+        session.receive(try #require(CaptureAutomationRequest(url: url(action: action))))
+        let token = try #require(session.request?.token)
+        let image = try png()
+        await Task { @MainActor in
+            await session.selectRegion(for: token) {
+                if action == "screenshot" { withUnsafeCurrentTask { $0?.cancel() } }
+                return image
+            }
+        }.value
+        guard case .outcome(.cancelled) = session.phase else { Issue.record("Late result was published"); return }
+        #expect(session.message == nil)
+        #expect(session.canReselectRegion)
+    }
+
+    @MainActor @Test func pickerFailureAfterAnAppSwitchRestoresVisibilityWithoutTakingFocus() async throws {
+        var active = true
+        let owner = requestWindow()
+        let focus = CaptureRequestWindow { active }
+        focus.anchor = owner.contentView
+        let session = sessionBeforeReturn()
+        session.receive(try #require(CaptureAutomationRequest(url: url(action: "ocr"))))
+        let token = try #require(session.request?.token)
+        await session.selectRegion(for: token) {
+            try await focus.select(for: session) {
+                active = false
+                throw CaptureAutomationSession.Failure.permission
+            }
+        }
+        guard case .outcome(.failed) = session.phase else { Issue.record("Missing failure"); return }
+        #expect(owner.isVisible && owner.actions == ["hide", "show"])
+    }
+
+    @MainActor @Test func closingAndReusingTheRequestWindowInvalidatesPendingFocus() async throws {
+        let owner = requestWindow()
+        let focus = CaptureRequestWindow { true }
+        focus.anchor = owner.contentView
+        let session = sessionBeforeReturn()
+        let command = try #require(CaptureAutomationRequest(url: url()))
+        session.receive(command)
+        let token = try #require(session.request?.token)
+        await session.selectRegion(for: token) {
+            try await focus.select(for: session) {
+                session.close()
+                #expect(session.receive(command))
+                return try png()
+            }
+        }
+        #expect(owner.actions == ["hide"])
+        #expect(session.request?.token != token)
+        guard case .approval = session.phase else { Issue.record("The replacement request changed"); return }
+    }
+
+    @MainActor @Test func detachedRequestCannotHideOrReopenAnotherWindow() async throws {
+        let original = requestWindow(), replacement = requestWindow()
+        let focus = CaptureRequestWindow { true }
+        let session = sessionBeforeReturn()
+        session.receive(try #require(CaptureAutomationRequest(url: url())))
+        let token = try #require(session.request?.token)
+        await session.selectRegion(for: token) {
+            try await focus.select(for: session) { Issue.record("Missing window started capture"); return nil }
+        }
+        focus.anchor = original.contentView
+        await session.selectRegion(for: token, again: true) {
+            try await focus.select(for: session) { focus.anchor = replacement.contentView; return nil }
+        }
+        #expect(original.actions == ["hide"] && replacement.actions.isEmpty)
+    }
 
     @Test func requestsRequireExactRouteAndBuildMetadataOnlyCallback() throws {
         let request = try #require(CaptureAutomationRequest(url: url(action: "ocr", id: "Case_1.ok")))
@@ -179,7 +342,7 @@ struct CaptureAutomationTests {
         var opened: [URL] = []
         var shown: [UUID] = []
         let session = CaptureAutomationSession(resolve: { _ in recipient }, write: { $0.write(to: board) ? board.changeCount : nil },
-            clipboardIsCurrent: { board.changeCount == $0 }, open: { url, _ in opened.append(url) },
+            clipboardIsCurrent: { $0.isCurrent(on: board) }, open: { url, _ in opened.append(url) },
             onScreenshotReady: { shown.append($0) }, recognize: { _ in "" })
         let command = try #require(CaptureAutomationRequest(url: url(id: "retake-1")))
         session.receive(command)
@@ -246,6 +409,46 @@ struct CaptureAutomationTests {
         #expect(await !session.returnToApp(for: original))
     }
 
+    @MainActor @Test func aCancelledRetakeWaitingToStartKeepsTheReviewedSelection() async throws {
+        let session = sessionBeforeReturn()
+        session.receive(try #require(CaptureAutomationRequest(url: url(action: "ocr"))))
+        let token = try #require(session.request?.token)
+        await session.selectRegion(for: token) { try png() }
+        let retake = Task { @MainActor in
+            await session.selectRegion(for: token, again: true) { Issue.record("Unexpected picker"); return nil }
+        }
+        retake.cancel()
+        await retake.value
+        #expect(session.request?.token == token)
+        guard case .review(.text("Local text")) = session.phase else { Issue.record("Lost preview"); return }
+    }
+
+    @MainActor @Test(arguments: ["queued", "resolving", "copied", "status"])
+    func cancellationBeforeDispatchDoesNotOpenAReceiverOrRepeatACopy(_ stage: String) async throws {
+        var writes = 0, opens = 0, interrupt = false
+        let session = CaptureAutomationSession(resolve: { _ in
+            if interrupt && stage == "resolving" { withUnsafeCurrentTask { $0?.cancel() } }
+            return recipient
+        }, write: { _ in
+            writes += 1
+            if interrupt && stage == "copied" { withUnsafeCurrentTask { $0?.cancel() } }
+            return 1
+        }, clipboardIsCurrent: { $0.revision == 1 }, open: { _, _ in opens += 1 }, recognize: { _ in "Local text" })
+        session.receive(try #require(CaptureAutomationRequest(url: url(action: "ocr"))))
+        let token = try #require(session.request?.token)
+        await session.selectRegion(for: token) { stage == "status" ? nil : try png() }
+        interrupt = true
+        let delivery = Task { @MainActor in await session.returnToApp(for: token) }
+        if stage == "queued" || stage == "status" { delivery.cancel() }
+        #expect(await !delivery.value)
+        #expect(opens == 0)
+        #expect(writes == (stage == "copied" ? 1 : 0))
+        interrupt = false
+        #expect(await session.returnToApp(for: token))
+        #expect(opens == 1)
+        #expect(writes == (stage == "status" ? 0 : 1))
+    }
+
     @MainActor @Test func cancellingAReplacementDiscardsTheOldReviewAndReturnsOnlyCancellation() async throws {
         var opened: [URL] = []
         let session = CaptureAutomationSession(resolve: { _ in recipient }, write: { _ in Issue.record("Stale result"); return nil },
@@ -264,7 +467,7 @@ struct CaptureAutomationTests {
     @MainActor @Test func failedDeliveryCannotRetakeOrOverwriteTheCopiedResult() async throws {
         var writes = 0, opens = 0
         let session = CaptureAutomationSession(resolve: { _ in recipient }, write: { _ in writes += 1; return 4 },
-            clipboardIsCurrent: { $0 == 4 }, open: { _, _ in
+            clipboardIsCurrent: { $0.revision == 4 }, open: { _, _ in
                 opens += 1
                 if opens == 1 { throw CocoaError(.fileNoSuchFile) }
             }, recognize: { _ in "" })
@@ -313,7 +516,7 @@ struct CaptureAutomationTests {
         var ready: [UUID] = []
         let session = CaptureAutomationSession(resolve: { _ in recipient }, write: {
             $0.write(to: board) ? board.changeCount : nil
-        }, clipboardIsCurrent: { board.changeCount == $0 }, open: { url, receiver in
+        }, clipboardIsCurrent: { $0.isCurrent(on: board) }, open: { url, receiver in
             #expect(receiver == recipient)
             returns.append(url)
         }, onScreenshotReady: { ready.append($0) }, recognize: { _ in Issue.record("Screenshot unexpectedly ran OCR"); return "" })
@@ -342,7 +545,7 @@ struct CaptureAutomationTests {
         let expected = "Local result 涵盖 OCR"
         let session = CaptureAutomationSession(resolve: { _ in recipient }, write: {
             $0.write(to: board) ? board.changeCount : nil
-        }, clipboardIsCurrent: { board.changeCount == $0 }, open: { url, _ in returns.append(url) }, recognize: { _ in expected })
+        }, clipboardIsCurrent: { $0.isCurrent(on: board) }, open: { url, _ in returns.append(url) }, recognize: { _ in expected })
         let request = try #require(CaptureAutomationRequest(url: url(action: "ocr")))
         #expect(session.receive(request))
         let token = try #require(session.request?.token)
@@ -363,11 +566,97 @@ struct CaptureAutomationTests {
         #expect(board.string(forType: .string) == expected)
     }
 
+    @MainActor @Test(arguments: ["screenshot", "ocr", "record"])
+    func retryingDeliveryRejectsInPlaceEditsEvenAfterAnotherOpenFailure(_ action: String) async throws {
+        let board = NSPasteboard.withUniqueName()
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + " 录像.mp4")
+        defer { board.releaseGlobally(); try? FileManager.default.removeItem(at: file) }
+        if action == "record" { try Data([1]).write(to: file, options: .withoutOverwriting) }
+        for additionalFormat in [false, true] {
+            var writes = 0, opens = 0
+            let session = CaptureAutomationSession(resolve: { _ in recipient }, write: {
+                writes += 1
+                return $0.write(to: board) ? board.changeCount : nil
+            }, clipboardIsCurrent: { $0.isCurrent(on: board) }, open: { _, _ in
+                opens += 1
+                throw CocoaError(.fileNoSuchFile)
+            }, recognize: { _ in "A second line\n测试" })
+            session.receive(try #require(CaptureAutomationRequest(url: url(action: action))))
+            let token = try #require(session.request?.token)
+            if action == "record" {
+                try #require(session.beginRecording(for: token, startSetup: { true }, cancel: { _ in }))
+                session.reviewRecording(for: token, file: try #require(RecordingHandoffFile(url: file)))
+            } else {
+                await session.selectRegion(for: token) { try png() }
+            }
+            #expect(await !session.returnToApp(for: token))
+            let revision = board.changeCount
+            #expect(await !session.returnToApp(for: token))
+            try #require(opens == 2 && writes == 1)
+            let original: NSPasteboard.PasteboardType = action == "screenshot" ? .png : action == "ocr" ? .string : .fileURL
+            let type = additionalFormat ? NSPasteboard.PasteboardType("test.extra") : original
+            let edited = Data("Edited".utf8)
+            try #require(board.setData(edited, forType: type) && board.changeCount == revision)
+            #expect(await !session.returnToApp(for: token))
+            #expect(opens == 2 && writes == 1)
+            #expect(board.changeCount == revision && board.data(forType: type) == edited)
+            #expect(session.message == "The clipboard has changed. Reopen the request to capture the result again.")
+        }
+    }
+
+    @MainActor @Test(arguments: ["screenshot", "ocr", "record"])
+    func firstDeliveryRechecksAfterWritingBeforeOpeningTheReceiver(_ action: String) async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let changes = ["revision", "same revision", "receiver"] + (action == "record" ? ["movie"] : [])
+        for change in changes {
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+            defer { try? FileManager.default.removeItem(at: file) }
+            if action == "record" { try Data([1]).write(to: file, options: .withoutOverwriting) }
+            var installed: CaptureAutomationReceiver? = recipient
+            var writes = 0, opens = 0
+            let session = CaptureAutomationSession(resolve: { _ in installed }, write: { payload in
+                writes += 1
+                guard payload.write(to: board) else { return nil }
+                let revision = board.changeCount
+                switch change {
+                case "receiver": installed = nil
+                case "movie": try? Data([2]).write(to: file, options: .atomic)
+                case "revision":
+                    board.clearContents()
+                    #expect(board.setString("A newer copy", forType: .string))
+                default:
+                    #expect(board.setData(Data("Other representation".utf8), forType: .init("qa.extra")))
+                    #expect(board.changeCount == revision)
+                }
+                return revision
+            }, clipboardIsCurrent: { $0.isCurrent(on: board) }, open: { _, _ in opens += 1 }, recognize: { _ in "本地样本" })
+            session.receive(try #require(CaptureAutomationRequest(url: url(action: action))))
+            let token = try #require(session.request?.token)
+            if action == "record" {
+                try #require(session.beginRecording(for: token, startSetup: { true }, cancel: { _ in }))
+                session.reviewRecording(for: token, file: try #require(RecordingHandoffFile(url: file)))
+            } else {
+                await session.selectRegion(for: token) { try png() }
+            }
+            #expect(await !session.returnToApp(for: token))
+            #expect(session.message != nil && !session.canReselectRegion)
+            #expect(await !session.returnToApp(for: token))
+            #expect(opens == 0 && writes == 1)
+            if change == "revision" { #expect(board.string(forType: .string) == "A newer copy") }
+            if change == "receiver" {
+                installed = recipient
+                #expect(await session.returnToApp(for: token))
+                #expect(opens == 1 && writes == 1)
+            }
+        }
+    }
+
     @MainActor @Test func changedReceiverAndClipboardRevisionBlockReturnWithoutCopyingAgain() async throws {
         var chosen: CaptureAutomationReceiver? = recipient
         var writes = 0, opens = 0, revision = 9
         let session = CaptureAutomationSession(resolve: { _ in chosen }, write: { _ in writes += 1; return revision },
-            clipboardIsCurrent: { $0 == revision }, open: { _, _ in opens += 1; throw CocoaError(.fileNoSuchFile) },
+            clipboardIsCurrent: { $0.revision == revision }, open: { _, _ in opens += 1; throw CocoaError(.fileNoSuchFile) },
             recognize: { _ in "text" })
         let request = try #require(CaptureAutomationRequest(url: url(action: "ocr")))
         #expect(session.receive(request))
@@ -385,6 +674,70 @@ struct CaptureAutomationTests {
         revision += 1
         #expect(await !session.returnToApp(for: token))
         #expect(writes == 1 && opens == 2)
+    }
+
+    @MainActor @Test(arguments: ["screenshot", "ocr"])
+    func closingTheRequestCancelsItsPickerWithoutCancellingTheCaller(action: String) async throws {
+        let session = sessionBeforeReturn()
+        let command = try #require(CaptureAutomationRequest(url: url(action: action)))
+        #expect(session.receive(command))
+        let first = try #require(session.request?.token)
+        var interrupted = false
+        await session.selectRegion(for: first) {
+            session.close()
+            interrupted = Task.isCancelled
+            #expect(session.receive(command))
+            return nil
+        }
+        #expect(interrupted)
+        #expect(!Task.isCancelled)
+        #expect(session.request?.token != first)
+        guard case .approval = session.phase else { Issue.record("Late selection changed a new request"); return }
+    }
+
+    @MainActor @Test func closeDuringTextRecognitionCancelsWorkAndDiscardsLateText() async throws {
+        var interrupted = false
+        var close: (() -> Void)?
+        let session = CaptureAutomationSession(resolve: { _ in recipient },
+            write: { _ in Issue.record("Unexpected copy"); return nil },
+            clipboardIsCurrent: { _ in false }, open: { _, _ in Issue.record("Unexpected callback") },
+            recognize: { _ in
+                close?()
+                interrupted = Task.isCancelled
+                return "Late text"
+            })
+        close = { [weak session] in session?.close() }
+        #expect(session.receive(try #require(CaptureAutomationRequest(url: url(action: "ocr")))))
+        let token = try #require(session.request?.token)
+        await session.selectRegion(for: token) { try png() }
+        #expect(interrupted)
+        #expect(!Task.isCancelled && session.request == nil)
+        #expect(await !session.returnToApp(for: token))
+    }
+
+    @MainActor @Test func callerCancellationInterruptsAPendingPickerAndAllowsAFreshRegion() async throws {
+        let session = sessionBeforeReturn()
+        let command = try #require(CaptureAutomationRequest(url: url(action: "ocr")))
+        #expect(session.receive(command))
+        let token = try #require(session.request?.token)
+        let started = AsyncStream<Void>.makeStream()
+        let work = Task {
+            defer { started.continuation.finish() }
+            await session.selectRegion(for: token) {
+                started.continuation.yield()
+                try await Task.sleep(for: .seconds(2))
+                Issue.record("The picker outlived its caller")
+                return nil
+            }
+        }
+        for await _ in started.stream { break }
+        work.cancel()
+        await work.value
+        guard case .outcome(.cancelled) = session.phase else { Issue.record("Missing cancellation"); return }
+        #expect(session.canReselectRegion)
+        await session.selectRegion(for: token, again: true) { try png() }
+        guard case .review(.text("Local text")) = session.phase else { Issue.record("Could not reselect a region"); return }
+        #expect(session.request?.token != token)
     }
 
     @MainActor @Test func closedCaptureCannotPublishAnOldPreviewIntoANewRequest() async throws {
@@ -421,7 +774,7 @@ struct CaptureAutomationTests {
         var reservations = 0, opens: [URL] = []
         let session = CaptureAutomationSession(resolve: { _ in recipient }, write: {
             $0.write(to: board) ? board.changeCount : nil
-        }, clipboardIsCurrent: { board.changeCount == $0 }, open: { url, _ in opens.append(url) }, recognize: { _ in "" })
+        }, clipboardIsCurrent: { $0.isCurrent(on: board) }, open: { url, _ in opens.append(url) }, recognize: { _ in "" })
         let command = try #require(CaptureAutomationRequest(url: url(action: "record")))
         #expect(session.receive(command))
         let token = try #require(session.request?.token)

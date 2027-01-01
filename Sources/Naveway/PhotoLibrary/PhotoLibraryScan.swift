@@ -96,15 +96,40 @@ actor PhotoLibraryScan {
         }
         return result
     }
-    static func thumbnail(id: String) -> CGImage? {
-        guard hasAccess, let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject else { return nil }
-        return thumbnail(for: asset, longEdge: 96)
+
+    static func preview<Asset, Output>(for expected: LibraryPhoto, allowed: () -> Bool,
+                                       fetch: () -> Asset?, describe: (Asset) -> LibraryPhoto,
+                                       read: (Asset) async throws -> Output) async throws -> Output {
+        func reviewedAsset() throws -> Asset {
+            try Task.checkCancellation()
+            guard allowed() else { throw PhotoReviewError.permission }
+            guard let asset = fetch(), describe(asset) == expected else { throw PhotoReviewError.changed }
+            try Task.checkCancellation()
+            return asset
+        }
+        let result = try await read(reviewedAsset())
+        // Limited access can change while PhotoKit returns a local preview
+        // without a change to the authorization status. Refetch by identifier.
+        _ = try reviewedAsset()
+        return result
+    }
+
+    private static func preview<Output>(for expected: LibraryPhoto,
+                                        read: (PHAsset) async throws -> Output) async throws -> Output {
+        try await preview(for: expected, allowed: { hasAccess }, fetch: {
+            PHAsset.fetchAssets(withLocalIdentifiers: [expected.id], options: nil).firstObject
+        }, describe: snapshot, read: read)
+    }
+
+    static func thumbnail(for expected: LibraryPhoto) async -> CGImage? {
+        try? await preview(for: expected) { thumbnail(for: $0, longEdge: 96) }
     }
 
     static func original(_ expected: LibraryPhoto) async throws -> PHContentEditingInput {
-        guard hasAccess else { throw PhotoReviewError.permission }
-        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [expected.id], options: nil).firstObject,
-              snapshot(asset) == expected else { throw PhotoReviewError.changed }
+        try await preview(for: expected, read: requestOriginal)
+    }
+
+    private static func requestOriginal(_ asset: PHAsset) async throws -> PHContentEditingInput {
         let options = PHContentEditingInputRequestOptions()
         options.isNetworkAccessAllowed = false
         return try await withCheckedThrowingContinuation { continuation in
@@ -118,6 +143,7 @@ actor PhotoLibraryScan {
     }
 
     static func remove(_ plan: PhotoDeletionPlan) async throws {
+        try Task.checkCancellation()
         guard hasAccess else { throw PhotoReviewError.permission }
         let ids = [plan.keeper.id] + plan.selected.map(\.id)
         let assets = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
@@ -131,6 +157,8 @@ actor PhotoLibraryScan {
             }
         }
         try plan.verify(current: current, deletable: deletable)
+        try Task.checkCancellation()
+        guard hasAccess else { throw PhotoReviewError.permission }
         let confirmed = targets as NSArray
         try await PHPhotoLibrary.shared().performChanges {
             PHAssetChangeRequest.deleteAssets(confirmed)

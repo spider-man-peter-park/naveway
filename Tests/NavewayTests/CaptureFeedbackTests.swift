@@ -197,6 +197,57 @@ struct CaptureFeedbackTests {
         }
     }
 
+    @Test func aBannerClickCanOpenTheUnsavedPreviewBeforePostingReturns() async throws {
+        try await withNotifications { defaults, previews in
+            let png = Data([7, 2, 3])
+            var clicked: Data?
+            await previews.announce(id: UUID(), png: png, saved: nil, defaults: defaults,
+                                    isAuthorized: { true }, post: { request in
+                let link = try #require(ScreenshotNotification.parse(request.content.userInfo))
+                clicked = try await previews.resolve(link, defaults: defaults)?.data
+            }).value
+            #expect(clicked == png)
+        }
+    }
+
+    @Test func aLatePostingFailureDoesNotClearTheReplacementPreview() async throws {
+        try await withNotifications { defaults, previews in
+            var resume: CheckedContinuation<Void, Never>?
+            var first: ScreenshotNotification?
+            let pending = previews.announce(id: UUID(), png: Data([1]), saved: nil, defaults: defaults,
+                                            isAuthorized: { true }, post: { request in
+                first = ScreenshotNotification.parse(request.content.userInfo)
+                await withCheckedContinuation { resume = $0 }
+                throw CocoaError(.fileWriteUnknown)
+            })
+            while resume == nil { await Task.yield() }
+            let replacement = try await notify(previews, defaults, png: Data([2]))
+            resume?.resume()
+            await pending.value
+            let expired = try #require(first)
+            #expect(try await previews.resolve(expired, defaults: defaults) == nil)
+            #expect(try await previews.resolve(replacement, defaults: defaults)?.data == Data([2]))
+        }
+    }
+
+    @Test func cancellingOrDisablingNotificationsWhilePostingDiscardsTheImmediatePreview() async throws {
+        try await withNotifications { defaults, previews in
+            for cancel in [true, false] {
+                var link: ScreenshotNotification?
+                let pending = previews.announce(id: UUID(), png: Data([1]), saved: nil, defaults: defaults,
+                                                isAuthorized: { true }, post: { request in
+                    link = ScreenshotNotification.parse(request.content.userInfo)
+                    if cancel { withUnsafeCurrentTask { $0?.cancel() } }
+                    else { defaults.set(false, forKey: CaptureFeedback.notificationsKey) }
+                })
+                await pending.value
+                defaults.set(true, forKey: CaptureFeedback.notificationsKey)
+                let discarded = try #require(link)
+                #expect(try await previews.resolve(discarded, defaults: defaults) == nil)
+            }
+        }
+    }
+
     @Test func rejectedDeliveryCannotRetainUnsavedPreview() async throws {
         try await withNotifications { defaults, previews in
             var rejected: ScreenshotNotification?

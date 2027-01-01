@@ -58,7 +58,7 @@ struct EditableSelection: @unchecked Sendable {
     }
 
     static func capture(_ scope: Scope, in application: pid_t) throws -> Self {
-        guard AXIsProcessTrusted() else { throw Failure.permissionRequired }
+        guard AccessibilityAuthorization.system.permits(process: application) else { throw Failure.permissionRequired }
         guard let element = focused() else { throw Failure.unavailable }
         guard processID(element) == application else { throw Failure.changed }
         let selection = try capture(scope, on: element)
@@ -75,7 +75,9 @@ struct EditableSelection: @unchecked Sendable {
     private static func capture(_ scope: Scope, on element: AXUIElement) throws -> Self {
         let attribute = (scope == .selection ? kAXSelectedTextAttribute : kAXValueAttribute) as CFString
         var writable = DarwinBoolean(false)
-        guard AXUIElementIsAttributeSettable(element, attribute, &writable) == .success, writable.boolValue,
+        let status = AXUIElementIsAttributeSettable(element, attribute, &writable)
+        guard status != .apiDisabled else { throw Failure.permissionRequired }
+        guard status == .success, writable.boolValue,
               let revision = AXTextSelection.editableRevision(of: element, scope: scope) else { throw Failure.unavailable }
         _ = try NavewayScriptRequest.validatedText(revision.text)
         return Self(revision: revision, element: element, attribute: attribute, scope: scope)
@@ -100,7 +102,8 @@ struct EditableSelection: @unchecked Sendable {
     }
 
     private func check(focused: () -> AXUIElement?) throws {
-        guard AXIsProcessTrusted() else { throw Failure.permissionRequired }
+        guard let pid = Self.processID(element) else { throw Failure.changed }
+        guard AccessibilityAuthorization.system.permits(process: pid) else { throw Failure.permissionRequired }
         try Self.requireCurrent(element, revision: revision, focused: focused) {
             AXTextSelection.editableRevision(of: element, scope: scope)
         }

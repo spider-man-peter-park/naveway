@@ -25,32 +25,31 @@ struct ImageTranslationPage: Sendable {
         return Self(raster: raster)
     }
 
-    func recognize(source: TranslationLanguage) async throws -> [ImageTranslationRegion] {
+    private func recognize(source: TranslationLanguage) async throws -> ImageTranslationRecognition {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         let supported = try request.supportedRecognitionLanguages()
-        let choice = supported.first(where: {
-            $0 == source.rawValue || $0.hasPrefix(source.rawValue + "-")
-        })
+        let choice = ImageTextRecognition.recognitionLocale(for: source, in: supported)
         if let choice {
             request.recognitionLanguages = [choice]
         } else {
             request.automaticallyDetectsLanguage = true
         }
-        if let recovered = try await ImageTextRecognition.performWithPositions(request, on: image, positions: .lines,
-                                                                               language: choice == nil ? nil : source) {
-            guard let lines = recovered.physicalLines() else { throw ImageTranslationError.noText }
-            return lines.enumerated().map { index, line in
-                ImageTranslationRegion(id: String(index), source: line.text, bounds: line.bounds)
-            }
+        if let recovered = try await ImageTextRecognition.performWithPositions(
+            request, on: image, positions: .lines, language: choice == nil ? nil : source,
+            isComplete: { !$0.hasUnpositionedText },
+            project: { try ImageTranslationRecognition(positioned: $0, transcript: $1) }
+        ) {
+            return recovered
         }
         try Task.checkCancellation()
         let regions = (request.results ?? []).enumerated().compactMap { index, observation -> ImageTranslationRegion? in
             guard let source = observation.topCandidates(1).first?.string, !source.isEmpty else { return nil }
-            return ImageTranslationRegion(id: String(index), source: source, bounds: observation.boundingBox)
+            return ImageTranslationRegion(id: String(index), source: source, bounds: observation.boundingBox,
+                                          estimatedLineHeight: true)
         }
         guard !regions.isEmpty else { throw ImageTranslationError.noText }
-        return regions
+        return ImageTranslationRecognition(regions: regions, hasUnpositionedText: false)
     }
 
     func pluginImage(for service: BobService) throws -> Data {
@@ -76,7 +75,7 @@ struct ImageTranslationPage: Sendable {
                                                                        store: store, executable: executable)
             recognized = ImageTranslationRecognition(layout: layout)
         } else {
-            recognized = try await ImageTranslationRecognition(regions: recognize(source: source), hasUnpositionedText: false)
+            recognized = try await recognize(source: source)
         }
         guard !recognized.regions.isEmpty else { throw ImageTranslationError.noOCRPositions }
         return recognized

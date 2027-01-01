@@ -74,14 +74,14 @@ enum LargeFileGrouping: String, CaseIterable, Identifiable {
             }
             let recent = LargeFileAge.recent.rawValue, future = "After the scan time"
             let bins = Dictionary(grouping: files) { file in
-                let time = Double(file.lastAccessSeconds)
+                let time = file.lastAccessTime
                 if time > scannedAt.timeIntervalSince1970 { return future }
                 return thresholds.first { time < $0.0 }?.1 ?? recent
             }
             return (ranges.map(\.1) + [recent, future]).compactMap { title in
                 guard let items = bins[title] else { return nil }
                 let sorted = items.sorted {
-                    if $0.lastAccessSeconds != $1.lastAccessSeconds { return $0.lastAccessSeconds < $1.lastAccessSeconds }
+                    if $0.lastAccessTime != $1.lastAccessTime { return $0.lastAccessTime < $1.lastAccessTime }
                     return $0.url.path < $1.url.path
                 }
                 return Group(title: title, files: sorted)
@@ -93,14 +93,32 @@ enum LargeFileGrouping: String, CaseIterable, Identifiable {
 enum LargeFileBand: String, CaseIterable, Identifiable {
     case all = "All sizes", small = "50–100 MB", medium = "100–500 MB", large = "500 MB–1 GB", largest = "1 GB and up"
     var id: Self { self }
+
+    private static let mediumStart: Int64 = 100_000_000
+    private static let largeStart: Int64 = 500_000_000
+    private static let largestStart: Int64 = 1_000_000_000
+
+    static func sizeLabel(_ bytes: Int64, locale: Locale) -> String {
+        let style = ByteCountFormatStyle(style: .file, locale: locale)
+        let label = bytes.formatted(style)
+        guard bytes > StorageReport.largeFileThreshold, bytes < largestStart else { return label }
+        // Rounding can make a matching file look excluded or push it into the next band.
+        let upper = bytes < mediumStart ? mediumStart : (bytes < largeStart ? largeStart : largestStart)
+        if label == upper.formatted(style)
+            || (bytes < mediumStart && label == StorageReport.largeFileThreshold.formatted(style)) {
+            return bytes.formatted(ByteCountFormatStyle(style: .file, includesActualByteCount: true, locale: locale))
+        }
+        return label
+    }
+
     func includes(_ bytes: Int64) -> Bool {
-        guard bytes > 50_000_000 else { return false }
+        guard bytes > StorageReport.largeFileThreshold else { return false }
         switch self {
         case .all: return true
-        case .small: return bytes < 100_000_000
-        case .medium: return (100_000_000..<500_000_000).contains(bytes)
-        case .large: return (500_000_000..<1_000_000_000).contains(bytes)
-        case .largest: return bytes >= 1_000_000_000
+        case .small: return bytes < Self.mediumStart
+        case .medium: return (Self.mediumStart..<Self.largeStart).contains(bytes)
+        case .large: return (Self.largeStart..<Self.largestStart).contains(bytes)
+        case .largest: return bytes >= Self.largestStart
         }
     }
 }
@@ -143,7 +161,7 @@ extension StorageReport {
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
         var types: [String: LargeFileKind] = [:]
         return largest.filter { item in
-            let access = Double(item.lastAccessSeconds)
+            let access = item.lastAccessTime
             let matchesAge = age == .recent ? access >= cutoff && access <= reference.timeIntervalSince1970 : access < cutoff
             guard band.includes(item.bytes), matchesAge, search.isEmpty || item.url.path.localizedStandardContains(search) else {
                 return false

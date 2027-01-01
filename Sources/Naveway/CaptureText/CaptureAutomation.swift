@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import ImageIO
 import UniformTypeIdentifiers
 
@@ -136,7 +137,8 @@ enum CaptureAutomationPayload {
     }
 
     static func validatePNG(_ data: Data) -> Bool {
-        guard data.count <= 64 * 1024 * 1024, let source = CGImageSourceCreateWithData(data as CFData, nil),
+        guard data.count <= 64 * 1024 * 1024, CaptureExport.hasValidPNGChunks(data),
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
               CGImageSourceGetType(source) == UTType.png.identifier as CFString,
               CGImageSourceGetCount(source) == 1,
               let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
@@ -160,6 +162,40 @@ enum CaptureAutomationPayload {
     }
 }
 
+// Verify the first delivery and any retry against what was actually copied.
+// The retry state retains a digest instead of the screenshot or OCR text.
+struct CaptureAutomationDelivery {
+    let revision: Int
+    let type: CaptureAutomationRequest.ResultType
+    let movie: RecordingHandoffFile?
+    private let format: NSPasteboard.PasteboardType
+    private let digest: SHA256.Digest
+
+    init(_ payload: CaptureAutomationPayload, revision: Int) {
+        self.revision = revision
+        type = payload.resultType
+        movie = payload.movieFile
+        switch payload {
+        case .screenshot(let data):
+            format = .png
+            digest = SHA256.hash(data: data)
+        case .text(let text):
+            format = .string
+            digest = SHA256.hash(data: Data(text.utf8))
+        case .movie(let file):
+            format = .fileURL
+            digest = SHA256.hash(data: Data(file.url.absoluteString.utf8))
+        }
+    }
+
+    @MainActor func isCurrent(on board: NSPasteboard) -> Bool {
+        guard board.changeCount == revision, let items = board.pasteboardItems,
+              items.count == 1, items[0].types == [format], let data = items[0].data(forType: format),
+              SHA256.hash(data: data) == digest else { return false }
+        return board.changeCount == revision
+    }
+}
+
 @MainActor
 final class CaptureAutomationSession: ObservableObject {
     enum Phase {
@@ -170,7 +206,7 @@ final class CaptureAutomationSession: ObservableObject {
         case review(CaptureAutomationPayload)
         case outcome(CaptureAutomationRequest.Status)
         case returning
-        case copied(CaptureAutomationRequest.ResultType, clipboardRevision: Int, movie: RecordingHandoffFile?)
+        case copied(CaptureAutomationDelivery)
         case complete
     }
 
@@ -186,14 +222,15 @@ final class CaptureAutomationSession: ObservableObject {
 
     private let resolve: (URL) -> CaptureAutomationReceiver?
     private let write: (CaptureAutomationPayload) -> Int?
-    private let clipboardIsCurrent: (Int) -> Bool
+    private let clipboardIsCurrent: (CaptureAutomationDelivery) -> Bool
     private let open: (URL, CaptureAutomationReceiver) async throws -> Void
     private let onScreenshotReady: (UUID) -> Void
     private let recognize: (Data) async throws -> String
+    private var selectionTask: Task<Void, Never>?
     private var cancelRecording: ((UUID) -> Void)?
 
     init(resolve: @escaping (URL) -> CaptureAutomationReceiver?, write: @escaping (CaptureAutomationPayload) -> Int?,
-         clipboardIsCurrent: @escaping (Int) -> Bool,
+         clipboardIsCurrent: @escaping (CaptureAutomationDelivery) -> Bool,
          open: @escaping (URL, CaptureAutomationReceiver) async throws -> Void,
          onScreenshotReady: @escaping (UUID) -> Void = { _ in },
          recognize: @escaping (Data) async throws -> String) {
@@ -209,7 +246,7 @@ final class CaptureAutomationSession: ObservableObject {
         self.init(resolve: CaptureAutomationReceiver.resolve, write: {
             let clipboard = NSPasteboard.general
             return $0.write(to: clipboard) ? clipboard.changeCount : nil
-        }, clipboardIsCurrent: { NSPasteboard.general.changeCount == $0 }, open: { url, recipient in
+        }, clipboardIsCurrent: { $0.isCurrent(on: .general) }, open: { url, recipient in
             _ = try await NSWorkspace.shared.open([url], withApplicationAt: recipient.applicationURL, configuration: .init())
         }, onScreenshotReady: { CaptureFeedback.announce(.request($0)) },
         recognize: { try await ImageTextRecognition.recognize($0, mode: .textOnly) })
@@ -233,8 +270,8 @@ final class CaptureAutomationSession: ObservableObject {
         }
     }
 
-    func selectRegion(for token: UUID, again: Bool = false, capture: @MainActor () async throws -> Data?) async {
-        guard var request, request.token == token, request.command.action != .record,
+    func selectRegion(for token: UUID, again: Bool = false, capture: @escaping @MainActor () async throws -> Data?) async {
+        guard !Task.isCancelled, var request, request.token == token, request.command.action != .record,
               let receiver = request.receiver else { return }
         if again {
             guard canReselectRegion else { return }
@@ -245,6 +282,8 @@ final class CaptureAutomationSession: ObservableObject {
             message = "The receiving app has changed. Reopen the original request to confirm its recipient."
             return
         }
+        // A cancelled queued action never started a new selection. Preserve the old review.
+        guard !Task.isCancelled, self.request?.token == token else { return }
         if again {
             // Keep the caller's ID but invalidate queued actions from the preceding preview.
             request = Request(command: request.command, receiver: receiver)
@@ -252,9 +291,25 @@ final class CaptureAutomationSession: ObservableObject {
         }
         phase = .selecting
         message = nil
+        // Closing the request must release the picker and any OCR worker without
+        // cancelling the caller's task or interrupting a replacement request.
+        let work = Task { [request] in await preparePreview(for: request, capture: capture) }
+        selectionTask = work
+        await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            work.cancel()
+        }
+        if self.request?.token == request.token { selectionTask = nil }
+    }
+
+    private func preparePreview(for request: Request, capture: @MainActor () async throws -> Data?) async {
         do {
+            try Task.checkCancellation()
+            guard self.request?.token == request.token else { return }
             let data = try await capture()
             guard self.request?.token == request.token else { return }
+            try Task.checkCancellation()
             guard let data else { phase = .outcome(.cancelled); return }
             guard CaptureAutomationPayload.validatePNG(data) else { throw Failure.invalidImage }
             switch request.command.action {
@@ -264,12 +319,17 @@ final class CaptureAutomationSession: ObservableObject {
             case .ocr:
                 let text = try await recognize(data)
                 guard self.request?.token == request.token else { return }
+                try Task.checkCancellation()
                 guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw Failure.emptyText }
                 phase = .review(.text(text))
             case .record: return
             }
         } catch {
             guard self.request?.token == request.token else { return }
+            if Task.isCancelled || error is CancellationError || (error as? CocoaError)?.code == .userCancelled {
+                phase = .outcome(.cancelled)
+                return
+            }
             phase = .outcome(.failed)
             message = error.localizedDescription
         }
@@ -316,52 +376,71 @@ final class CaptureAutomationSession: ObservableObject {
     }
 
     func returnToApp(for token: UUID) async -> Bool {
-        guard let request, request.token == token, let receiver = request.receiver else { return false }
+        guard !Task.isCancelled, let request, request.token == token, let receiver = request.receiver else { return false }
         let status: CaptureAutomationRequest.Status
         let resultType: CaptureAutomationRequest.ResultType?
         let payload: CaptureAutomationPayload?
         let movie: RecordingHandoffFile?
-        var clipboardRevision: Int?
+        var delivery: CaptureAutomationDelivery?
         switch phase {
         case .review(let result): status = .success; resultType = result.resultType; payload = result; movie = result.movieFile
-        case .copied(let type, let revision, let file):
-            guard clipboardIsCurrent(revision) else {
-                message = "The clipboard has changed. Reopen the request to capture the result again."
-                return false
-            }
-            status = .success; resultType = type; payload = nil; clipboardRevision = revision; movie = file
+        case .copied(let previous):
+            delivery = previous
+            status = .success; resultType = previous.type; payload = nil; movie = previous.movie
         case .outcome(let outcome): status = outcome; resultType = nil; payload = nil; movie = nil
         default: return false
         }
 
         let callback = request.command.callback(status: status, type: resultType)
-        guard resolve(callback) == receiver else {
-            message = "The receiving app has changed. Reopen the original request to confirm its recipient."
+        func validationFailure() -> String? {
+            guard resolve(callback) == receiver else {
+                return "The receiving app has changed. Reopen the original request to confirm its recipient."
+            }
+            if let movie, !movie.isCurrent {
+                return "The saved recording has changed. Start a new request to return a movie."
+            }
+            if let delivery, !clipboardIsCurrent(delivery) {
+                return "The clipboard has changed. Reopen the request to capture the result again."
+            }
+            return nil
+        }
+        if let failure = validationFailure() {
+            if self.request?.token == token { message = failure }
             return false
         }
-        if let movie, !movie.isCurrent {
-            message = "The saved recording has changed. Start a new request to return a movie."
-            return false
-        }
+        guard !Task.isCancelled, self.request?.token == token else { return false }
         if let payload {
             guard let revision = write(payload) else {
-                message = "Naveway could not copy the result to the clipboard."
+                if self.request?.token == token { message = "Naveway could not copy the result to the clipboard." }
                 return false
             }
-            clipboardRevision = revision
+            guard self.request?.token == token else { return false }
+            // A clipboard owner or the receiver can change during the write.
+            // Never overwrite a newer copy if the user retries this callback.
+            let copied = CaptureAutomationDelivery(payload, revision: revision)
+            delivery = copied
+            if let failure = validationFailure() {
+                guard self.request?.token == token else { return false }
+                phase = .copied(copied)
+                message = failure
+                return false
+            }
         }
 
+        guard self.request?.token == token else { return false }
         phase = .returning
         message = nil
         do {
+            // If a copy has already completed, keep the same retry checks as an open failure.
+            try Task.checkCancellation()
             try await open(callback, receiver)
             guard self.request?.token == request.token else { return false }
             phase = .complete
             return true
         } catch {
             guard self.request?.token == request.token else { return false }
-            if let resultType, let clipboardRevision {
-                phase = .copied(resultType, clipboardRevision: clipboardRevision, movie: movie)
+            if let delivery {
+                phase = .copied(delivery)
                 message = "The result was copied. Naveway could not open the receiving app."
             } else {
                 phase = .outcome(status)
@@ -372,6 +451,8 @@ final class CaptureAutomationSession: ObservableObject {
     }
 
     func close() {
+        selectionTask?.cancel()
+        selectionTask = nil
         let currentToken = recordingToken, cancel = cancelRecording
         cancelRecording = nil
         request = nil

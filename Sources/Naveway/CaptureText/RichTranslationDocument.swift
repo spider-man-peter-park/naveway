@@ -3,7 +3,7 @@ import SwiftUI
 import WebKit
 
 struct RichTranslationDocument: View {
-    let text: String
+    @VerbatimTranslationText var text: String
     let markdownSource: BobMarkdownSource?
     @Environment(\.dismiss) private var dismiss
     @ViewState private var remoteImages = false
@@ -29,7 +29,7 @@ struct RichTranslationDocument: View {
 }
 
 struct MarkdownWebDocument: NSViewRepresentable {
-    let text: String
+    @VerbatimTranslationText var text: String
     let index: URL
     let remoteImages: Bool
     let markdownSource: BobMarkdownSource?
@@ -73,10 +73,10 @@ struct MarkdownWebDocument: NSViewRepresentable {
 
     func updateNSView(_ view: WKWebView, context: Context) {
         let coordinator = context.coordinator
-        if coordinator.text != text {
-            coordinator.text = text
-            coordinator.render(view)
-        }
+        // Code copied from the document must use the exact spelling of the latest result.
+        guard !coordinator.text.utf8.elementsEqual(text.utf8) else { return }
+        coordinator.text = text
+        coordinator.render(view)
     }
 
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
@@ -84,6 +84,7 @@ struct MarkdownWebDocument: NSViewRepresentable {
         var text = ""
         var remoteImages = false
         private var ready = false
+        private var renderRevision = 0
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             guard webView.url?.standardizedFileURL == index?.standardizedFileURL else { return }
@@ -109,13 +110,16 @@ struct MarkdownWebDocument: NSViewRepresentable {
         func render(_ view: WKWebView) {
             guard ready else { return }
             let source = text
+            renderRevision &+= 1
+            let revision = renderRevision
             Task { @MainActor in
+                guard revision == renderRevision else { return }
                 do {
                     _ = try await view.callAsyncJavaScript("return await renderDocument(source, canLoadImages)",
                                                             arguments: ["source": source, "canLoadImages": remoteImages],
                                                             in: nil, contentWorld: .page)
                 } catch {
-                    guard text == source else { return }
+                    guard revision == renderRevision else { return }
                     _ = try? await view.callAsyncJavaScript("document.getElementById('document').textContent = source",
                                                            arguments: ["source": source], in: nil, contentWorld: .page)
                 }

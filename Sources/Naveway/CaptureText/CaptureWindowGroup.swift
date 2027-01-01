@@ -91,10 +91,8 @@ extension PinnedDisplayCapture {
         let scale = CGFloat(filter.pointPixelScale)
         guard scale == pointPixelScale else { throw DisplayCaptureError.changed }
         let config = try CaptureWindowGroup.configuration(source: source, scale: scale, display: display, includesCursor: includesCursor)
-        try Task.checkCancellation()
-        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        let image = try await Self.captureImage(contentFilter: filter, configuration: config)
         try group.validate()
-        try Task.checkCancellation()
         guard image.width == config.width, image.height == config.height else { throw DisplayCaptureError.changed }
         return (image, scale)
     }

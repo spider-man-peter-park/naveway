@@ -91,6 +91,42 @@ struct LaunchAgentsManagementTests {
         }
     }
 
+    @Test(arguments: ["before", "enable", "print-disabled"])
+    func anInPlaceProgramChangeInvalidatesReviewEvenWithRestoredDates(when: String) throws {
+        try withAgent { locations, original in
+            let url = original.file.url
+            let date = Date(timeIntervalSince1970: 1_700_000_000)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+            let agent = try #require(locations.inventory().items.first?.agent)
+            func rewriteProgram() throws {
+                let data = try Data(contentsOf: url)
+                let range = try #require(data.range(of: Data("/usr/bin/true".utf8)))
+                let file = try FileHandle(forWritingTo: url)
+                try file.seek(toOffset: UInt64(range.lowerBound))
+                try file.write(contentsOf: Data("/usr/bin/find".utf8))
+                try file.close()
+                try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+                let modified = try #require(locations.inventory().items.first?.agent)
+                #expect(modified.file.matchesVersion(of: agent.file))
+                #expect(modified.file.writeVersion != agent.file.writeVersion)
+            }
+            if when == "before" { try rewriteProgram() }
+            var commands: [String] = []
+            let result = LaunchAgentControl.setEnabled(true, for: agent, in: locations, registrations: unmanaged) { args in
+                commands.append(args[0])
+                if args.first == when { try rewriteProgram() }
+                return "disabled services = {\n\"\(agent.label)\" => enabled\n}"
+            }
+            if when == "before" {
+                #expect(result.error == StartupLocations.changedMessage)
+                #expect(commands == ["print-disabled"])
+            } else {
+                #expect(result.error == LaunchAgentControl.Failure.unverified.rawValue)
+                #expect(commands == ["enable", "print-disabled"])
+            }
+        }
+    }
+
     @Test func registrationChangesAndFailedWritesStillRefreshTheVisibleStatus() throws {
         try withAgent { locations, agent in
             var commands: [String] = []

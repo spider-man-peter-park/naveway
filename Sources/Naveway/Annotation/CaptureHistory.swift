@@ -89,7 +89,7 @@ actor CaptureHistory {
     }
 
     nonisolated static func imageSource(_ data: Data) throws -> CGImageSource {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+        guard CaptureExport.hasValidPNGChunks(data), let source = CGImageSourceCreateWithData(data as CFData, nil),
               CGImageSourceGetType(source) == UTType.png.identifier as CFString,
               CGImageSourceGetCount(source) == 1, CGImageSourceGetStatus(source) == .statusComplete else { throw Failure.invalidImage }
         return source
@@ -171,7 +171,7 @@ actor CaptureHistory {
 
     func verifiedURL(for entry: CaptureHistoryEntry) throws -> URL {
         guard ownsName(entry.url) else { throw Failure.missing }
-        do { try entry.item.verify(in: directory, directory: false, unchanged: true, requiresSingleLink: true) }
+        do { try entry.item.verifyReviewed(in: directory, requiresSingleLink: true) }
         catch { throw Failure.changed }
         return entry.url
     }

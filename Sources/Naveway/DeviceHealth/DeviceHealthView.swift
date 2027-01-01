@@ -18,13 +18,18 @@ final class DeviceActivityObserver: ObservableObject {
 
     init(defaults: UserDefaults = .standard,
          discover: @escaping @Sendable () async -> [CaptureDeviceActivity] = {
-             await Task.detached(priority: .utility) { DeviceHealthReader.devices() }.value
+             let reader = Task.detached(priority: .utility) {
+                 Task.isCancelled ? [] : DeviceHealthReader.devices()
+             }
+             return await withTaskCancellationHandler { await reader.value } onCancel: { reader.cancel() }
          }, delivery: (([CaptureDeviceActivity]) async -> Void)? = nil) {
         self.defaults = defaults
         self.discover = discover
         self.delivery = delivery
         monitoringEnabled = MonitorDemand.isEnabled(in: defaults)
     }
+
+    deinit { job?.cancel() }
 
     func restore() {
         alerts = defaults.bool(forKey: Self.alertsKey)
@@ -57,8 +62,9 @@ final class DeviceActivityObserver: ObservableObject {
         job = Task { [weak self] in
             while !Task.isCancelled, self != nil {
                 let list = await discover()
-                guard !Task.isCancelled, let self else { break }
-                await self.accept(list)
+                guard !Task.isCancelled else { break }
+                // Let the observer go before sleeping until the next sample.
+                await self?.accept(list)
                 try? await Task.sleep(for: .seconds(3))
             }
             self?.job = nil
@@ -68,7 +74,7 @@ final class DeviceActivityObserver: ObservableObject {
 
     private func accept(_ list: [CaptureDeviceActivity]) async {
         let began = transitions.accept(list)
-        devices = list
+        devices = transitions.devices
         sampled = true
         guard alerts, !began.isEmpty else { return }
         if let delivery { await delivery(began) }
@@ -98,7 +104,7 @@ struct DeviceHealthView: View {
     @ViewState private var cycles: Int?
     private var sensors: HardwareReadings { thermalMenu.readings }
     @ViewState private var confirmCacheRelease = false
-    @ViewState private var releasingCache = false
+    @ViewState private var cacheReleaseTask: Task<Void, Never>?
     @ViewState private var cacheMessage: LocalizedStringKey?
     @ViewState private var requesting = false
     @ViewState private var notificationAccessRequested = false
@@ -134,8 +140,8 @@ struct DeviceHealthView: View {
                     if activity.monitoringEnabled { powerAndTemperatureReadings }
                 }
                 Section("Memory maintenance") {
-                    Button("Clear Disk Buffer Cache…") { confirmCacheRelease = true }.disabled(releasingCache)
-                    if releasingCache { ProgressView().controlSize(.small) }
+                    Button("Clear Disk Buffer Cache…") { confirmCacheRelease = true }.disabled(cacheReleaseTask != nil)
+                    if cacheReleaseTask != nil { ProgressView().controlSize(.small) }
                     if let cacheMessage { Text(cacheMessage).foregroundStyle(.secondary) }
                 }
                 NetworkQualitySection()
@@ -148,10 +154,12 @@ struct DeviceHealthView: View {
         .frame(minWidth: 530, minHeight: 480)
         .confirmationDialog("Clear the macOS disk buffer cache?", isPresented: $confirmCacheRelease) {
             Button("Clear Disk Buffer Cache") {
-                releasingCache = true
-                Task {
-                    defer { releasingCache = false }
+                guard cacheReleaseTask == nil else { return }
+                cacheMessage = nil
+                cacheReleaseTask = Task {
+                    defer { cacheReleaseTask = nil }
                     do { try await DiskCacheRelease.run(); cacheMessage = "macOS completed the disk cache request." }
+                    catch is CancellationError { return }
                     catch DiskCacheRelease.Failure.declined(let status) {
                         cacheMessage = "macOS declined to clear the disk buffer cache (status \(String(status)))."
                     } catch { cacheMessage = "Disk buffer cache maintenance could not start." }
@@ -160,7 +168,12 @@ struct DeviceHealthView: View {
             Button("Cancel", role: .cancel) {}
         } message: { Text("macOS will reload recently used disk data on demand. Application memory stays allocated.") }
         .onAppear { activity.setVisible(true); thermalMenu.showSheet(true) }
-        .onDisappear { activity.setVisible(false); thermalMenu.showSheet(false) }
+        .onDisappear {
+            // A confirmed request that has not launched yet can still be cancelled.
+            cacheReleaseTask?.cancel()
+            activity.setVisible(false)
+            thermalMenu.showSheet(false)
+        }
         .task(id: activity.monitoringEnabled) {
             guard activity.monitoringEnabled else {
                 (power, cycles, thermal) = ([], nil, "")

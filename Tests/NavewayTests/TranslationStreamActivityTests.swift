@@ -3,6 +3,23 @@ import Testing
 @testable import Naveway
 
 struct TranslationStreamActivityTests {
+    @Test func normalizedEditRejectsEarlierPreviewResultAndHistoryEntry() throws {
+        let sent = TranslationContext(text: "Café", provider: .apple, sourceLanguage: .french, target: .english)
+        let edited = TranslationContext(text: "Cafe\u{301}", provider: .apple, sourceLanguage: .french, target: .english)
+        let request = TranslationRequest(context: sent)
+        var activity = TranslationActivity()
+        activity.start(request)
+        activity.receive(.init(text: "stale"), for: request, in: edited)
+        #expect(activity.preview == nil)
+        #expect(activity.finish(.init(text: "stale"), for: request, in: edited) == nil)
+        activity.start(request)
+        let result = activity.finish(.init(text: "Coffee"), for: request, in: sent)
+        let entry = try #require(result)
+        let presentation = TranslationPresentation.current(entry, sent)
+        #expect(presentation.visible(for: edited) == nil)
+        #expect(presentation.visible(for: sent) == presentation)
+    }
+
     @Test func previewsAreTransientAndOnlyMatchingFinalResultsBecomeHistoryEntries() throws {
         let context = TranslationContext(text:"Hello",provider:.apple,sourceLanguage:.english,target:.french,
                                          externalService:.init(id:"bob.fixture",title:"Fixture"))

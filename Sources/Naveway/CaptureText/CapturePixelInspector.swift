@@ -119,9 +119,13 @@ final class CapturePixelInspector {
         clear()
     }
 
+    static func isCopyKey(_ event: NSEvent) -> Bool {
+        !event.isARepeat && event.charactersIgnoringModifiers?.lowercased() == "c" &&
+            event.modifierFlags.intersection([.command, .control, .option, .function]).isEmpty
+    }
+
     func handleCopy(_ event: NSEvent, at point: CGPoint) -> Bool {
-        guard !stopped, !event.isARepeat, event.charactersIgnoringModifiers?.lowercased() == "c",
-              event.modifierFlags.intersection([.command, .control, .option, .function]).isEmpty,
+        guard !stopped, Self.isCopyKey(event),
               let request = CapturePixelRequest(point: point, display: display) else { return false }
         let location = Location(point: point, request: request)
         pointer = location

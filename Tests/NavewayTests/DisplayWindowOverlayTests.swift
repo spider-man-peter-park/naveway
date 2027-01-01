@@ -374,6 +374,52 @@ struct DisplayWindowOverlayTests {
         #expect(regions == [CGRect(x: 40, y: 60, width: 80, height: 80)])
     }
 
+    @MainActor @Test func regionPickerIgnoresStrayReleasesAndUnconfirmedKeyboardSelections() throws {
+        _ = NSApplication.shared
+        let panel = testPanel()
+        defer { panel.close() }
+        func confirm(_ code: UInt16, repeated: Bool = false) throws -> NSEvent {
+            try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1,
+                                          windowNumber: panel.windowNumber, context: nil, characters: "\r",
+                                          charactersIgnoringModifiers: "\r", isARepeat: repeated, keyCode: code))
+        }
+        let from = CGPoint(x: 20, y: 30), to = CGPoint(x: 140, y: 70)
+        for mode: DisplayRegionOverlay.Mode in [.drag, .ratio(.square), .fixed(128, 96)] {
+            var results: [CGRect?] = []
+            let picker = RegionOverlayView(display: scope.display, mode: mode, outline: .init()) { results.append($0) }
+            panel.contentView = picker
+            picker.keyDown(with: try confirm(36))
+            picker.mouseUp(with: try mouse(.leftMouseUp, at: from, in: picker))
+            #expect(results.isEmpty)
+            picker.mouseDown(with: try mouse(.leftMouseDown, at: from, in: picker))
+            picker.keyDown(with: try confirm(76))
+            picker.mouseDragged(with: try mouse(.leftMouseDragged, at: to, in: picker))
+            picker.keyDown(with: try confirm(36, repeated: true))
+            #expect(results.isEmpty)
+            picker.mouseUp(with: try mouse(.leftMouseUp, at: to, in: picker))
+            picker.mouseUp(with: try mouse(.leftMouseUp, at: to, in: picker))
+            #expect(results.count == 1 && results.first.flatMap { $0 }?.isEmpty == false)
+        }
+    }
+
+    @MainActor @Test func fixedRegionCanStillBeConfirmedFromTheKeyboardAfterHovering() throws {
+        _ = NSApplication.shared
+        let panel = testPanel()
+        defer { panel.close() }
+        let point = CGPoint(x: 120, y: 65)
+        var results: [CGRect?] = []
+        let picker = RegionOverlayView(display: scope.display, mode: .fixed(128, 96), outline: .init()) { results.append($0) }
+        panel.contentView = picker
+        picker.mouseMoved(with: try mouse(.mouseMoved, at: point, in: picker))
+        for repeated in [true, false] {
+            let key = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1,
+                                                     windowNumber: panel.windowNumber, context: nil, characters: "\r",
+                                                     charactersIgnoringModifiers: "\r", isARepeat: repeated, keyCode: 76))
+            picker.keyDown(with: key)
+        }
+        #expect(try results == [scope.display.fixed(at: point, width: 128, height: 96)])
+    }
+
     @MainActor @Test func pinShortcutWaitsForARegionThenConfirmsTheCurrentRetinaDrag() throws {
         _ = NSApplication.shared
         let panel = testPanel()

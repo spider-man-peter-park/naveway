@@ -18,7 +18,9 @@ enum ShareableScreenshot: Transferable {
     func renderPNG() async throws -> Data {
         try Task.checkCancellation()
         switch self {
-        case let .original(data): return data
+        case let .original(data):
+            guard CaptureExport.hasValidPNGChunks(data) else { throw CaptureExport.Failure.unreadable }
+            return data
         case let .annotated(image, dpi, marks):
             guard let result = AnnotationDrawing.render(image, marks: marks) else { throw CaptureExport.Failure.encoding }
             try Task.checkCancellation()

@@ -127,7 +127,11 @@ enum SettingsBackupFile {
     // The picker closes before the user types a passphrase. Keep the approved revision through decryption.
     struct Selection: Sendable {
         private let file: InventoryItem
-        private let changed: timespec
+        private let mode: mode_t
+        private let owner: uid_t
+        private let group: gid_t
+        private let links: nlink_t
+        private let flags: UInt32
         var url: URL { file.url }
 
         init(_ url: URL) throws {
@@ -138,20 +142,29 @@ enum SettingsBackupFile {
             }
             guard file.bytes <= maximumSize else { throw SettingsBackupError.tooLarge }
             self.file = file
-            changed = info.st_ctimespec
+            mode = info.st_mode
+            owner = info.st_uid
+            group = info.st_gid
+            links = info.st_nlink
+            flags = info.st_flags
         }
 
         private func validate(_ handle: FileHandle) throws {
             var info = stat()
+            // macOS can set UF_TRACKED or update extended attributes while the passphrase sheet is open.
+            // Compare the content generation at both ends. Filesystems without it retain ctime.
             guard fstat(handle.fileDescriptor, &info) == 0, matches(info),
-                  let current = try InventoryItem.attributes(at: url), matches(current) else {
+                  file.writeVersion == FileWriteVersion(descriptor: handle.fileDescriptor, info: info),
+                  let current = try InventoryItem.attributes(at: url), matches(current),
+                  file.writeVersion == FileWriteVersion(url.path, info: current) else {
                 throw SettingsBackupError.selectionChanged
             }
         }
 
         private func matches(_ info: stat) -> Bool {
-            file.matchesVersion(of: info) && info.st_ctimespec.tv_sec == changed.tv_sec &&
-                info.st_ctimespec.tv_nsec == changed.tv_nsec
+            file.matchesVersion(of: info) && info.st_mode == mode && info.st_uid == owner &&
+                info.st_gid == group && info.st_nlink == links &&
+                (info.st_flags ^ flags) & ~UInt32(UF_TRACKED) == 0
         }
 
         func read(passphrase: String) throws -> NavewaySettingsBackup {

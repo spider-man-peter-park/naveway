@@ -203,6 +203,86 @@ struct AppInspectionTests {
         #expect(try ChatMediaDiscovery.discover(.qq, home: root, budget: 1).truncated)
     }
 
+    @Test func discoversWeChat4AndLegacyAccountsWithoutMixingMediaOrScanningSharedData() throws {
+        let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true).appendingPathComponent(UUID().uuidString)
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let data = root.appendingPathComponent("Library/Containers/com.tencent.xinWeChat/Data")
+        let modern = data.appendingPathComponent("Documents/xwechat_files")
+        let destination = root.appendingPathComponent("destination")
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        let image = "msg/attach/chat-a/2026-01/Img/old.png"
+        let video = "msg/video/2026-10/clip.mov"
+        let document = "msg/file/2026-12/notes.pdf"
+        let opaque = "msg/attach/chat-b/2026-10/Img/payload.dat"
+        for path in ["first/" + image, "first/" + opaque, "first/" + video, "first/" + document,
+                     "first/msg/file/2026-12/index.sqlite", "first/msg/video/wrong.png",
+                     "first/cache/msg/file/private.pdf", "second/msg/file/other.pdf",
+                     "all_users/msg/attach/shared.png", ".hidden/msg/file/other.pdf",
+                     "backup.app/msg/video/example.mp4", "other/prefix/msg/file/outside.pdf"] {
+            let file = modern.appendingPathComponent(path)
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("fixture".utf8).write(to: file)
+        }
+        let old = Date().addingTimeInterval(-120 * 86_400)
+        try fm.setAttributes([.creationDate: old], ofItemAtPath: modern.appendingPathComponent("first/msg/attach/chat-a/2026-01").path)
+        let legacy = data.appendingPathComponent("Library/Application Support/com.tencent.xinWeChat/v3/first/Message/MessageTemp/thread/Image")
+        try fm.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: modern.appendingPathComponent("link"), withDestinationURL: modern.appendingPathComponent("first"))
+        try fm.createSymbolicLink(at: modern.appendingPathComponent("second/msg/attach"), withDestinationURL: legacy)
+        let result = try ChatMediaDiscovery.discover(.wechat, home: root)
+        #expect(result.choices.count == 5 && !result.truncated)
+        #expect(Set(result.choices.map(\.id)).count == 5)
+        func chinese(_ name: String) -> String {
+            ["Files": "文件", "Videos": "视频", "Images": "图片"][name] ?? name
+        }
+        for query in [" files ", "Files", "FILE", "文件"] {
+            let documents = result.choices(matching: query, chinese: chinese)
+            #expect(documents.map(\.category) == [.documents, .documents])
+        }
+        for query in ["video", "视频"] {
+            #expect(result.choices(matching: query, chinese: chinese).map(\.category) == [.videos])
+        }
+        #expect(result.choices(matching: "xwechat_files/FiRsT", chinese: chinese).count == 3)
+        #expect(result.choices(matching: "xwechat_files", chinese: chinese).count == 4)
+        #expect(result.choices(matching: "first", chinese: chinese).count == 4)
+        #expect(result.choices(matching: "  ", chinese: chinese).count == 5)
+        #expect(result.choices(matching: "no match", chinese: chinese).isEmpty)
+        let first = result.choices.filter { $0.account.path == modern.appendingPathComponent("first").path }
+        #expect(first.count == 3 && !first.contains(where: \.shared))
+        for (category, path) in [(ChatMediaCategory.images, image), (.videos, video), (.documents, document)] {
+            let choice = try #require(first.first { $0.category == category })
+            let plan = try ChatMediaMigration.preview(source: choice.account, destination: destination, choice: choice)
+            #expect(plan.files.map(\.id) == [path])
+            #expect(choice.mediaFolder(containing: Array(path.split(separator: "/").dropLast()).map(String.init)) ==
+                    Array(path.split(separator: "/").prefix(category == .images ? 4 : 3)).map(String.init))
+            #expect(plan.filtered(by: category == .images ? .old : .recent).files.map(\.id) == [path])
+        }
+        let images = try #require(first.first { $0.category == .images })
+        let optedIn = try ChatMediaMigration.preview(source: images.account, destination: destination,
+                                                     includeChatData: true, choice: images)
+        #expect(optedIn.files.map(\.id) == [image, opaque])
+        #expect(optedIn.filtered(by: .recent).files.map(\.id) == [opaque])
+        #expect(try fm.contentsOfDirectory(atPath: destination.path).isEmpty)
+        #expect(try ChatMediaDiscovery.discover(.wechat, home: root, budget: 1).truncated)
+    }
+
+    @Test func unreadableWeChat4RootDoesNotHideAnAccessibleLegacyAccount() throws {
+        let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true).appendingPathComponent(UUID().uuidString)
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let data = root.appendingPathComponent("Library/Containers/com.tencent.xinWeChat/Data")
+        let docs = data.appendingPathComponent("Documents")
+        let legacy = data.appendingPathComponent("Library/Application Support/com.tencent.xinWeChat/old/Message/MessageTemp/chat/Video")
+        try fm.createDirectory(at: docs, withIntermediateDirectories: true)
+        try fm.createDirectory(at: legacy, withIntermediateDirectories: true)
+        let modern = docs.appendingPathComponent("xwechat_files")
+        try fm.createSymbolicLink(at: modern, withDestinationURL: root)
+        let result = try ChatMediaDiscovery.discover(.wechat, home: root)
+        #expect(result.choices.map(\.category) == [.videos])
+        #expect(result.unreadable == 1 && result.firstUnreadable?.path == modern.path)
+    }
+
     @Test func separatesSharedQQMediaFromModernAccountsAndUnrelatedCaches() throws {
         let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true).appendingPathComponent(UUID().uuidString)
         let fm = FileManager.default
@@ -219,6 +299,10 @@ struct AppInspectionTests {
         }
         let legacy = try ChatMediaDiscovery.discover(.qq, home: root)
         #expect(legacy.choices.count == 3 && legacy.choices.allSatisfy(\.shared))
+        for query in ["共享缓存", "Shared QQ"] {
+            let matches = legacy.choices(matching: query) { $0 == "Shared QQ cache" ? "QQ 共享缓存" : $0 }
+            #expect(matches.count == 3 && matches.allSatisfy(\.shared))
+        }
         #expect(!legacy.truncated && legacy.unreadable == 0)
         let expected: [ChatMediaCategory: String] = [.images: "Images/abc/a.png", .videos: "Videos/xyz/v.mp4", .documents: "Files/doc.pdf"]
         for choice in legacy.choices {
@@ -237,6 +321,35 @@ struct AppInspectionTests {
         #expect(both.choices.count == 4 && both.choices.filter(\.shared).count == 3)
         #expect(both.choices.first(where: { !$0.shared })?.account.lastPathComponent == "nt_qq_one")
         #expect(try fm.contentsOfDirectory(atPath: destination.path).isEmpty)
+    }
+
+    @Test func discoveryOmitsUnreadableCategoriesAndKeepsTheirAccessiblePeers() throws {
+        let fm = FileManager.default
+        let root = InventoryItem.physicalSystemPath(fm.temporaryDirectory).appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let containers = root.appendingPathComponent("Library/Containers")
+        let layouts: [(ChatMediaSource, String, String, String)] = [
+            (.wechat, "com.tencent.xinWeChat/Data/Library/Application Support/com.tencent.xinWeChat/id/Message/MessageTemp/chat", "Image", "Video"),
+            (.qq, "com.tencent.qq/Data/Library/Application Support/QQ/nt_qq_id/nt_data", "Pic", "Video"),
+            (.work, "com.tencent.WeWorkMac/Data/Documents/Profiles/id/Caches", "Images", "Videos")
+        ]
+        for (app, base, pictures, movies) in layouts {
+            let parent = containers.appendingPathComponent(base)
+            let locked = parent.appendingPathComponent(pictures)
+            try fm.createDirectory(at: parent.appendingPathComponent(movies), withIntermediateDirectories: true)
+            try fm.createDirectory(at: locked, withIntermediateDirectories: true)
+            defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path) }
+            for mode in [0o000, 0o400] {
+                try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: locked.path)
+                let result = try ChatMediaDiscovery.discover(app, home: root)
+                #expect(result.choices.map(\.category) == [.videos])
+                #expect(result.unreadable == 1 && result.firstUnreadable?.path == locked.path)
+            }
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path)
+            let recovered = try ChatMediaDiscovery.discover(app, home: root)
+            #expect(Set(recovered.choices.map(\.category)) == [.images, .videos])
+            #expect(recovered.unreadable == 0)
+        }
     }
 
     @Test func reportsInaccessibleDiscoveryRootsWithoutFollowingQQAliases() throws {

@@ -1,5 +1,41 @@
 import SwiftUI
 
+// The workspace can become key between the button action and the start of the picker.
+// Keep the originating window out of the generic capture window restoration pass.
+@MainActor
+final class CaptureRequestWindow {
+    weak var anchor: NSView?
+    private let isActive: @MainActor () -> Bool
+
+    init(isActive: @escaping @MainActor () -> Bool = { NSApp.isActive && !NSApp.isHidden }) {
+        self.isActive = isActive
+    }
+
+    func select(for session: CaptureAutomationSession,
+                capture: @MainActor () async throws -> Data?) async throws -> Data? {
+        // Reselecting creates a fresh token before invoking the capture closure.
+        guard let token = session.request?.token, let window = anchor?.window,
+              window.isVisible, !window.isMiniaturized else { return nil }
+        let wasActive = isActive()
+        window.orderOut(nil)
+        defer {
+            if session.request?.token == token, anchor?.window === window,
+               !window.isVisible, !window.isMiniaturized {
+                if wasActive && isActive() { window.makeKeyAndOrderFront(nil) }
+                else { window.orderFront(nil) }
+            }
+        }
+        return try await capture()
+    }
+}
+
+private struct CaptureRequestWindowAnchor: NSViewRepresentable {
+    let requestWindow: CaptureRequestWindow
+
+    func makeNSView(context: Context) -> NSView { NSView() }
+    func updateNSView(_ view: NSView, context: Context) { requestWindow.anchor = view }
+}
+
 struct CaptureAutomationView: View {
     enum Selection {
         case screenshot(CaptureRegionSettings)
@@ -11,6 +47,7 @@ struct CaptureAutomationView: View {
     @Environment(\.dismissWindow) private var dismissWindow
     @ViewState private var savedRegion = CaptureRegionSettings()
     @ViewState private var displays = ScreenCapture.displayScopes().map(\.display)
+    @ViewState private var requestWindow = CaptureRequestWindow()
     let capture: @MainActor (Selection) async throws -> Data?
     let openRecorder: @MainActor (UUID) -> Void
     var screenPermission: NavewayPermissionState = NavewayPermission.screenRecording.state
@@ -55,6 +92,10 @@ struct CaptureAutomationView: View {
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .padding(24).frame(minWidth: 440, idealWidth: 500, maxWidth: 620)
+        .background {
+            CaptureRequestWindowAnchor(requestWindow: requestWindow)
+                .accessibilityHidden(true).allowsHitTesting(false)
+        }
         .onAppear {
             savedRegion = CaptureRegionSettings()
             displays = ScreenCapture.displayScopes().map(\.display)
@@ -104,8 +145,11 @@ struct CaptureAutomationView: View {
             Text("Continue in the screen recording window. Closing this request ends the return workflow. You can still stop and save the recording there.")
         case .review(.screenshot(let data)):
             if let image = NSImage(data: data) {
-                Image(nsImage: image).resizable().scaledToFit().frame(maxHeight: 320)
-                    .accessibilityLabel("Screenshot to return")
+                CapturePreviewArea {
+                    Image(nsImage: image).resizable().scaledToFit()
+                        .accessibilityLabel("Screenshot to return")
+                }
+                .frame(idealHeight: 220, maxHeight: 320)
             }
             Text("The screenshot will be copied to the clipboard.").foregroundStyle(.secondary)
         case .review(.text(let text)):
@@ -171,7 +215,7 @@ struct CaptureAutomationView: View {
         let selection: Selection = request.command.action == .screenshot ? .screenshot(requestRegion) : .ocr
         Task {
             await session.selectRegion(for: request.token, again: again) {
-                try await capture(selection)
+                try await requestWindow.select(for: session) { try await capture(selection) }
             }
         }
     }

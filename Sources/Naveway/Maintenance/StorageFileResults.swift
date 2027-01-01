@@ -91,7 +91,7 @@ struct StorageFileResults: View {
         let visible = report.files(matching: filters)
         if largeFileMode {
             HStack {
-                let size = sizeLabel(visible.reduce(0) { $0 + $1.bytes })
+                let size = sizeLabel(visible.reduce(0) { $0 + $1.bytes }, singleFile: visible.count == 1)
                 let matches: LocalizedStringKey = visible.count == 1
                     ? "1 matching file · \(size)" : "\(visible.count) matching files · \(size)"
                 Text(matches).font(.headline)
@@ -140,7 +140,7 @@ struct StorageFileResults: View {
                             HStack {
                                 Text(LocalizedStringKey(group.title))
                                 Spacer()
-                                let size = sizeLabel(group.bytes)
+                                let size = sizeLabel(group.bytes, singleFile: group.files.count == 1)
                                 let summary: LocalizedStringKey = group.files.count == 1
                                     ? "1 file · \(size)" : "\(group.files.count) files · \(size)"
                                 Text(summary).monospacedDigit()
@@ -179,7 +179,7 @@ struct StorageFileResults: View {
             VStack(alignment: .leading) {
                 Text(verbatim: item.url.lastPathComponent).lineLimit(1)
                 if largeFileMode {
-                    let date = Date(timeIntervalSince1970: Double(item.lastAccessSeconds))
+                    let date = Date(timeIntervalSince1970: item.lastAccessTime)
                     Text("Last accessed \(date.formatted(.dateTime.year().month().day().locale(locale)))")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -187,7 +187,7 @@ struct StorageFileResults: View {
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
             Spacer()
-            Text(sizeLabel(item.bytes)).monospacedDigit().fixedSize()
+            Text(sizeLabel(item.bytes, singleFile: true)).monospacedDigit().fixedSize()
             Button("Preview", systemImage: "eye") {
                 do {
                     try LargeFileCleanup.verify(item, in: report.folders)
@@ -225,7 +225,10 @@ struct StorageFileResults: View {
         }
     }
 
-    private func sizeLabel(_ bytes: Int64, exact: Bool = false) -> String {
-        bytes.formatted(ByteCountFormatStyle(style: .file, includesActualByteCount: exact && bytes >= 1_000, locale: locale))
+    private func sizeLabel(_ bytes: Int64, exact: Bool = false, singleFile: Bool = false) -> String {
+        if singleFile && !exact && (largeFileMode || grouping == .size) {
+            return LargeFileBand.sizeLabel(bytes, locale: locale)
+        }
+        return bytes.formatted(ByteCountFormatStyle(style: .file, includesActualByteCount: exact && bytes >= 1_000, locale: locale))
     }
 }

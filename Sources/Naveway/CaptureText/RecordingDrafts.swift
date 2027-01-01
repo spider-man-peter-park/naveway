@@ -16,6 +16,10 @@ enum RecordingFrameRate: Int32, CaseIterable {
 }
 
 struct RecordingDrafts: Sendable {
+    // Keep the save panel and the share provider aligned with AVAssetWriter.
+    // The general MPEG-4 audio type can suggest .mp4 and misses M4A-only readers.
+    static let audioContentType = UTType(AVFileType.m4a.rawValue) ?? .mpeg4Audio
+
     struct Entry: Identifiable, Equatable, Sendable {
         let id: URL
         let file: RecordingHandoffFile
@@ -126,12 +130,25 @@ struct RecordingDrafts: Sendable {
               !destination.resolvingSymlinksInPath().pathComponents.starts(with: root.resolvingSymlinksInPath().pathComponents) else {
             throw CocoaError(.fileWriteInvalidFileName)
         }
+        try validateParent(of: destination)
         return try CaptureExport.Destination(destination)
+    }
+
+    private func validateParent(of destination: URL) throws {
+        // Resolving a path with a nonexistent leaf can leave an intermediate
+        // symlink or case alias intact. Compare the existing parent with the
+        // draft store, including when both names identify the same directory.
+        let storage = root.resolvingSymlinksInPath()
+        let parent = destination.deletingLastPathComponent().resolvingSymlinksInPath()
+        var relationship = FileManager.URLRelationship.other
+        try files.getRelationship(&relationship, ofDirectoryAt: storage, toItemAt: parent)
+        guard relationship == .other else { throw CocoaError(.fileWriteInvalidFileName) }
     }
 
     func export(_ entry: Entry, to destination: CaptureExport.Destination, coordinator: NSFileCoordinator? = nil) throws -> ExportedFile {
         func validate() throws {
             guard isDraft(entry.id), entry.isCurrent else { throw Changed() }
+            try validateParent(of: destination.url)
         }
         try validate()
         var prepared: RecordingHandoffFile?

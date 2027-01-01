@@ -39,8 +39,7 @@ enum ImageRecognitionWorker {
     }
 
     private static func locale(for language: TranslationLanguage) -> String? {
-        let wanted = Locale.Language(identifier: language.rawValue).minimalIdentifier
-        return liveTextLocales.first { Locale.Language(identifier: $0).minimalIdentifier == wanted }
+        ImageTextRecognition.recognitionLocale(for: language, in: liveTextLocales)
     }
 
     static func recognizeBarcodes(_ data: Data, mode: ImageTextRecognition.Mode, orientation: CGImagePropertyOrientation? = nil,
@@ -61,8 +60,10 @@ enum ImageRecognitionWorker {
     }
 
     static func recoverPositions(_ data: Data, positions: ImageTextRecognition.TextPositions,
-                                 language: TranslationLanguage?) async throws -> ImageTextRecognition.PositionedText? {
-        try await liveText(data, orientation: .up, language: language, positions: positions)?.positioned
+                                 language: TranslationLanguage?) async throws -> (ImageTextRecognition.PositionedText, String?)? {
+        guard let reply = try await liveText(data, orientation: .up, language: language, positions: positions),
+              let positioned = reply.positioned else { return nil }
+        return (positioned, reply.text)
     }
 
     private static func liveText(_ data: Data, orientation: CGImagePropertyOrientation, language: TranslationLanguage?,

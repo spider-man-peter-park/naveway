@@ -35,7 +35,7 @@ final class ProductionProjection {
     private var placement: ProjectionPlacement?
     private var orbFrame = CGRect.zero
     private var dragOrigin: CGRect?
-    private var lastInside = Date.distantPast
+    private var lastInside = ContinuousClock.now
 
     init(provider: any HUDDataProviding, defaults: UserDefaults, commands: ProjectionOrbMenu,
          notifications: MetricMenuNotifications = .system, setSampling: @escaping (Bool) -> Void) {
@@ -60,7 +60,7 @@ final class ProductionProjection {
         placement = defaults.data(forKey: "projection.placement").flatMap { try? JSONDecoder().decode(ProjectionPlacement.self, from: $0) }
         input.onHover = { [weak self] inside in
             guard let self, self.displayed, !self.suspended, !self.clickThrough, self.dragOrigin == nil else { return }
-            if inside { self.lastInside = Date(); self.open(true) }
+            if inside { self.lastInside = .now; self.open(true) }
         }
         input.onDrag = { [weak self] offset, ended in self?.drag(offset: offset, ended: ended) }
         engine.$timeline.sink { [weak self] timeline in self?.render(timeline) }.store(in: &subscriptions)
@@ -162,7 +162,7 @@ final class ProductionProjection {
         interruptInteraction()
         let bounds = screen.visibleFrame
         let preferred = placement?.frame(on: bounds) ?? initial(on: bounds)
-        save(preferred, on: screen)
+        save(preferred, on: screen, edge: placement?.edge)
         reposition()
     }
 
@@ -198,8 +198,9 @@ final class ProductionProjection {
         render(engine.timeline)
     }
 
-    private func save(_ frame: CGRect, on screen: NSScreen) {
-        let next = ProjectionPlacement(display: ProjectionPlacement.identifier(screen), orb: frame, screen: screen.visibleFrame)
+    private func save(_ frame: CGRect, on screen: NSScreen, edge: FloatingHUDEdge?) {
+        let next = ProjectionPlacement(display: ProjectionPlacement.identifier(screen), orb: frame,
+                                       screen: screen.visibleFrame, edge: edge)
         placement = next
         if let data = try? JSONEncoder().encode(next) { defaults.set(data, forKey: "projection.placement") }
     }
@@ -218,10 +219,16 @@ final class ProductionProjection {
         if dragOrigin == nil { dragOrigin = orbFrame; open(false) }
         guard let origin = dragOrigin else { return }
         let proposed = origin.offsetBy(dx: offset.x, dy: offset.y)
-        let frame = ended ? FloatingHUDGeometry.snappedOrb(proposed, on: screen.visibleFrame)
-                          : FloatingHUDGeometry.clampedOrb(proposed, on: screen.visibleFrame)
+        let bounds = screen.visibleFrame
+        let clamped = FloatingHUDGeometry.clampedOrb(proposed, on: bounds)
+        guard ended else { arrange(clamped, on: screen); return }
+        // Snapping into a corner can leave two equally close edges.
+        let edge = FloatingHUDGeometry.nearestEdge(to: clamped, on: bounds)
+        let frame = FloatingHUDGeometry.snappedOrb(clamped, on: bounds, edge: edge)
         arrange(frame, on: screen)
-        if ended { dragOrigin = nil; save(frame, on: screen); if pinned { open(true) } }
+        dragOrigin = nil
+        save(frame, on: screen, edge: edge)
+        if pinned { open(true) }
     }
 
     static func beginsDrag(_ offset: CGPoint) -> Bool {
@@ -244,18 +251,24 @@ final class ProductionProjection {
         setSampling(value)
     }
 
+    // A wall-clock correction must neither close the HUD under the pointer nor
+    // leave it sampling indefinitely after the pointer has moved away.
+    static func shouldRetract(since lastInside: ContinuousClock.Instant, now: ContinuousClock.Instant = .now) -> Bool {
+        lastInside.duration(to: now) >= .milliseconds(700)
+    }
+
     private func updatePointerTimer() {
         pointerTimer?.invalidate()
         pointerTimer = nil
         guard displayed, !suspended, expanded, !pinned, !clickThrough, !commands.tracking else { return }
-        lastInside = Date()
+        lastInside = .now
         let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             Task { @MainActor in
                 guard self.displayed, self.expanded, !self.pinned, !self.clickThrough, !self.suspended,
                       !self.commands.tracking else { return }
-                if self.geometry?.containsRetentionPoint(NSEvent.mouseLocation) == true { self.lastInside = Date() }
-                else if Date().timeIntervalSince(self.lastInside) >= 0.7 { self.open(false) }
+                if self.geometry?.containsRetentionPoint(NSEvent.mouseLocation) == true { self.lastInside = .now }
+                else if Self.shouldRetract(since: self.lastInside) { self.open(false) }
             }
         }
         pointerTimer = timer

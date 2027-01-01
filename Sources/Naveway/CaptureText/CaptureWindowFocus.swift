@@ -81,9 +81,9 @@ struct ScrollCaptureTarget {
     func sampleIfCurrent<Frame>(frontmostPID: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier },
                                 windows: () -> [CaptureWindowCandidate] = CaptureWindowCandidate.visible,
                                 read: () async throws -> Frame) async rethrows -> Frame? {
-        guard canSample(frontmostPID: frontmostPID(), candidates: windows()) else { return nil }
+        guard !Task.isCancelled, canSample(frontmostPID: frontmostPID(), candidates: windows()) else { return nil }
         let frame = try await read()
-        guard canSample(frontmostPID: frontmostPID(), candidates: windows()) else { return nil }
+        guard !Task.isCancelled, canSample(frontmostPID: frontmostPID(), candidates: windows()) else { return nil }
         return frame
     }
 

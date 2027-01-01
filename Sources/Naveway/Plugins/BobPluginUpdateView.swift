@@ -166,7 +166,16 @@ struct BobUpdateReviewView: View {
     @ViewState private var approved=false
     @ViewState private var busy=false
     @ViewState private var message=""
+    @ViewState private var correctedOptions: [String: String]?
+
+    private var options: Binding<[String: String]> {
+        Binding(get: { correctedOptions ?? review.carriedOptions }, set: { correctedOptions = $0 })
+    }
+
     var body: some View {
+        let info = review.package.info
+        let needsCorrection = info.modelSettingsError(review.carriedOptions) != nil
+        let invalid = info.modelSettingsError(options.wrappedValue) != nil
         VStack(alignment:.leading,spacing:12) {
             Text("Update \(review.package.serviceLabel)").font(.title2.bold())
             Text(review.installed.package.info.version + " → " + review.package.info.version)
@@ -181,6 +190,33 @@ struct BobUpdateReviewView: View {
             }
             Text("Compatible settings and existing host grants carry forward. Changed private options need new values.")
                 .font(.caption)
+            if needsCorrection {
+                Divider()
+                Text("Review model settings before updating.").font(.headline)
+                if let error = info.generation?.validationError(options.wrappedValue, manifest: info) {
+                    Text(LocalizedStringKey(error)).font(.callout).foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let model = review.carriedOptions["model"], !model.isEmpty {
+                            LabeledContent("Model ID") { Text(verbatim: model).textSelection(.enabled) }
+                        }
+                        ForEach(review.modelMenus) { field in
+                            BobServiceOptionPicker(option: field, model: options.wrappedValue["model"],
+                                value: Binding(get: { options.wrappedValue[field.id] ?? field.defaultValue ?? "" },
+                                               set: { options.wrappedValue[field.id] = $0 }))
+                        }
+                        if review.needsPromptCorrection { BobTranslationPromptEditor(options: options) }
+                        if let profile = info.generation {
+                            BobModelOutputEditor(profile: profile, manifest: info, options: options, showsGuidance: false)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(height: review.needsPromptCorrection ? 280 : 202)
+                .disabled(busy)
+            }
             if !message.isEmpty { Text(BobServiceMessage(message).label).foregroundStyle(.secondary) }
             HStack {
                 Spacer()
@@ -188,10 +224,15 @@ struct BobUpdateReviewView: View {
                 Button("Install Update") {
                     busy=true
                     Task {
-                        do { try await BobPluginStore.shared.apply(review,confirmScopeChanges:approved); await didSave(); dismiss() }
+                        do {
+                            try await BobPluginStore.shared.apply(review, confirmScopeChanges: approved,
+                                                                  correctedOptions: correctedOptions)
+                            await didSave()
+                            dismiss()
+                        }
                         catch { message=error.localizedDescription; busy=false }
                     }
-                }.disabled(busy || (!review.changes.isEmpty && !approved)).keyboardShortcut(.defaultAction)
+                }.disabled(busy || invalid || (!review.changes.isEmpty && !approved)).keyboardShortcut(.defaultAction)
             }
         }.padding(20).frame(width:440)
     }

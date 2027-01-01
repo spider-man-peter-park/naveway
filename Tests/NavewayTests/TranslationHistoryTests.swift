@@ -72,6 +72,31 @@ struct TranslationHistoryTests {
         #expect(markdown.hasSuffix("### Translation\n\n> \n> 终点\n> \n"))
     }
 
+    @Test func equivalentResultRefreshesSourceAndCodeBytesWithoutSplittingFavorites() throws {
+        var history = TranslationHistory()
+        let previous = "Caf\u{e9}", latest = "Cafe\u{301}"
+        func record(_ word: String) {
+            history.record(source: word, result: "~~~text\n\(word)\n~~~", provider: "Local", language: "en",
+                           format: .markdown, dictionary: TranslationDictionary(word: word, groups: []))
+        }
+        record(previous)
+        let saved = try #require(history.entries.first)
+        history.toggleFavorite(saved.id)
+        record(latest)
+        let reopened = try JSONDecoder().decode(TranslationHistory.self, from: JSONEncoder().encode(history))
+        #expect(reopened.entries.map(\.id) == [saved.id])
+        #expect(reopened.isFavorite(saved))
+        let item = try #require(reopened.entries.first)
+        #expect(item.source.utf8.elementsEqual(latest.utf8))
+        #expect(item.result.utf8.elementsEqual("~~~text\n\(latest)\n~~~".utf8))
+        #expect(item.dictionary?.word.utf8.elementsEqual(latest.utf8) == true)
+        for scope in [TranslationHistory.Export.history, .favorites] {
+            let output = Data(reopened.exportMarkdown(scope).utf8)
+            #expect(output.contains(Data(latest.utf8)))
+            #expect(!output.contains(Data(previous.utf8)))
+        }
+    }
+
     @Test func preservesFavoritesAndDeduplicatesIdenticalProviderResults() throws {
         var history = TranslationHistory()
         history.record(source: "bonjour", result: "hello", provider: "Apple", language: "en")

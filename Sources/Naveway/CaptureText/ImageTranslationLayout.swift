@@ -5,6 +5,7 @@ struct ImageTranslationRegion: Identifiable, Equatable, Sendable {
     let id: String
     let source: String
     let bounds: CGRect
+    var estimatedLineHeight = false
 
     func frame(in imageFrame: CGRect) -> CGRect {
         let box = bounds.standardized.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
@@ -21,6 +22,16 @@ struct ImageTranslationRecognition: Sendable {
 }
 
 extension ImageTranslationRecognition {
+    init(positioned: ImageTextRecognition.PositionedText, transcript: String?) throws {
+        guard let lines = positioned.physicalLines() else { throw ImageTranslationError.noText }
+        regions = lines.enumerated().map { index, line in
+            ImageTranslationRegion(id: String(index), source: line.text, bounds: line.bounds, estimatedLineHeight: true)
+        }
+        // A transcript may include words outside the accessibility overlay. Only
+        // place the recovered rows, and let accurate Vision finish in that case.
+        hasUnpositionedText = !ImageTextRecognition.coversTranscript(transcript, with: lines.map(\.text).joined())
+    }
+
     init(layout: BobOCRLayout) {
         let placements = layout.lines.map { $0.compactMap(Placement.init(line:)) }
             ?? (layout.regions ?? []).flatMap(Self.placements)

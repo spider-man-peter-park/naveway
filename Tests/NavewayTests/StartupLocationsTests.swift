@@ -55,6 +55,36 @@ struct StartupLocationsTests {
         #expect(managed.routesToSettings("local.example"))
     }
 
+    @Test func malformedUIDCannotExposeARecordOrLeaveAnIncompletePolicyList() throws {
+        for malformed in ["501x", "501.5", "501-502", "UID 501", "", "501_02"] {
+            let text = """
+                Records for UID 501 : CURRENT
+                UUID: A
+                Identifier: org.example.first
+                Items for UID: \(malformed)
+                UUID: B
+                Name: Private
+                Identifier: org.example.hidden
+                """
+            #expect(throws: BackgroundRegistrationCatalog.Failure.unrecognized) { try parse(text) }
+        }
+        let wellFormed = try parse("Records for UID 501: CURRENT\nIdentifier: org.example.ok\nItems for UID: 502\nIdentifier: org.example.other")
+        #expect(wellFormed.items.map(\.identifier) == ["org.example.ok"])
+    }
+
+    @Test func ambiguousOrOversizedRegistrationIdentifiersCannotLoseProtectedLabels() throws {
+        let huge = String(repeating: "x", count: 513)
+        for header in ["Records for UID 501 : CURRENT", "Records for UID -2 : GLOBAL"] {
+            for body in ["Identifier: " + huge, "Embedded Item Identifiers:\n#1: " + huge,
+                         "Identifier: org.example.first\nIdentifier: org.example.second"] {
+                let text = "Items for UID: 501\n\(header)\nUUID: ITEM\n\(body)"
+                #expect(throws: BackgroundRegistrationCatalog.Failure.unrecognized) { try parse(text) }
+            }
+        }
+        let other = try parse("Items for UID: 501\nItems for UID: 502\nIdentifier: " + huge)
+        #expect(other.protectedLabels.isEmpty && other.items.isEmpty)
+    }
+
     @Test func localizedRegistrationKeepsThePermissionSeparateFromTheEnabledFlag() throws {
         let catalog = try parse("""
             Records for UID 501 : CURRENT

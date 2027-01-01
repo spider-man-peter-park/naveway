@@ -119,6 +119,43 @@ struct AccessibilitySelectionTests {
         #expect(tree.read() == .focusChanged)
     }
 
+    @Test func disjointRangesMustIncludeThePrimarySelectionIfPresent() {
+        let tree = Tree()
+        let one = NSRange(location: 0, length: 3)
+        let two = NSRange(location: 4, length: 3)
+        tree.set("system", kAXFocusedUIElementAttribute, .element("field"))
+        tree.set("field", kAXSelectedTextRangesAttribute, .ranges([two, one]))
+        tree.rangeStrings = [one: "one", two: "two"]
+        tree.set("field", kAXSelectedTextRangeAttribute, .range(NSRange(location: 8, length: 3)))
+        #expect(tree.read() == .focusChanged)
+        for primary in [one, two, nil] {
+            tree.set("field", kAXSelectedTextRangeAttribute, primary.map(Tree.Reader.AttributeValue.range))
+            #expect(tree.read() == .selected("one\ntwo"))
+        }
+    }
+
+    @Test func anAXReadErrorIsNotAnInvitationToReadTheFieldOrItsParent() {
+        let tree = Tree()
+        tree.set("system", kAXFocusedUIElementAttribute, .element("field"))
+        tree.set("field", kAXParentAttribute, .element("parent"))
+        tree.set("parent", kAXSelectedTextAttribute, .text("other selection"))
+        tree.set("field", kAXValueAttribute, .text("old text"))
+        let span = NSRange(location: 0, length: 3)
+        var wholeReads = 0
+        tree.onAttribute = { _, name in
+            if name == kAXValueAttribute { wholeReads += 1 }
+        }
+        tree.set("field", kAXSelectedTextAttribute, .invalid)
+        #expect(tree.read() == .unavailable)
+        tree.set("field", kAXSelectedTextRangeAttribute, .range(span))
+        #expect(tree.read() == .unavailable)
+        tree.rangeStrings[span] = "old"
+        #expect(tree.read() == .unavailable)
+        #expect(wholeReads == 0)
+        tree.set("field", kAXSelectedTextAttribute, nil)
+        #expect(tree.read() == .selected("old"))
+    }
+
     @Test func fallbackValueOnlyReturnsAnExplicitValidUTF16Range() {
         let tree = Tree()
         tree.set("system", kAXFocusedUIElementAttribute, .element("field"))
@@ -266,6 +303,173 @@ struct AccessibilitySelectionTests {
         }
 
         #expect(tree.read() == .focusChanged)
+    }
+
+    @Test func aStaleSystemFocusCannotReadOutsideTheApprovedForegroundApplication() {
+        let tree = Tree()
+        tree.set("system", kAXFocusedUIElementAttribute, .element("foreign field"))
+        tree.set("foreign field", kAXSelectedTextAttribute, .text("different application"))
+        var reads = 0
+        tree.onAttribute = { element, name in
+            if element == "foreign field", name == kAXSelectedTextAttribute || name == kAXValueAttribute { reads += 1 }
+        }
+        #expect(tree.read(fallbackApplication: "app") == .focusChanged)
+        #expect(reads == 0)
+    }
+
+    @Test func staleDirectTextCannotOverrideAnEmptyOrContradictorySelection() {
+        let tree = Tree()
+        tree.set("system", kAXFocusedUIElementAttribute, .element("field"))
+        tree.set("field", kAXSelectedTextAttribute, .text("old"))
+        tree.set("field", kAXSelectedTextRangeAttribute, .range(NSRange(location: 4, length: 0)))
+        #expect(tree.read() == .unavailable)
+        tree.set("field", kAXSelectedTextRangeAttribute, .range(NSRange(location: 4, length: 3)))
+        tree.set("field", kAXSelectedTextRangesAttribute, .ranges([NSRange(location: 0, length: 3)]))
+        #expect(tree.read() == .focusChanged)
+    }
+
+    @Test func directTextMustFitTheAdvertisedSelectionBeforeDelivery() {
+        let tree = Tree()
+        tree.set("system", kAXFocusedUIElementAttribute, .element("field"))
+        let bounds = NSRange(location: 7, length: 3)
+        var offers = 0
+        let offer: (String, String, NSRange) -> Void = { _, _, _ in offers += 1 }
+        for primary in [true, false] {
+            tree.set("field", kAXSelectedTextRangeAttribute, primary ? .range(bounds) : nil)
+            tree.set("field", kAXSelectedTextRangesAttribute, primary ? nil : .ranges([bounds]))
+            for stale in ["ab", "previous selection", "🔎🔎", "a\u{301}"] {
+                tree.set("field", kAXSelectedTextAttribute, .text(stale))
+                #expect(tree.read(onFocusedSelection: offer) == .focusChanged)
+            }
+            tree.set("field", kAXSelectedTextAttribute, .text("🔎译"))
+            #expect(tree.read() == .selected("🔎译"))
+        }
+        #expect(offers == 0)
+    }
+
+    @Test func explicitlyEmptySelectionListDoesNotExposeLeftoverEditorText() {
+        let tree = Tree()
+        tree.set("system", kAXFocusedUIElementAttribute, .element("field"))
+        tree.set("field", kAXSelectedTextRangesAttribute, .ranges([]))
+        tree.set("field", kAXSelectedTextAttribute, .text("stale"))
+        var reads = 0
+        tree.onAttribute = { _, attribute in
+            if attribute == kAXSelectedTextAttribute || attribute == kAXValueAttribute { reads += 1 }
+        }
+        #expect(tree.read() == .unavailable)
+        #expect(reads == 0)
+        // Editors that provide only AXSelectedText still work.
+        tree.set("field", kAXSelectedTextRangesAttribute, nil)
+        #expect(tree.read() == .selected("stale"))
+    }
+
+    @Test func clearedListBeatsACachedPrimaryRangeForBothReadAndReplace() {
+        let tree = Tree()
+        let range = NSRange(location: 10, length: 3)
+        tree.set("system", kAXFocusedUIElementAttribute, .element("field"))
+        tree.set("field", kAXSelectedTextAttribute, .text("old"))
+        tree.set("field", kAXSelectedTextRangeAttribute, .range(range))
+        tree.set("field", kAXSelectedTextRangesAttribute, .ranges([]))
+        tree.rangeStrings[range] = "old"
+        var reads = 0
+        tree.onAttribute = { _, key in
+            if key == kAXValueAttribute || key == kAXSelectedTextAttribute { reads += 1 }
+        }
+        #expect(tree.read() == .unavailable)
+        #expect(tree.reader.editableRevision(of: "field", scope: .selection) == nil)
+        #expect(reads == 0)
+        tree.set("field", kAXSelectedTextRangesAttribute, nil)
+        #expect(tree.read() == .selected("old"))
+        #expect(tree.reader.editableRevision(of: "field", scope: .selection)?.text == "old")
+    }
+
+    @Test func aConflictingRangeValueDoesNotReceiveOrSupplyATranslation() {
+        let tree = Tree()
+        tree.set("system", kAXFocusedUIElementAttribute, .element("field"))
+        let range = NSRange(location: 4, length: 3)
+        tree.set("field", kAXSelectedTextRangeAttribute, .range(range))
+        tree.set("field", kAXSelectedTextRangesAttribute, .ranges([range]))
+        for (reported, current) in [("one", "two"), ("e\u{301}\u{327}", "e\u{327}\u{301}"), ("🔎A", "🔎B")] {
+            tree.set("field", kAXSelectedTextAttribute, .text(reported))
+            tree.rangeStrings[range] = current
+            var offered = false
+            #expect(tree.read(onFocusedSelection: { _, _, _ in offered = true }) == .focusChanged)
+            #expect(!offered)
+            #expect(tree.reader.editableRevision(of: "field", scope: .selection) == nil)
+            tree.rangeStrings[range] = reported
+            #expect(tree.read() == .selected(reported))
+            #expect(tree.reader.editableRevision(of: "field", scope: .selection)?.text == reported)
+        }
+    }
+
+    @Test func switchingToASecureContainerDuringTheLastReadInvalidatesTheResult() {
+        let tree = Tree()
+        tree.set("system", kAXFocusedUIElementAttribute, .element("field"))
+        let range = NSRange(location: 0, length: 3)
+        tree.set("field", kAXSelectedTextRangeAttribute, .range(range))
+        tree.set("field", kAXSelectedTextAttribute, .text("one"))
+        tree.set("field", kAXValueAttribute, .text("one"))
+        tree.set("secure", kAXSubroleAttribute, .text(kAXSecureTextFieldSubrole))
+        var remaining = 2
+        tree.onAttribute = { [weak tree] _, key in
+            if key == kAXSelectedTextAttribute || key == kAXValueAttribute {
+                remaining -= 1
+                if remaining == 0 { tree?.set("field", kAXParentAttribute, .element("secure")) }
+            }
+        }
+        #expect(tree.read() == .focusChanged)
+        for scope in [EditableSelection.Scope.field, .selection] {
+            remaining = 1
+            tree.set("field", kAXParentAttribute, nil)
+            #expect(tree.reader.editableRevision(of: "field", scope: scope) == nil)
+        }
+    }
+
+    @Test func sameLengthChangesWhileCheckingWritabilityDiscardTheSelection() {
+        for (before, after) in [("one", "two"), ("a\u{301}\u{327}", "a\u{327}\u{301}")] {
+            let tree = Tree()
+            tree.set("system", kAXFocusedUIElementAttribute, .element("field"))
+            tree.set("field", kAXSelectedTextRangeAttribute, .range(NSRange(location: 0, length: 3)))
+            tree.set("field", kAXSelectedTextAttribute, .text(before))
+            let result = tree.read { _, _, _ in
+                tree.set("field", kAXSelectedTextAttribute, .text(after))
+            }
+            #expect(result == .focusChanged)
+        }
+    }
+
+    @Test func changingToASecureContainerPreventsAnotherReadAndDelivery() {
+        let tree = Tree()
+        tree.set("system", kAXFocusedUIElementAttribute, .element("field"))
+        tree.set("field", kAXSelectedTextRangeAttribute, .range(NSRange(location: 0, length: 3)))
+        tree.set("field", kAXSelectedTextAttribute, .text("one"))
+        var reads = 0
+        let result = tree.read { _, _, _ in
+            tree.set("field", kAXParentAttribute, .element("secure"))
+            tree.set("secure", kAXSubroleAttribute, .text(kAXSecureTextFieldSubrole))
+            tree.onAttribute = { _, name in
+                if name == kAXSelectedTextAttribute || name == kAXValueAttribute { reads += 1 }
+            }
+        }
+        #expect(result == .focusChanged)
+        #expect(reads == 0)
+    }
+
+    @Test func revalidationDoesNotReadANewSelectionWhileCheckingWritability() {
+        let tree = Tree()
+        tree.set("system", kAXFocusedUIElementAttribute, .element("field"))
+        tree.set("field", kAXSelectedTextRangeAttribute, .range(NSRange(location: 0, length: 3)))
+        tree.set("field", kAXSelectedTextAttribute, .text("one"))
+        var reads = 0
+        let result = tree.read { _, _, _ in
+            tree.set("field", kAXSelectedTextRangeAttribute, .range(NSRange(location: 4, length: 3)))
+            tree.set("field", kAXSelectedTextAttribute, .text("two"))
+            tree.onAttribute = { _, name in
+                if name == kAXSelectedTextAttribute || name == kAXValueAttribute { reads += 1 }
+            }
+        }
+        #expect(result == .focusChanged)
+        #expect(reads == 0)
     }
 
     @Test func findsTheActiveApplicationsFieldWhenTheTranslationPanelHasGlobalFocus() {

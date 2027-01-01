@@ -50,7 +50,7 @@ private extension CaptureHistory {
 
 @MainActor
 final class ScreenshotPreviews {
-    private var latest: (id: UUID, png: Data)?
+    private var latest: (id: UUID, png: Data, deliveryID: UUID)?
     private var delivery: Task<Void, Never>?
 
     func clear() {
@@ -75,10 +75,19 @@ final class ScreenshotPreviews {
                 guard !Task.isCancelled, defaults.bool(forKey: CaptureFeedback.notificationsKey),
                       let content = request.content.mutableCopy() as? UNMutableNotificationContent else { return }
                 content.userInfo = preview.userInfo
-                try await post(UNNotificationRequest(identifier: request.identifier, content: content, trigger: nil))
-                if url == nil, !Task.isCancelled, defaults.bool(forKey: CaptureFeedback.notificationsKey) {
-                    self?.latest = (id, png)
+                // A banner can be opened while the posting call is still suspended.
+                // Roll back only our own preview if delivery fails or is cancelled.
+                let deliveryID = UUID()
+                if url == nil { self?.latest = (id, png, deliveryID) }
+                var posted = false
+                defer {
+                    if self?.latest?.deliveryID == deliveryID,
+                       !posted || Task.isCancelled || !defaults.bool(forKey: CaptureFeedback.notificationsKey) {
+                        self?.latest = nil
+                    }
                 }
+                try await post(UNNotificationRequest(identifier: request.identifier, content: content, trigger: nil))
+                posted = true
             }
         }
         delivery = task

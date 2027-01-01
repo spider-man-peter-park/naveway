@@ -132,7 +132,7 @@ struct UnifiedCleanupTests {
         let replacement = try #require(UnifiedCleanup.scan(home: home).groups[.classified]?.first { $0.id == move })
         review.setIncluded(false, for: replacement)
         review.setIncluded(true, for: replacement)
-        let blocked = await UnifiedCleanup.move(review.selection, running: { [] }) { _ in Issue.record("Unexpected move") }
+        let blocked = await UnifiedCleanup.move(review.selection, running: { [] }, trash: { _ in Issue.record("Unexpected move") })
         #expect(blocked.moved == 0 && blocked.failures.map(\.id) == [move])
         #expect(try Data(contentsOf: move) == Data([3]))
     }
@@ -367,9 +367,9 @@ struct UnifiedCleanupTests {
 
         let fixtureTrash = home.appendingPathComponent("fixture-trash", isDirectory: true)
         try FileManager.default.createDirectory(at: fixtureTrash, withIntermediateDirectories: true)
-        let result = await UnifiedCleanup.move([first, second, browser], running: { ["com.google.Chrome.helper.renderer"] }) {
+        let result = await UnifiedCleanup.move([first, second, browser], running: { ["com.google.Chrome.helper.renderer"] }, trash: {
             try FileManager.default.moveItem(at: $0, to: fixtureTrash.appendingPathComponent($0.lastPathComponent))
-        }
+        })
 
         #expect(result.requested == 3 && result.moved == 0)
         #expect(Set(result.failures.map(\.id.path)) == [changed.path, cache.path])
@@ -387,9 +387,9 @@ struct UnifiedCleanupTests {
         let entry = try #require(report.groups[.classified]?.first { $0.id.path == selected.path })
         let staged = home.appendingPathComponent("recoverable.ips")
 
-        let result = await UnifiedCleanup.move([entry], running: { [] }) {
+        let result = await UnifiedCleanup.move([entry], running: { [] }, trash: {
             try FileManager.default.moveItem(at: $0, to: staged)
-        }
+        })
 
         #expect(result.requested == 1 && result.moved == 1 && result.failures.isEmpty)
         #expect(FileManager.default.fileExists(atPath: untouched.path))

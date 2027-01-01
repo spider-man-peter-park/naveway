@@ -5,7 +5,17 @@ enum BobModelGeneration: String, Sendable {
 
     var keys: [String] { self == .kimi ? ["maxOutputTokens"] : ["maxOutputTokens", "temperature"] }
 
+    // Match the stream-only thinking models in both bundled Qwen chat adapters.
+    func thinkingRequiresStream(model: String?) -> Bool {
+        guard self == .qwen, let model else { return false }
+        return ["qwen3.5-122b-a10b", "qwen3.5-27b"].contains(model.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
     func validationError(_ settings: [String: String], manifest: BobPluginManifest) -> String? {
+        if thinkingRequiresStream(model: settings["model"]), settings["thinkingMode"] == "enabled",
+           settings["responseMode"] != "stream" {
+            return "Choose Stream Response to enable thinking with this model."
+        }
         let limit = settings["maxOutputTokens"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !limit.isEmpty {
             guard limit.utf8.allSatisfy({ (48...57).contains($0) }),
@@ -50,6 +60,7 @@ struct BobModelOutputEditor: View {
     let profile: BobModelGeneration
     let manifest: BobPluginManifest
     @Binding var options: [String: String]
+    var showsGuidance = true
     @ViewState private var expanded: Bool?
 
     private var customized: Bool {
@@ -62,21 +73,7 @@ struct BobModelOutputEditor: View {
                 VStack(alignment: .leading, spacing: 8) {
                     entry("Maximum Output Tokens", key: "maxOutputTokens")
                     if profile != .kimi { entry("Temperature", key: "temperature") }
-                    VStack(alignment: .leading, spacing: 4) {
-                        if profile == .claude {
-                            Text("Claude requires an output limit. Leave it blank for 4,096 tokens plus any fixed thinking budget.")
-                            Text("A custom limit includes thinking tokens.")
-                        } else {
-                            Text("Leave a field blank to use the provider default. Model limits may be lower.")
-                        }
-                        if profile == .kimi {
-                            Text("Kimi controls temperature for this model.")
-                        } else {
-                            Text("Lower temperatures favor more consistent wording. Some models use a fixed temperature.")
-                            if profile == .grok { Text("Grok applies a maximum effective temperature of 1.") }
-                        }
-                    }
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if showsGuidance { guidance }
                     Button("Reset Output Settings") {
                         expanded = true
                         for key in profile.keys { options.removeValue(forKey: key) }
@@ -85,10 +82,28 @@ struct BobModelOutputEditor: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 5)
             }
-            if let error = profile.validationError(options, manifest: manifest) {
+            if showsGuidance, let error = profile.validationError(options, manifest: manifest) {
                 Text(LocalizedStringKey(error)).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+
+    private var guidance: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if profile == .claude {
+                Text("Claude requires an output limit. Leave it blank for 4,096 tokens plus any fixed thinking budget.")
+                Text("A custom limit includes thinking tokens.")
+            } else {
+                Text("Leave a field blank to use the provider default. Model limits may be lower.")
+            }
+            if profile == .kimi {
+                Text("Kimi controls temperature for this model.")
+            } else {
+                Text("Lower temperatures favor more consistent wording. Some models use a fixed temperature.")
+                if profile == .grok { Text("Grok applies a maximum effective temperature of 1.") }
+            }
+        }
+        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 
     private func entry(_ name: LocalizedStringKey, key: String) -> some View {

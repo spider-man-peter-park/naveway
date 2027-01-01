@@ -47,8 +47,8 @@ enum CaptureCheckPanel: String, CaseIterable {
             rect = target.frame(on: CGDisplayBounds(CGMainDisplayID()))
         }
         let bounds = CGRect(x: rect.minX, y: screen.frame.maxY - rect.maxY, width: rect.width, height: rect.height)
-        let panel = NSPanel(contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel],
-                            backing: .buffered, defer: false)
+        let panel = CaptureCheckWindow(contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel],
+                                       backing: .buffered, defer: false)
         panel.level = .normal
         panel.animationBehavior = .none
         panel.collectionBehavior = [.moveToActiveSpace, .transient, .ignoresCycle, .fullScreenAuxiliary]
@@ -94,6 +94,12 @@ enum CaptureCheckPanel: String, CaseIterable {
         DispatchQueue.global().asyncAfter(deadline: .now() + 10) { exit(0) }
         withExtendedLifetime(panel) { app.run() }
     }
+}
+
+// The upper edge of a spanning fixture deliberately crosses the menu bar.
+// AppKit's normal window constraints would move it entirely onto the primary display.
+final class CaptureCheckWindow: NSPanel {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
 
 final class CaptureCheckLabel: NSView {

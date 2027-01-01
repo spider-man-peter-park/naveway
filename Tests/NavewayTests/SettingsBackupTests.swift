@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import Naveway
@@ -100,6 +101,29 @@ struct SettingsBackupTests {
         try encrypted.write(to: url, options: .atomic)
         #expect(throws: SettingsBackupError.selectionChanged) { try selection.read(passphrase: password) }
         #expect(try SettingsBackupFile.Selection(url).read(passphrase: password).services.isEmpty)
+    }
+
+    @Test func selectedBackupSurvivesMetadataUpdatesButRejectsAccessChangesAndNewLinks() async throws {
+        let url = try temporaryBackup()
+        let files = FileManager.default
+        defer { try? files.removeItem(at: url.deletingLastPathComponent()) }
+        let password = "Generated backup sample"
+        let backup = NavewaySettingsBackup(preferences: .init(values: [:]), services: [], deepLKeys: [:])
+        try await SettingsBackupFile.save(backup, passphrase: password, to: CaptureExport.Destination(url))
+        let selection = try SettingsBackupFile.Selection(url)
+        let info = try #require(try InventoryItem.attributes(at: url))
+        if case .generation = FileWriteVersion(url.path, info: info) {
+            try #require(setxattr(url.path, "io.naveway.fixture", "a", 1, 0, XATTR_CREATE) == 0)
+            #expect(throws: SettingsBackupError.couldNotUnlock) { try selection.read(passphrase: "unrelated test password") }
+            try #require(chflags(url.path, info.st_flags ^ UInt32(UF_TRACKED)) == 0)
+            #expect(try selection.read(passphrase: password).services.isEmpty)
+        }
+        let access = try SettingsBackupFile.Selection(url)
+        try #require(chmod(url.path, info.st_mode ^ mode_t(S_IXUSR)) == 0)
+        #expect(throws: SettingsBackupError.selectionChanged) { try access.read(passphrase: password) }
+        let linked = try SettingsBackupFile.Selection(url)
+        try files.linkItem(at: url, to: url.appendingPathExtension("second"))
+        #expect(throws: SettingsBackupError.selectionChanged) { try linked.read(passphrase: password) }
     }
 
     @Test func selectedBackupRejectsSameSizeChangesWithRestoredModificationDate() throws {

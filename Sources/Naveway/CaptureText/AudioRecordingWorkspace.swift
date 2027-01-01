@@ -300,7 +300,7 @@ final class MicrophoneRecorder: NSObject, ObservableObject, AVAudioRecorderDeleg
     func save(copyFile: Bool = false) async -> Bool {
         guard !export.isSaving, let drafts, let entry = selectedDraft else { return false }
         guard entry.isCurrent else { refreshChangedDrafts(); return false }
-        guard let destination = self.destination.choose(.mpeg4Audio, entry.id.lastPathComponent),
+        guard let destination = self.destination.choose(RecordingDrafts.audioContentType, entry.id.lastPathComponent),
               selectedDraft == entry else { return false }
         do {
             let result = try await export.save(entry, from: drafts, to: destination, copyTo: copyFile ? self.destination.pasteboard() : nil)

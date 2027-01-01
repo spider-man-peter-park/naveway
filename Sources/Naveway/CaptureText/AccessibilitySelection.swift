@@ -35,8 +35,11 @@ struct AccessibilitySelection<Element: Equatable> {
 
     func read(from system: Element, fallbackApplication: Element?,
               onFocusedSelection: ((Element, String, NSRange) -> Void)? = nil) -> AccessibilitySelectionResponse {
-        guard let focused = focusedElement(in: system, fallbackApplication: fallbackApplication),
-              let candidates = textElements(startingAt: focused) else { return .unavailable }
+        guard let focused = focusedElement(in: system, fallbackApplication: fallbackApplication) else { return .unavailable }
+        // The caller checked access for the frontmost process. System focus
+        // can lag behind it, even if the same app stays frontmost throughout.
+        if let fallbackApplication, application(focused) != fallbackApplication { return .focusChanged }
+        guard let candidates = textElements(startingAt: focused) else { return .unavailable }
         var selected: (element: Element, text: String, bounds: SelectionBounds)?
         // Only nearby containers can supply the field's selection.
         for candidate in candidates.prefix(8) {
@@ -55,10 +58,17 @@ struct AccessibilitySelection<Element: Equatable> {
         if let onFocusedSelection, selected.element == focused, let range = selected.bounds.primary,
            (selected.bounds.ranges ?? []).count <= 1 {
             onFocusedSelection(focused, selected.text, range)
-            // Checking writability can itself yield to the source application.
-            guard focusedElement(in: system, fallbackApplication: fallbackApplication) == focused,
-                  selectionBounds(on: focused) == selected.bounds else { return .focusChanged }
+            guard focusedElement(in: system, fallbackApplication: fallbackApplication) == focused else { return .focusChanged }
         }
+        // A check for writability or focus can yield to the editor. Inspect
+        // secure ancestors again before re-reading the same spans. Comparing
+        // ranges alone misses a replacement of equal UTF-16 length.
+        guard textElements(startingAt: focused)?.prefix(8).contains(selected.element) == true,
+              case .text(let current, let bounds) = selection(on: selected.element, matching: selected.bounds),
+              current.utf16.elementsEqual(selected.text.utf16),
+              selectionBounds(on: selected.element) == bounds,
+              textElements(startingAt: focused)?.prefix(8).contains(selected.element) == true,
+              focusedElement(in: system, fallbackApplication: fallbackApplication) == focused else { return .focusChanged }
         return .selected(selected.text)
     }
 
@@ -92,13 +102,26 @@ struct AccessibilitySelection<Element: Equatable> {
         let ranges = bounds.ranges ?? []
         if scope == .field {
             guard let value = text(kAXValueAttribute, on: element),
-                  selectionBounds(on: element) == bounds else { return nil }
+                  selectionBounds(on: element) == bounds,
+                  textElements(startingAt: element)?.first == element else { return nil }
             return .init(text: value, range: bounds.primary, additionalRanges: ranges)
         }
-        guard let range = bounds.primary, ranges.isEmpty || ranges == [range],
+        guard let range = bounds.primary, range.length > 0, bounds.ranges == nil || ranges == [range],
               let value = text(kAXSelectedTextAttribute, on: element),
-              selectionBounds(on: element) == bounds else { return nil }
+              matchesSelection(value, on: element, range: range),
+              selectionBounds(on: element) == bounds,
+              textElements(startingAt: element)?.first == element else { return nil }
         return .selection(text: value, range: range, additionalRanges: ranges)
+    }
+
+    // Some editors cache AXSelectedText for the previous selection even when
+    // the next selection has the same length. Check just the advertised span
+    // when the editor supports AXStringForRange. Never fetch the full field here.
+    private func matchesSelection(_ value: String, on element: Element, range: NSRange) -> Bool {
+        guard range.location >= 0, range.length > 0, range.location <= Int.max - range.length,
+              value.utf16.count == range.length else { return false }
+        guard let current = stringForRange(element, range) else { return true }
+        return value.utf16.elementsEqual(current.utf16)
     }
 
     // Text and ranges are separate AX requests. A second occurrence can have
@@ -165,13 +188,29 @@ struct AccessibilitySelection<Element: Equatable> {
         return nil
     }
 
-    private func selection(on element: Element) -> Result {
+    private func selection(on element: Element, matching expected: SelectionBounds? = nil) -> Result {
         // NSTextView can expose only the first span via AXSelectedText.
         guard let bounds = selectionBounds(on: element) else { return .empty }
+        if let expected, expected != bounds { return .changed }
         var ranges = bounds.ranges ?? []
+        if let primary = bounds.primary, !ranges.isEmpty, !ranges.contains(primary) { return .changed }
         if ranges.count <= 1 {
-            let direct = text(kAXSelectedTextAttribute, on: element)
-            if let direct, !direct.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .text(direct, bounds) }
+            let range = bounds.primary ?? ranges.first
+            // Missing range attributes are normal in some editors. An explicitly
+            // empty list denotes a cleared selection even if old text is cached.
+            if range?.length == 0 || bounds.ranges?.isEmpty == true { return .empty }
+            // Unsupported is different from an AX error. An interrupted read
+            // must not fall through to a broader parent or the whole field.
+            let direct: String?
+            switch attribute(element, kAXSelectedTextAttribute) {
+            case .text(let value): direct = value
+            case nil: direct = nil
+            default: return .empty
+            }
+            if let direct, !direct.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if let range, !matchesSelection(direct, on: element, range: range) { return .changed }
+                return .text(direct, bounds)
+            }
             if ranges.isEmpty {
                 guard let selected = bounds.primary else {
                     return direct == nil && bounds.ranges == nil ? .unavailable : .empty

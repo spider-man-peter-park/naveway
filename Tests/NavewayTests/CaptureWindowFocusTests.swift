@@ -66,6 +66,25 @@ struct CaptureWindowFocusTests {
         #expect(reads == 0 && result == nil)
     }
 
+    @MainActor @Test func cancelledAutomaticCaptureDoesNotReadOrDeliverANewFrame() async throws {
+        let crop = CGRect(x: 40, y: 30, width: 460, height: 320)
+        let source = window(50, owner: 20, rect: crop)
+        let target = try #require(ScrollCaptureTarget(region: crop, ownPID: 800, candidates: [source]))
+        for alreadyCancelled in [true, false] {
+            var reads = 0
+            let work = Task { @MainActor in
+                await target.sampleIfCurrent(frontmostPID: { 20 }, windows: { [source] }) {
+                    reads += 1
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return 1
+                }
+            }
+            if alreadyCancelled { work.cancel() }
+            #expect(await work.value == nil)
+            #expect(reads == (alreadyCancelled ? 0 : 1))
+        }
+    }
+
     @MainActor @Test func sourceChangeDuringAReadDiscardsTheFrameAndReturningCanResume() async throws {
         let crop = CGRect(x: 40, y: 30, width: 460, height: 320)
         let source = window(50, owner: 20, rect: crop)

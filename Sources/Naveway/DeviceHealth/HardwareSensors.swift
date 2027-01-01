@@ -79,13 +79,15 @@ actor HardwareSensors {
     static let shared = HardwareSensors()
 
     func read() -> HardwareReadings {
-        guard SMCOpen() == 0 else { return HardwareReadings() }
+        guard !Task.isCancelled, SMCOpen() == 0 else { return HardwareReadings() }
         defer { _ = SMCClose() }
         var temperatures: [String: Double] = [:], fans: [Int: Double] = [:]
         for key in CPUTemperatureKeys.current {
+            guard !Task.isCancelled else { return HardwareReadings() }
             if let value = readKey(key) { temperatures[key] = value }
         }
         for index in 0...9 {
+            guard !Task.isCancelled else { return HardwareReadings() }
             if let value = readKey("F\(index)Ac") { fans[index] = value }
         }
         return HardwareSensorValue.readings(temperatures: temperatures, fans: fans)

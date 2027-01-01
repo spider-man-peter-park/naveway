@@ -120,6 +120,30 @@ struct QuickTranslationSizingTests {
         #expect(visible.contains(clamped))
     }
 
+    @MainActor @Test func widthPickerKeepsDraggedWidthsAndUsesTheSameValueAsTheNextOpening() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let presets = QuickTranslationSizing.widthPresets
+        #expect(presets == presets.sorted() && Set(presets).count == presets.count)
+        #expect(presets.contains(QuickTranslationSizing.defaultWidth))
+        for width in presets + [633.5] {
+            QuickTranslationSizing.rememberWidth(width, in: defaults)
+            for language in ["en", "zh-Hans"] {
+                let view = TranslationWidthPicker()
+                    .defaultAppStorage(defaults)
+                    .environment(\.locale, Locale(identifier: language))
+                let host = NSHostingView(rootView: view)
+                #expect(host.fittingSize.width > 0 && host.fittingSize.width < 420)
+                let reopened = QuickTranslationSizing.initialSize(in: defaults)
+                #expect(Double(reopened.width) == width)
+            }
+        }
+        for invalid in [Double.nan, .infinity, 0, 344, 32_769] {
+            #expect(QuickTranslationSizing.effectiveWidth(invalid) == QuickTranslationSizing.defaultWidth)
+        }
+    }
+
     @Test func onlyAValidUserWidthPersistsAcrossAutomaticHeightAndPositionChanges() throws {
         let name = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: name))
@@ -137,6 +161,31 @@ struct QuickTranslationSizingTests {
         #expect(QuickTranslationSizing.lastOrigin(for: 500, in: defaults) == frame.origin)
         defaults.set(-1, forKey: QuickTranslationSizing.widthKey)
         #expect(QuickTranslationSizing.initialSize(in: defaults).width == 420)
+    }
+
+    @Test func restoringHeightCannotSwitchToAnotherDisplayOrReviveADetachedOrigin() throws {
+        let domain = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let lower = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let upper = CGRect(x: 0, y: 800, width: 1200, height: 900)
+        let screens = [(frame: lower, visible: lower), (frame: upper, visible: upper.insetBy(dx: 0, dy: 60))]
+        let cursor = CGPoint(x: 50, y: 50)
+        let size = CGSize(width: 420, height: 260)
+        func reopened() -> CGRect? {
+            let origin = QuickTranslationSizing.lastOrigin(for: size.height, displays: [lower, upper], in: defaults)
+            return ScriptPanelLocation.last.frame(size: size, cursor: cursor, screens: screens,
+                                                  menuBarHeight: 24, lastOrigin: origin)
+        }
+        // The Dock now occupies part of the original screen's saved position.
+        QuickTranslationSizing.remember(CGRect(x: 50, y: 805, width: 420, height: 180), in: defaults)
+        #expect(reopened()?.origin == CGPoint(x: 50, y: 860))
+        // A taller old window straddled the shared edge. Keep its origin on the original display.
+        QuickTranslationSizing.remember(CGRect(x: 50, y: 600, width: 420, height: 550), in: defaults)
+        #expect(reopened()?.origin == CGPoint(x: 50, y: 540))
+        // Do not adjust an absent third display's origin back into the upper display.
+        QuickTranslationSizing.remember(CGRect(x: 50, y: 1705, width: 420, height: 180), in: defaults)
+        #expect(reopened()?.origin == CGPoint(x: 390, y: 270))
     }
 
     @MainActor @Test func backupsTransferTheLimitWithoutChangingDeviceGeometryOrOlderProfiles() throws {

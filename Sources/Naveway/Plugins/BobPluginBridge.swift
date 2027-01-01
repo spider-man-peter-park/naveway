@@ -146,18 +146,21 @@ enum BobPluginBridge {
           return base && languages.includes(base) ? base : code;
         }
         const from = kind === "translate" ? translationCode(job.from) : job.from;
-        const to = kind === "translate" ? translationCode(job.to) : job.to;
+        const variant = kind === "translate" && job.systemTargetVariant
+          ? languages.find(code => code.toLowerCase() === job.systemTargetVariant.toLowerCase()) : undefined;
+        const to = kind === "translate" ? (variant || translationCode(job.to)) : job.to;
         const expected = kind === "translate" ? [from,to] : [kind === "tts" ? job.detectFrom : job.from];
         if (kind === "imageTranslate" ? job.to === "auto" || !languages.includes(job.to) : !expected.every(known))
           throw Error("Unsupported input or output language.");
-        if (kind === "translate" && from === to && job.from !== job.to)
+        if (kind === "translate" && from === to && job.from !== (job.systemTargetVariant || job.to))
           throw Error("The selected language pair is not supported.");
         function replyCode(value, requested) {
           if (typeof value !== "string") return undefined;
           return value.toLowerCase() === requested.toLowerCase() ? requested : value;
         }
         function reportedTarget(value) {
-          if (typeof value === "string" && value !== "auto") return replyCode(value, job.to);
+          if (typeof value === "string" && value !== "auto") return replyCode(value, variant ? job.systemTargetVariant : job.to);
+          if (variant) return job.systemTargetVariant;
           return job.to.toLowerCase() !== to.toLowerCase() ? to : undefined;
         }
         const splitLines = text => text.split(/\r\n|\r|\n/);
@@ -169,21 +172,31 @@ enum BobPluginBridge {
           if (typeof value !== "string") return undefined;
           return value.slice(0, 65536).replace(/[\uD800-\uDBFF]$/, "").trim() || undefined;
         }
-        function withoutPartialTag(text, tag) {
-          for (let length = tag.length - 1; length > 0; length--) {
-            if (text.endsWith(tag.slice(0, length))) return text.slice(0, -length);
+        function withoutPartialTag(text) {
+          for (const tag of ["<think>", "</think>"]) {
+            for (let length = tag.length - 1; length > 0; length--) {
+              if (text.endsWith(tag.slice(0, length))) return text.slice(0, -length);
+            }
           }
           return text;
         }
         function splitReasoning(text, streaming) {
-          const thoughts = [];
-          const translation = text.replace(/<think>([\s\S]*?)(<\/think>|$)/g, (_, thought, closingTag) => {
-            if (!closingTag && !streaming) throw Error("The plugin returned an unfinished reasoning block.");
-            thoughts.push(closingTag ? thought : withoutPartialTag(thought, "</think>"));
-            return "";
-          });
-          return {text: streaming ? withoutPartialTag(translation, "<think>") : translation,
-                  reasoning: displayReasoning(thoughts.join("\n"))};
+          // A closing tag inside another block must not expose the remainder
+          // of the outer block in the preview, final text or saved history.
+          const visible = [], thoughts = [];
+          let depth = 0, start = 0;
+          for (const match of text.matchAll(/<\/?think>/g)) {
+            const opening = match[0] === "<think>";
+            if (!opening && !depth) throw Error("The plugin returned an unfinished reasoning block.");
+            (depth ? thoughts : visible).push(text.slice(start, match.index));
+            if (opening && !depth && thoughts.length) thoughts.push("\n");
+            depth += opening ? 1 : -1;
+            start = match.index + match[0].length;
+          }
+          if (depth && !streaming) throw Error("The plugin returned an unfinished reasoning block.");
+          const tail = text.slice(start);
+          (depth ? thoughts : visible).push(streaming ? withoutPartialTag(tail) : tail);
+          return {text: visible.join(""), reasoning: displayReasoning(thoughts.join(""))};
         }
         function translationContent(result, streaming = false) {
           const isModern = Object.prototype.hasOwnProperty.call(result, "content");
@@ -256,7 +269,7 @@ enum BobPluginBridge {
           for (const a of array(value.additions)) if (a) group(a.name, [a.value]);
           return word || groups.length ? {word, groups} : null;
         }
-        function exportOCRLayout(result) {
+        function exportOCRLayout(result, lines) {
           let remainingNodes = 768, remainingCharacters = 256 * 1024;
           function children(input, convert) {
             if (!Array.isArray(input)) return [];
@@ -282,7 +295,7 @@ enum BobPluginBridge {
             if (remainingCharacters < 0) throw Error("The OCR layout contains too much text.");
             return {text: value.text, bounds: bounds(value)};
           }
-          if (result.texts) return {lines: children(result.texts, line)};
+          if (lines) return {lines: children(lines, line)};
           return {regions: children(result.regionInfos, region => ({
             bounds: bounds(region),
             paragraphs: children(region?.paragraphInfos, paragraph => ({
@@ -304,8 +317,12 @@ enum BobPluginBridge {
               reply({...content, dictionary: dictionary || undefined, sourceLanguage: replyCode(result.from, job.from),
                      targetLanguage: reportedTarget(result.to)});
             } else if (kind === "ocr") {
-              if (job.wantsOCRLayout) { reply({ocrLayout: exportOCRLayout(result)}); return; }
-              const blocks = result.texts || (result.regionInfos || []).flatMap(r => (r.paragraphInfos || []).flatMap(p => p.texts || []));
+              // Some plugins initialize texts to [] even when the result is grouped by region.
+              const texts = result.texts;
+              if (texts != null && !Array.isArray(texts)) throw Error("Missing OCR lines.");
+              const lines = texts?.length ? texts : undefined;
+              if (job.wantsOCRLayout) { reply({ocrLayout: exportOCRLayout(result, lines)}); return; }
+              const blocks = lines || (result.regionInfos || []).flatMap(r => (r.paragraphInfos || []).flatMap(p => p.texts || []));
               if (!Array.isArray(blocks) || !blocks.length || !blocks.every(x => x && typeof x.text === "string")) throw Error("Missing OCR lines.");
               reply({text: blocks.map(x => x.text).join("\n")});
             } else if (kind === "imageTranslate") {

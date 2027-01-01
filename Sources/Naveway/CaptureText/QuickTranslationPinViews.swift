@@ -163,13 +163,15 @@ struct QuickTranslationPreview: View {
     let payload: TranslationComparisonPayload
     let serviceID: String?
     let textPointSize: CGFloat
+    var serviceName: Text? = nil
 
-    var body: some View {
+    var body: TranslationResultText {
+        // The adjacent progress indicator owns the status. Labeling the entire
+        // result would also rename its disclosure, Markdown controls and text.
         TranslationResultText(text: payload.text, format: payload.format, dictionary: payload.dictionary,
-                              reasoning: payload.reasoning, reasoningServiceID: serviceID,
+                              reasoning: payload.reasoning, reasoningServiceID: serviceID, reasoningServiceName: serviceName,
                               markdownSource: payload.markdownSource, textPointSize: textPointSize,
                               previewText: TranslationTextPreview(payload.text).text)
-            .accessibilityLabel("Translation in progress")
     }
 }
 
@@ -238,26 +240,29 @@ struct QuickServiceResult<Actions: View>: View {
 
     var body: some View {
         let display = TranslationServiceDisplay(id: run.service.id, data: $savedOptions, current: $current)
+        let name = run.service.choiceLabel(among: choices, locale: locale)
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 QuickResultServiceHeader(service: run.service, choices: choices, display: display,
                                          showsOnDemand: showsOnDemand, cancelled: run.cancelled)
                 if run.running {
-                    ProgressView().controlSize(.small).accessibilityLabel("Translation in progress")
+                    ProgressView().controlSize(.small).accessibilityLabel("Translating with \(name)")
                     Button("Cancel Translation", action: close).controlSize(.small)
+                        .accessibilityLabel("Cancel translation by \(name)")
                 } else {
                     let retryTitle: LocalizedStringKey = run.cancelled ? "Retry Translation" : "Translate Again"
                     Button(retryTitle, systemImage: "arrow.clockwise", action: retry)
                         .labelStyle(.iconOnly).help(retryTitle)
-                        .accessibilityLabel("Retry \(run.service.choiceLabel(among: choices, locale: locale))")
+                        .accessibilityLabel("Retry \(name)")
                     Button("Close", systemImage: "xmark", action: close).labelStyle(.iconOnly).help("Close")
+                        .accessibilityLabel("Close \(name) result")
                 }
             }
             if display.expanded {
                 if let preview = run.activity.preview {
-                    QuickTranslationPreview(payload: preview, serviceID: run.service.id, textPointSize: textPointSize)
+                    QuickTranslationPreview(payload: preview, serviceID: run.service.id, textPointSize: textPointSize, serviceName: name)
                 } else if let output = run.output {
-                    QuickTranslationResult(output: output, textPointSize: textPointSize) { readFullText(output.entry) }
+                    QuickTranslationResult(output: output, textPointSize: textPointSize, serviceName: name) { readFullText(output.entry) }
                     actions(output.entry)
                 } else if let error = run.error {
                     TranslationMessageView(message: error).foregroundStyle(.secondary).textSelection(.enabled)

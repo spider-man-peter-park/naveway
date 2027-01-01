@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import UniformTypeIdentifiers
 
 enum PostCaptureStep: String, CaseIterable, Identifiable, Codable, Sendable {
     case copyPNG, copyJPEG, copyOCR, pin, save
@@ -42,6 +43,12 @@ struct CaptureSaveFolder: Codable, Equatable, Sendable {
             birthSeconds = info.st_birthtimespec.tv_sec
             birthNanoseconds = info.st_birthtimespec.tv_nsec
         }
+
+        func matches(_ current: Self) -> Bool {
+            volumeUUID == current.volumeUUID && inode == current.inode &&
+                DirectoryCreationTime.matches(timespec(tv_sec: birthSeconds, tv_nsec: birthNanoseconds),
+                                              timespec(tv_sec: current.birthSeconds, tv_nsec: current.birthNanoseconds))
+        }
     }
 
     private struct ResolvedDirectory {
@@ -50,8 +57,7 @@ struct CaptureSaveFolder: Codable, Equatable, Sendable {
 
         func verify(_ opened: stat) throws {
             guard opened.st_dev == info.st_dev, opened.st_ino == info.st_ino,
-                  opened.st_birthtimespec.tv_sec == info.st_birthtimespec.tv_sec,
-                  opened.st_birthtimespec.tv_nsec == info.st_birthtimespec.tv_nsec else { throw Failure.unavailable }
+                  DirectoryCreationTime.matches(info.st_birthtimespec, opened.st_birthtimespec) else { throw Failure.unavailable }
         }
     }
 
@@ -82,7 +88,7 @@ struct CaptureSaveFolder: Codable, Equatable, Sendable {
         let url = target.resolvingSymlinksInPath().standardizedFileURL
         let info = try Self.directoryInfo(at: url)
         if let identity {
-            guard PersistentIdentity(url, info: info) == identity else { throw Failure.unavailable }
+            guard let current = PersistentIdentity(url, info: info), identity.matches(current) else { throw Failure.unavailable }
         } else if stale {
             // Older bookmarks carry a file identifier. Use it when macOS resolves a stale bookmark.
             let keys: Set<URLResourceKey> = [.fileResourceIdentifierKey]
@@ -160,23 +166,36 @@ struct CaptureActionOutcome: Equatable {
 final class PostCaptureClipboard {
     private let board: NSPasteboard
     private var revision: Int
+    private var lastWrite: (type: NSPasteboard.PasteboardType, bytes: Data)?
 
     init(board: NSPasteboard = .general) {
         self.board = board
         revision = board.changeCount
     }
 
+    // Only inspect data written by this chain. Its owner can edit an item in place
+    // or add another format without advancing the pasteboard's change count.
+    private var isCurrent: Bool {
+        guard board.changeCount == revision else { return false }
+        guard let lastWrite else { return true }
+        guard let items = board.pasteboardItems, items.count == 1, items[0].types == [lastWrite.type],
+              items[0].data(forType: lastWrite.type) == lastWrite.bytes else { return false }
+        return board.changeCount == revision
+    }
+
     func copyPNG(_ data: Data) throws {
         try Task.checkCancellation()
-        guard board.changeCount == revision else { throw Failure.imageChanged }
+        guard isCurrent else { throw Failure.imageChanged }
         guard CaptureExport.copyPNG(data, to: board) else { throw CaptureExport.Failure.clipboardWrite }
+        lastWrite = (.png, data)
         revision = board.changeCount
     }
 
     func copyJPEG(_ data: Data, options: CaptureJPEGOptions) async throws {
         try Task.checkCancellation()
-        guard board.changeCount == revision else { throw CaptureExport.Failure.clipboardChanged }
-        _ = try await CaptureExport.copyJPEG(options: options, to: board) { data }
+        guard isCurrent else { throw CaptureExport.Failure.clipboardChanged }
+        let encoded = try await CaptureExport.writeJPEG(data, options: options, to: board) { isCurrent }
+        lastWrite = (.init(UTType.jpeg.identifier), encoded)
         revision = board.changeCount
     }
 
@@ -186,8 +205,9 @@ final class PostCaptureClipboard {
         try Task.checkCancellation()
         // Keep the result available for an explicit copy if a newer clipboard entry wins.
         onRecognized(text)
-        guard board.changeCount == revision else { throw Failure.textChanged }
+        guard isCurrent else { throw Failure.textChanged }
         try ScreenTextCopy.write(text, to: board)
+        lastWrite = (.string, Data(text.utf8))
         revision = board.changeCount
     }
 

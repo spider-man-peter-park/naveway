@@ -55,6 +55,24 @@ struct ScrollRegionTargetTests {
         #expect(throws: ScrollRegionTarget.Failure.self) { try preview([first]).target(in: pixels) }
     }
 
+    @MainActor @Test func cancelledManualCaptureDoesNotBeginAReadOrReturnALateFrame() async throws {
+        let source = window(7)
+        let target = try preview([source]).target(in: pixels)
+        for alreadyCancelled in [true, false] {
+            var reads = 0
+            let work = Task { @MainActor in
+                try await target.readIfVisible(windows: { [source] }, owner: { _ in owner }) {
+                    reads += 1
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return 42
+                }
+            }
+            if alreadyCancelled { work.cancel() }
+            await #expect(throws: CancellationError.self) { try await work.value }
+            #expect(reads == (alreadyCancelled ? 0 : 1))
+        }
+    }
+
     @MainActor @Test func coveredManualSelectionNeverReadsAndCanResumeAfterUncovering() async throws {
         let initial = window(7)
         let target = try preview([initial]).target(in: pixels)

@@ -1,6 +1,6 @@
 {
   "identifier": "io.github.naveway.tencent.image.translation",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "name": "Tencent Cloud Image Translation",
   "category": "imageTranslate",
   "author": "Naveway contributors",

@@ -69,13 +69,14 @@ struct HardwareMetricLabel: View {
 
     var body: some View {
         let item = item
-        label(item)
-            .onChange(of: item?.accessibilityLabel ?? model.menuTitle(readout), initial: true) { _, description in
+        let description = item?.accessibilityLabel ?? model.menuTitle(readout)
+        label(item, fallback: description)
+            .onChange(of: description, initial: true) { _, description in
                 describe(description)
             }
     }
 
-    @ViewBuilder private func label(_ item: ReadoutValue?) -> some View {
+    @ViewBuilder private func label(_ item: ReadoutValue?, fallback: String) -> some View {
         if let item {
             let options = model.menuAppearance
             HStack(spacing: options.itemHorizontalPadding) {
@@ -111,10 +112,8 @@ struct HardwareMetricLabel: View {
             .modifier(MetricLabelSurface(options: options))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Text(verbatim: item.accessibilityLabel))
-        } else if model.paused {
-            Text("\(Text(LocalizedStringKey(readout.rawValue))) paused")
         } else {
-            Text(model.menuTitle(readout))
+            Text(verbatim: fallback)
         }
     }
 

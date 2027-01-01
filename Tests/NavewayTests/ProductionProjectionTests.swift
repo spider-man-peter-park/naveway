@@ -216,6 +216,64 @@ struct ProductionProjectionTests {
         #expect(geometry.containsRetentionPoint(CGPoint(x: newOrb.midX, y: newOrb.midY)))
     }
 
+    @Test func leavingAndReenteringRestartsTheFullHoverDelayOnTheMonotonicClock() {
+        let entered = ContinuousClock.now
+        let returned = entered + .milliseconds(600)
+        #expect(!ProductionProjection.shouldRetract(since: entered, now: returned))
+        #expect(ProductionProjection.shouldRetract(since: entered, now: entered + .milliseconds(720)))
+        #expect(!ProductionProjection.shouldRetract(since: returned, now: entered + .milliseconds(720)))
+        #expect(!ProductionProjection.shouldRetract(since: returned, now: returned + .milliseconds(699)))
+        #expect(ProductionProjection.shouldRetract(since: returned, now: returned + .milliseconds(700)))
+    }
+
+    @Test func hoverRetentionNeverExtendsOntoAnAdjacentDisplay() throws {
+        let profile = try #require(FloatingHUDProjectionProfile.loadBundled())
+        let frame = CGRect(x: -512, y: -84, width: 512, height: 260)
+        var retained = 0
+        for edge in FloatingHUDEdge.allCases {
+            for y in [frame.minY, frame.midY, frame.maxY] {
+                let orb = FloatingHUDGeometry.snappedOrb(CGRect(x: frame.minX, y: y, width: 68, height: 68),
+                                                         on: frame, edge: edge)
+                let g = FloatingHUDProjectionGeometry(orb: orb, visibleFrame: frame, profile: profile)
+                #expect(g.containsRetentionPoint(CGPoint(x: orb.midX, y: orb.midY)))
+                #expect(g.containsRetentionPoint(CGPoint(x: frame.midX, y: frame.midY)))
+                for x in stride(from: frame.minX, through: frame.maxX, by: 8) {
+                    for outside in [frame.minY - 0.5, frame.maxY + 0.5] {
+                        if g.containsRetentionPoint(CGPoint(x: x, y: outside)) { retained += 1 }
+                    }
+                }
+            }
+        }
+        #expect(retained == 0)
+    }
+
+    @Test func restoringAcrossAspectRatiosKeepsTheChosenEdgeAndOldPlacementsStillLoad() throws {
+        let original = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let wide = CGRect(x: -3440, y: -300, width: 3440, height: 900)
+        let tall = CGRect(x: 200, y: 350, width: 900, height: 3440)
+        for (origin, screen, edge) in [
+            (CGPoint(x: 24, y: 90), wide, FloatingHUDEdge.left),
+            (CGPoint(x: 1348, y: 90), wide, .right),
+            (CGPoint(x: 160, y: 24), tall, .bottom),
+            (CGPoint(x: 160, y: 808), tall, .top)
+        ] {
+            let orb = CGRect(origin: origin, size: CGSize(width: 68, height: 68))
+            let stored = ProjectionPlacement(display: "fixture", orb: orb, screen: original)
+            let restored = try JSONDecoder().decode(ProjectionPlacement.self, from: JSONEncoder().encode(stored))
+            let moved = restored.frame(on: screen)
+            #expect(screen.contains(moved))
+            #expect(FloatingHUDGeometry.nearestEdge(to: moved, on: screen) == edge)
+        }
+        let legacy = Data(#"{"display":"old","horizontal":0.9,"vertical":0.5}"#.utf8)
+        let decoded = try JSONDecoder().decode(ProjectionPlacement.self, from: legacy)
+        #expect(decoded.frame(on: original) == CGRect(x: 1348, y: 416, width: 68, height: 68))
+        let corner = CGRect(x: 24, y: 24, width: 68, height: 68)
+        let bottom = ProjectionPlacement(display: "fixture", orb: corner, screen: original, edge: .bottom)
+        let taller = CGRect(x: -800, y: 10, width: 2560, height: 3440)
+        #expect(bottom.frame(on: taller).minY == taller.minY + 24)
+        #expect(bottom.frame(on: taller).minX > taller.minX + 24)
+    }
+
     private func isolatedCenters() -> MetricMenuNotifications {
         .init(workspace: NotificationCenter(), session: NotificationCenter(), application: NotificationCenter())
     }

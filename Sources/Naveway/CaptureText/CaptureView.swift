@@ -10,7 +10,11 @@ struct CaptureView: View {
     @ViewState private var captureHistory: [CaptureHistoryEntry] = []
     @ViewState private var historyTask: Task<Void, Never>?
     private var activeCapture: DisplayedCapture? { recalledCapture?.image ?? displayedCapture }
-    private var screenshot: Data? { activeCapture?.data }
+    // While a history item is loading, the preview still contains the previous image.
+    private var previewBusy: Bool { busy || historyTask != nil }
+    private func canAct(on capture: DisplayedCapture) -> Bool {
+        !previewBusy && activeCapture?.id == capture.id
+    }
     @ViewState private var recognized = ""
     @ViewState private var recognitionTask: Task<Void, Never>?
     @ViewState private var busy = false
@@ -349,6 +353,7 @@ struct CaptureView: View {
                         .buttonStyle(.borderedProminent)
                         .disabled(invalidFixedSize)
                     Button("Library…", systemImage: "photo.on.rectangle") { libraryVisible = true }
+                        .disabled(historyTask != nil)
                     historyNavigationButtons
                 }
             }
@@ -365,7 +370,7 @@ struct CaptureView: View {
                         Text("\(pixels.pixelsWide) × \(pixels.pixelsHigh) px").monospacedDigit().fixedSize()
                     }
                 }
-                .disabled(busy)
+                .disabled(previewBusy)
                 .navewaySheet(item: $annotation) { source in
                     CaptureAnnotationView(image: source.image, imageDPI: source.dpi,
                                           onOutput: { keep($0, automatically: true) }) { imageData in
@@ -385,7 +390,7 @@ struct CaptureView: View {
                         Button("End History Recall") { endRecall() }
                     }
                 }
-                .disabled(busy || historyTask != nil)
+                .disabled(previewBusy)
             }
 
             if recalledCapture == nil, let result = displayedCapture, let resume = result.scrollResume {
@@ -417,12 +422,13 @@ struct CaptureView: View {
             WrappingControls {
                 Button("After Capture…", systemImage: "list.number") { editingActions = true }.disabled(busy)
                 if let task = actionTask { Button("Cancel actions") { task.cancel() } }
-                else if let screenshot, !actionPlan.steps.isEmpty {
+                else if let capture = activeCapture, !actionPlan.steps.isEmpty {
                     Button("Run actions") {
+                        guard canAct(on: capture) else { return }
                         busy = true
                         let clipboard = PostCaptureClipboard()
-                        Task { await afterCapture(screenshot, clipboard: clipboard); busy = false }
-                    }.disabled(busy)
+                        Task { await afterCapture(capture.data, clipboard: clipboard); busy = false }
+                    }.disabled(previewBusy)
                 }
                 Button("Pick Screen Color", systemImage: "eyedropper", action: pickColor)
                     .disabled(busy)
@@ -442,7 +448,7 @@ struct CaptureView: View {
             }
             CapturePreviewArea {
                 if let capture = activeCapture, let preview = capture.preview {
-                    CaptureDragPreview(image: preview, png: capture.data, enabled: !busy,
+                    CaptureDragPreview(image: preview, png: capture.data, enabled: !previewBusy,
                                        onFileWritten: { keep($0, for: capture.id, automatically: true) }, onFailure: {
                         if activeCapture?.id == capture.id { message = .text($0) }
                     })
@@ -469,12 +475,12 @@ struct CaptureView: View {
                             ? "Text copied." : "The recognized text could not be written to the clipboard."
                     }
                     OCRSpeechButton(source: .capture, text: recognized)
-                }
+                }.disabled(historyTask != nil)
             }
             CaptureMessageView(message: message)
             if let capture = activeCapture, capture.needsAutomaticSaveFolder, actionPlan.steps.contains(.save) {
                 Button("Choose Folder and Save…", systemImage: "folder") { recoverAutomaticSave(capture) }
-                    .disabled(busy)
+                    .disabled(previewBusy)
             }
         }
     }
@@ -489,7 +495,7 @@ struct CaptureView: View {
     }
 
     private var canNavigateHistory: Bool {
-        !busy && historyTask == nil && !libraryVisible && !editingActions && !editingToolbar
+        !previewBusy && !libraryVisible && !editingActions && !editingToolbar
             && annotation == nil && liveRegion == nil && liveWindow == nil && !showingScrollGuide
     }
 
@@ -1156,7 +1162,7 @@ struct CaptureView: View {
     }
 
     private func recoverAutomaticSave(_ capture: DisplayedCapture) {
-        guard !busy else { return }
+        guard canAct(on: capture) else { return }
         busy = true
         Task {
             defer { busy = false }
@@ -1180,6 +1186,7 @@ struct CaptureView: View {
     }
 
     private func performToolbarAction(_ action: CaptureToolbarAction, capture: DisplayedCapture) {
+        guard canAct(on: capture) else { return }
         let screenshot = capture.data
         switch action {
         case .scrollSelection: prepareScrollSelection(capture)

@@ -219,6 +219,7 @@ struct NavewayApplication: App {
             }
             CommandMenu(preferences.text("Tools")) {
                 Button(preferences.text("Open Translation Input")) { presentQuickTranslation() }
+                Button(preferences.text("Translate Clipboard"), action: translateClipboard)
                 Button(preferences.text("Translate Screenshot…"), action: translateScreenshot)
                     .disabled(capturingScreen)
                 if #available(macOS 15.0, *) {
@@ -275,7 +276,7 @@ struct NavewayApplication: App {
             CaptureAutomationView(session: captureAutomation, capture: { selection in
                 switch selection {
                 case .screenshot(let settings): try await withScreenSelection(.styledRegion(settings)) { $0 }
-                case .ocr: try await withScreenSelection(.system(.region)) { $0 }
+                case .ocr: try await withScreenSelection(.ocrRegion) { $0 }
                 }
             }, openRecorder: openCaptureAutomationRecorder)
                 .environment(\.locale, preferences.locale)
@@ -704,13 +705,12 @@ struct NavewayApplication: App {
     }
 
     private func translateClipboard() {
-        let destination = QuickTranslationAutoCopy.Destination()
-        guard let text = NSPasteboard.general.string(forType: .string),
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard let input = ClipboardTranslationInput(from: .general),
+              !input.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             showTextToolsError("The clipboard does not contain text.")
             return
         }
-        presentQuickTranslation(text: text, copyOnOpen: destination)
+        presentQuickTranslation(text: input.text, copyOnOpen: QuickTranslationAutoCopy.Destination(input: input))
     }
 
     private func showTextTools(translation: String? = nil, destination: SelectionInbox.Destination = .systemTranslation) {
@@ -778,8 +778,9 @@ struct NavewayApplication: App {
 
     private func recognizeScreen(_ mode: ScreenCapture.Mode, service: String, language: TranslationLanguage?) {
         let ocr = QuickOCRWindow.shared
+        let revision = NSPasteboard.general.changeCount
         captureScreenImage(mode, onFailure: ocr.showFailure) { data in
-            ocr.recognize(image: data, service: service, language: language)
+            ocr.recognize(image: data, service: service, language: language, target: .revision(revision))
         }
     }
 
@@ -837,7 +838,7 @@ struct NavewayApplication: App {
                 let selection: ScreenSelection = switch mode {
                 case .region: .regionOrWindow
                 case .window: .window
-                case .screen: .system(.screen)
+                case .screen: .screen
                 }
                 try await withScreenSelection(selection) { data in
                     if let data { try await deliver(data) }
@@ -851,7 +852,7 @@ struct NavewayApplication: App {
     }
 
     private enum ScreenSelection {
-        case styledRegion(CaptureRegionSettings), regionOrWindow, window, system(ScreenCapture.Mode)
+        case styledRegion(CaptureRegionSettings), ocrRegion, regionOrWindow, window, screen
     }
 
     private func withScreenSelection<T>(_ selection: ScreenSelection, preserveTranslation: Bool = false,
@@ -865,7 +866,7 @@ struct NavewayApplication: App {
         OCRShortcutFeedback.shared.dismiss()
         capturingScreen = true
         let hidesApplication: Bool
-        if case .system = selection { hidesApplication = NSApp.isActive }
+        if case .screen = selection { hidesApplication = NSApp.isActive }
         else { hidesApplication = false }
         if hidesApplication { NSApp.hide(nil) }
         defer {
@@ -875,9 +876,10 @@ struct NavewayApplication: App {
         if hidesApplication { try await Task.sleep(for: .milliseconds(200)) }
         let data = switch selection {
         case .styledRegion(let settings): try await ScreenCapture.captureStyledRegion(settings: settings)
+        case .ocrRegion: try await ScreenCapture.captureOCRRegion()
         case .regionOrWindow: try await ScreenCapture.captureRegionOrWindow()
         case .window: try await ScreenCapture.capture(.window)
-        case .system(let mode): try await ScreenCapture.capture(mode)
+        case .screen: try await ScreenCapture.capture(.screen)
         }
         if hidesApplication { NSApp.unhide(nil); NSApp.activate() }
         return try await use(data)

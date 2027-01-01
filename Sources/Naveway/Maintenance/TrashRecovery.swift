@@ -27,8 +27,8 @@ enum TrashRecovery {
 
         var isAtOriginalLocation: Bool {
             guard original.isFileURL, let parent = OpenFolder(original.deletingLastPathComponent()),
-                  parent.folder == originalFolder else { return false }
-            return parent.state(of: original.lastPathComponent)?.identity == state.identity
+                  originalFolder.matches(parent.folder) else { return false }
+            return state.identity.matches(parent.state(of: original.lastPathComponent)?.identity)
         }
 
         fileprivate func restorePath(caseSensitive: Bool) -> String {
@@ -64,7 +64,7 @@ enum TrashRecovery {
         var failures: [Receipt.ID: String] = [:]
     }
 
-    fileprivate struct FileIdentity: Codable, Equatable, Sendable {
+    fileprivate struct FileIdentity: Codable, Sendable {
         let device: dev_t
         let inode: ino_t
         let type: mode_t
@@ -78,9 +78,19 @@ enum TrashRecovery {
             birthSeconds = info.st_birthtimespec.tv_sec
             birthNanoseconds = info.st_birthtimespec.tv_nsec
         }
+
+        func matches(_ current: Self?) -> Bool {
+            guard let current, device == current.device, inode == current.inode, type == current.type else { return false }
+            if type == S_IFDIR {
+                return DirectoryCreationTime.matches(
+                    timespec(tv_sec: birthSeconds, tv_nsec: birthNanoseconds),
+                    timespec(tv_sec: current.birthSeconds, tv_nsec: current.birthNanoseconds))
+            }
+            return birthSeconds == current.birthSeconds && birthNanoseconds == current.birthNanoseconds
+        }
     }
 
-    fileprivate struct FileState: Codable, Equatable, Sendable {
+    fileprivate struct FileState: Codable, Sendable {
         let identity: FileIdentity
         let bytes: off_t
         let modifiedSeconds: Int
@@ -98,11 +108,22 @@ enum TrashRecovery {
                 identity.type == (item.isDirectory ? S_IFDIR : S_IFREG) && bytes == item.bytes &&
                 modifiedSeconds == item.modifiedSeconds && modifiedNanoseconds == item.modifiedNanoseconds
         }
+
+        func matches(_ current: Self?) -> Bool {
+            guard let current else { return false }
+            return identity.matches(current.identity) && bytes == current.bytes &&
+                modifiedSeconds == current.modifiedSeconds && modifiedNanoseconds == current.modifiedNanoseconds
+        }
     }
 
-    fileprivate struct FolderState: Codable, Equatable, Sendable {
+    fileprivate struct FolderState: Codable, Sendable {
         let path: String
         let identity: FileIdentity
+
+        func matches(_ current: Self?) -> Bool {
+            guard let current else { return false }
+            return path == current.path && identity.type == S_IFDIR && identity.matches(current.identity)
+        }
     }
 
     // A file can leave Trash and return under the same name without changing its inode or contents.
@@ -175,7 +196,7 @@ enum TrashRecovery {
                 return errno == ENOENT ? .missing : .unavailable
             }
             let current = FileState(info)
-            guard current.identity == receipt.state.identity else { return .superseded }
+            guard receipt.state.identity.matches(current.identity) else { return .superseded }
             if let expected = receipt.entryStamp {
                 if expected.added {
                     let actual = stamp(name, info: info)
@@ -191,7 +212,7 @@ enum TrashRecovery {
             }
             if let expected = receipt.writeVersion,
                FileWriteVersion(name, relativeTo: descriptor, info: info) != expected { return .unavailable }
-            return current == receipt.state ? .current : .unavailable
+            return receipt.state.matches(current) ? .current : .unavailable
         }
 
         func state(of name: String, matching version: FileWriteVersion? = nil) -> FileState? {
@@ -241,7 +262,7 @@ enum TrashRecovery {
         } else if state.identity.type == S_IFDIR {
             // Some reviews use a specialized inventory rather than ReviewedDirectory.
             descendants = try ReviewedDirectory.descendantFingerprint(at: original)
-            guard parent.state(of: original.lastPathComponent) == state else { throw Failure.reviewedItemChanged }
+            guard state.matches(parent.state(of: original.lastPathComponent)) else { throw Failure.reviewedItemChanged }
         } else {
             descendants = nil
         }
@@ -251,7 +272,7 @@ enum TrashRecovery {
         let name = trashed.lastPathComponent
         var info = stat()
         guard trashed != original, isValidName(name), let trash = OpenFolder(trashed.deletingLastPathComponent()),
-              fstatat(trash.descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0, FileState(info) == state else { return nil }
+              fstatat(trash.descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0, state.matches(FileState(info)) else { return nil }
         // Record the post-move change time on volumes without write generations.
         let version = state.identity.type == S_IFREG ? FileWriteVersion(name, relativeTo: trash.descriptor, info: info) : nil
         var receipt = Receipt(id: UUID(), movedAt: Date(), original: original, trashed: trashed,
@@ -282,7 +303,7 @@ enum TrashRecovery {
     static func restore(_ receipt: Receipt) throws {
         guard receipt.original.isFileURL, isValidName(receipt.original.lastPathComponent),
               let target = OpenFolder(receipt.original.deletingLastPathComponent()),
-              target.folder == receipt.originalFolder else { throw Failure.originalFolderChanged }
+              receipt.originalFolder.matches(target.folder) else { throw Failure.originalFolderChanged }
         let source = try verifiedTrashFolder(receipt)
         // Legacy records have no tree fingerprint. Never establish one from an unreviewed Trash item.
         if let expected = receipt.descendantFingerprint {
@@ -291,7 +312,7 @@ enum TrashRecovery {
                 throw Failure.trashItemChanged
             }
             // A long inspection can outlive either directory. Recheck both names before the exclusive rename.
-            guard OpenFolder(receipt.original.deletingLastPathComponent())?.folder == target.folder else {
+            guard target.folder.matches(OpenFolder(receipt.original.deletingLastPathComponent())?.folder) else {
                 throw Failure.originalFolderChanged
             }
             _ = try verifiedTrashFolder(receipt)
@@ -342,7 +363,7 @@ enum TrashRecovery {
         defer { try? file.close() }
         func verify() throws {
             var info = stat()
-            guard fstat(descriptor, &info) == 0, info.st_nlink == 1, FileState(info) == receipt.state else {
+            guard fstat(descriptor, &info) == 0, info.st_nlink == 1, receipt.state.matches(FileState(info)) else {
                 throw Failure.trashItemChanged
             }
         }
@@ -355,7 +376,7 @@ enum TrashRecovery {
 
     private static func verifiedTrashFolder(_ receipt: Receipt) throws -> OpenFolder {
         guard receipt.trashed.isFileURL, let source = OpenFolder(receipt.trashed.deletingLastPathComponent()),
-              source.folder == receipt.trashFolder, source.status(of: receipt) == .current else {
+              receipt.trashFolder.matches(source.folder), source.status(of: receipt) == .current else {
             throw Failure.trashItemChanged
         }
         return source
@@ -371,7 +392,7 @@ enum TrashRecovery {
         let name = receipt.trashed.lastPathComponent
         guard receipt.trashed.isFileURL, isValidName(name),
               let source = OpenFolder(receipt.trashed.deletingLastPathComponent()),
-              source.folder == receipt.trashFolder else { return receipt }
+              receipt.trashFolder.matches(source.folder) else { return receipt }
         switch source.status(of: receipt) {
         case .missing: return nil
         case .superseded:

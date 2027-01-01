@@ -6,6 +6,47 @@ import UserNotifications
 
 @MainActor
 struct NavewayPermissionTests {
+    @Test func selectedAppGrantMustSurviveScrollPreflightWithoutBeingPromotedToFullAccess() async {
+        var requests = 0
+        let permission = NavewayPermissionState(permission: .accessibility, check: { .limited },
+                                                ask: { requests += 1 })
+        await permission.refreshForDisplay()
+        let region = CGRect(x: 0.1, y: 0.2, width: 0.6, height: 0.6)
+        #expect(LiveScrollInput.automatic.canStart(in: region, accessibility: permission.access))
+        let allowed = LiveScrollInput.automatic.checkAccess(permission) { .limited }
+        #expect(allowed)
+        #expect(permission.access == .limited)
+        await permission.request()
+        #expect(requests == 0)
+    }
+
+    @Test func accessibilityChecksAreScopedToTheTargetAndObserveChanges() {
+        var permitted = Set(["com.apple.TextEdit"])
+        var global = false
+        var enabled = true
+        var queried = 0
+        let auth = AccessibilityAuthorization(trusted: { enabled }, permitsTarget: { id in
+            queried += 1
+            return global || id.map { permitted.contains($0) } == true
+        })
+        #expect(auth.scope == .limited)
+        #expect(auth.permits(bundleID: "com.apple.TextEdit"))
+        #expect(!auth.permits(bundleID: "com.example.NotApproved"))
+        #expect(!auth.permits(bundleID: ""))
+        #expect(!auth.permits(bundleID: nil))
+        permitted.removeAll()
+        #expect(!auth.permits(bundleID: "com.apple.TextEdit"))
+        global = true
+        #expect(auth.scope == .granted)
+        #expect(auth.permits(bundleID: nil))
+        #expect(auth.permits(bundleID: "com.example.NotApproved"))
+        enabled = false
+        let previous = queried
+        #expect(auth.scope == .requestable)
+        #expect(!auth.permits(bundleID: "com.apple.TextEdit"))
+        #expect(queried == previous)
+    }
+
     @Test func microphoneChecksNeverPromptAndKeepRestrictedSeparateFromDenied() async {
         var requests = 0
         var status = AVAuthorizationStatus.notDetermined
@@ -37,7 +78,7 @@ struct NavewayPermissionTests {
         let automatic = LiveScrollInput.automatic
         #expect(!automatic.canStart(in: selection, accessibility: state.access))
         for _ in 0..<5 {
-            let allowed = automatic.checkAccess(state) { granted }
+            let allowed = automatic.checkAccess(state) { granted ? .granted : .requestable }
             #expect(!allowed && state.access == .requestable)
         }
         #expect(!automatic.canStart(in: selection, accessibility: state.access) && requests == 0)
@@ -45,7 +86,7 @@ struct NavewayPermissionTests {
         #expect(automatic.canStart(in: selection, accessibility: state.access) && requests == 1)
         #expect(!automatic.canStart(in: nil, accessibility: state.access))
         granted = false
-        let allowed = automatic.checkAccess(state) { granted }
+        let allowed = automatic.checkAccess(state) { granted ? .granted : .requestable }
         #expect(!allowed && state.access == .requestable && requests == 1)
         #expect(LiveScrollInput.manual.canStart(in: selection, accessibility: state.access))
         #expect(!state.preflightScreenCapture { true })
@@ -59,7 +100,7 @@ struct NavewayPermissionTests {
         for choice in [LiveScrollInput.manual, .keyboard, .automatic.resolved(for: .panorama)] {
             #expect(choice.canStart(in: region, accessibility: .denied))
             #expect(!choice.canStart(in: CGRect(x: 0, y: 0, width: 0.01, height: 1), accessibility: .granted))
-            let allowed = choice.checkAccess(state) { calls += 1; return false }
+            let allowed = choice.checkAccess(state) { calls += 1; return .requestable }
             #expect(allowed)
         }
         #expect(calls == 0 && state.access == nil)
@@ -79,7 +120,7 @@ struct NavewayPermissionTests {
         })
         let update = Task { await state.refresh() }
         for await _ in started { break }
-        let allowed = LiveScrollInput.automatic.checkAccess(state) { false }
+        let allowed = LiveScrollInput.automatic.checkAccess(state) { .requestable }
         reply?.resume(returning: .granted)
         let applied = await update.value
         #expect(!applied && !allowed && state.access == .requestable)
@@ -177,7 +218,14 @@ struct NavewayPermissionTests {
         try await overlapNotificationRefresh(afterPrompt: true, result: .denied)
     }
 
-    private func overlapNotificationRefresh(afterPrompt: Bool, result: NavewayPermission.Access) async throws {
+    @Test func cancellingOneSwitchDoesNotHideExistingAccessFromAnotherSwitch() async throws {
+        for value in [NavewayPermission.Access.granted, .quiet, .denied, .requestable] {
+            try await overlapNotificationRefresh(afterPrompt: false, result: value, cancelInitial: true)
+        }
+    }
+
+    private func overlapNotificationRefresh(afterPrompt: Bool, result: NavewayPermission.Access,
+                                            cancelInitial: Bool = false) async throws {
         var checks = 0, prompts = 0
         var finish: CheckedContinuation<NavewayPermission.Access, Never>?
         let (events, signal) = AsyncStream<Void>.makeStream()
@@ -194,12 +242,13 @@ struct NavewayPermissionTests {
         _ = await updates.next()
         await state.refreshForDisplay()
         await state.refreshForDisplay()
+        if cancelInitial { cpu.cancel() }
         finish?.resume(returning: result)
         let cpuAllowed = try await cpu.value
         let deviceAllowed = try await device.value
         let allowed = result == .granted || result == .quiet
         #expect(state.access == result && !state.requesting)
-        #expect(cpuAllowed == allowed && deviceAllowed == allowed)
+        #expect(cpuAllowed == (allowed && !cancelInitial) && deviceAllowed == allowed)
         #expect(checks == (afterPrompt ? 2 : 1))
         #expect(prompts == (afterPrompt ? 1 : 0))
 

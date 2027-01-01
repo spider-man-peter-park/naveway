@@ -40,9 +40,46 @@ struct LocalInstallerTests {
             try #require(zip.status == 0)
         }
 
+        func makeSignedArchive(version: String) throws {
+            let bundle = root.appendingPathComponent("Naveway.app")
+            let contents = bundle.appendingPathComponent("Contents")
+            let binary = contents.appendingPathComponent("MacOS/Naveway")
+            try FileManager.default.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let metadata = ["CFBundleIdentifier": "io.github.spider-man-peter-park.naveway",
+                            "CFBundleExecutable": "Naveway", "CFBundlePackageType": "APPL", "CFBundleVersion": version]
+            try PropertyListSerialization.data(fromPropertyList: metadata, format: .xml, options: 0)
+                .write(to: contents.appendingPathComponent("Info.plist"))
+            if !FileManager.default.fileExists(atPath: binary.path) {
+                try Data("int main(void) { return 0; }".utf8).write(to: root.appendingPathComponent("fixture.c"))
+                let compile = try run("/usr/bin/xcrun", ["clang", "fixture.c", "-o", binary.path])
+                try #require(compile.status == 0, "\(compile.text)")
+            }
+            let sign = try run("/usr/bin/codesign", ["-f", "-s", "-", bundle.path])
+            try #require(sign.status == 0, "\(sign.text)")
+            let zip = try run("/usr/bin/ditto", ["-c", "-k", "--keepParent", bundle.path, archive.path])
+            try #require(zip.status == 0, "\(zip.text)")
+        }
+
         var installer: URL {
             URL(fileURLWithPath: #filePath).deletingLastPathComponent()
                 .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("scripts/install-app.py")
+        }
+
+        func stageBuild() throws -> URL {
+            let stage = destination.appendingPathComponent("package.abcdef", isDirectory: true)
+            try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true)
+            let candidate = stage.appendingPathComponent("Naveway.verify")
+            try FileManager.default.copyItem(at: root.appendingPathComponent("Naveway.app"), to: candidate)
+            return candidate
+        }
+
+        func finishBuild(_ candidate: URL, mode: String) throws -> (status: Int32, text: String) {
+            let script = """
+                import runpy, sys
+                from pathlib import Path
+                runpy.run_path(sys.argv[1])['finish_build'](Path(sys.argv[2]), sys.argv[3])
+                """
+            return try run("/usr/bin/python3", ["-B", "-c", script, installer.path, candidate.path, mode])
         }
 
         func verify(checksum: String? = nil, flags: [String] = ["--verify-only"], image: Bool = false) throws -> (status: Int32, text: String) {
@@ -51,6 +88,110 @@ struct LocalInstallerTests {
             return try run("/usr/bin/python3", [installer.path, archive.path, checksum ?? hash,
                                                  "--output", destination.path] + flags)
         }
+    }
+
+    @Test func adHocInstallerVerifiesAnIdenticalCopyButRejectsADifferentBuild() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        try fixture.makeSignedArchive(version: "1")
+        let install = try fixture.verify(flags: [])
+        try #require(install.status == 0, "\(install.text)")
+        let match = try fixture.verify(flags: ["--verify-installed"])
+        #expect(match.status == 0, "\(match.text)")
+        let original = try Data(contentsOf: fixture.archive)
+        try FileManager.default.removeItem(at: fixture.archive)
+        try fixture.makeSignedArchive(version: "2")
+        let mismatch = try fixture.verify(flags: [])
+        #expect(mismatch.status == 1 && mismatch.text.contains("incompatible signing requirements"), "\(mismatch.text)")
+        try original.write(to: fixture.archive)
+        let unchanged = try fixture.verify(flags: ["--verify-installed"])
+        #expect(unchanged.status == 0, "\(unchanged.text)")
+    }
+
+    @Test func directBuildProtectsTheInstalledSignatureAndCanCheckWithoutReplacing() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let files = FileManager.default
+        let installed = fixture.destination.appendingPathComponent("Naveway.app")
+        try fixture.makeSignedArchive(version: "1")
+        let candidate = try fixture.stageBuild()
+        for mode in ["verify-update", "update-existing"] {
+            let missing = try fixture.finishBuild(candidate, mode: mode)
+            #expect(missing.status != 0 && missing.text.contains("No installed Naveway app"))
+            #expect(!files.fileExists(atPath: installed.path))
+        }
+        let first = try fixture.finishBuild(candidate, mode: "build")
+        try #require(first.status == 0, "\(first.text)")
+        let original = try files.attributesOfItem(atPath: installed.path)[.systemFileNumber] as? NSNumber
+        try #require(original != nil)
+        let identical = try fixture.stageBuild()
+        let check = try fixture.finishBuild(identical, mode: "verify-update")
+        #expect(check.status == 0 && check.text.contains("No installation"))
+        #expect(try files.attributesOfItem(atPath: installed.path)[.systemFileNumber] as? NSNumber == original)
+        let update = try fixture.finishBuild(identical, mode: "update-existing")
+        #expect(update.status == 0)
+        #expect(try files.attributesOfItem(atPath: installed.path)[.systemFileNumber] as? NSNumber != original)
+        let match = try fixture.verify(flags: ["--verify-installed"])
+        #expect(match.status == 0)
+    }
+
+    @Test func changedAdHocBuildCannotOverwriteAFixedInstallation() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let files = FileManager.default
+        try fixture.makeSignedArchive(version: "1")
+        let install = try fixture.verify(flags: [])
+        try #require(install.status == 0)
+        let installed = fixture.destination.appendingPathComponent("Naveway.app")
+        let original = try files.attributesOfItem(atPath: installed.path)[.systemFileNumber] as? NSNumber
+        let priorZip = try Data(contentsOf: fixture.archive)
+        try files.removeItem(at: fixture.archive)
+        try fixture.makeSignedArchive(version: "2")
+        let changed = try fixture.stageBuild()
+        for mode in ["verify-update", "update-existing", "build"] {
+            let check = try fixture.finishBuild(changed, mode: mode)
+            #expect(check.status != 0 && check.text.contains("incompatible signing requirements"))
+            #expect(check.text.contains("ad hoc"))
+            #expect(try files.attributesOfItem(atPath: installed.path)[.systemFileNumber] as? NSNumber == original)
+        }
+        try priorZip.write(to: fixture.archive)
+        let match = try fixture.verify(flags: ["--verify-installed"])
+        #expect(match.status == 0)
+    }
+
+    @Test func updateCommandsNeverCreateADifferentDestinationOnBadInput() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let builder = fixture.installer.deletingLastPathComponent().appendingPathComponent("build-app.sh")
+        for mode in ["--update-existing", "--verify-update"] {
+            let missing = try fixture.run("/bin/bash", [builder.path, mode, fixture.destination.path])
+            #expect(missing.status == 1 && missing.text.contains("No installed Naveway app"))
+            let mixed = try fixture.run("/bin/bash", [builder.path, mode, "--archive-only", fixture.destination.path])
+            #expect(mixed.status == 64 && mixed.text.contains("Usage:"))
+        }
+        #expect(!FileManager.default.fileExists(atPath: fixture.destination.path))
+    }
+
+    @Test func invalidBuildAndMissingInstallTargetLeaveUnrelatedFilesAlone() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let files = FileManager.default
+        try fixture.makeSignedArchive(version: "1")
+        let install = try fixture.verify(flags: [])
+        try #require(install.status == 0)
+        let stage = try fixture.stageBuild()
+        let invalid = stage.appendingPathComponent("Contents/Resources/Unsealed")
+        try files.createDirectory(at: invalid.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([1]).write(to: invalid)
+        let failed = try fixture.finishBuild(stage, mode: "update-existing")
+        #expect(failed.status != 0)
+        let wrongMode = try fixture.finishBuild(stage, mode: "unknown")
+        #expect(wrongMode.status != 0 && wrongMode.text.contains("Unexpected local build"))
+        let wrongPath = try fixture.finishBuild(fixture.root.appendingPathComponent("Naveway.app"), mode: "build")
+        #expect(wrongPath.status != 0 && wrongPath.text.contains("Unexpected local build"))
+        let match = try fixture.verify(flags: ["--verify-installed"])
+        #expect(match.status == 0)
+        #expect(try Data(contentsOf: invalid) == Data([1]))
     }
 
     @Test func exactVerificationRefusesAMissingInstallationAndIncompatibleFlags() throws {

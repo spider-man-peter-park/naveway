@@ -172,12 +172,14 @@ enum WindowCaptureDiagnostic {
 
         let group: WindowPickerGroup
         let hitPoint: CGPoint?
+        let requiredRegion: CGRect?
         private(set) var selection: WindowPickerSelection?
         private var matches = 0
 
-        init(group: WindowPickerGroup, hitPoint: CGPoint? = nil) {
+        init(group: WindowPickerGroup, hitPoint: CGPoint? = nil, requiredRegion: CGRect? = nil) {
             self.group = group
             self.hitPoint = hitPoint
+            self.requiredRegion = requiredRegion
         }
 
         mutating func observe(_ windows: [CaptureWindowCandidate], owner: (pid_t) -> WindowPickerOwner?) -> State {
@@ -189,6 +191,10 @@ enum WindowCaptureDiagnostic {
             let panels = windows.filter { group.identities.contains($0.identity) }
             guard panels.allSatisfy({ panel in group.selections.contains { $0.window == panel } }) else { return .panelsChanged }
             guard panels.map(\.identity).elementsEqual(group.identities.reversed()) else { return .panelsUnstable }
+            if let requiredRegion,
+               ScrollRegionTarget.visible(in: requiredRegion, windows: windows) != [target.window] {
+                return .panelsCovered
+            }
             if let hitPoint {
                 guard let hit = WindowPickerSelection.hit(at: hitPoint, ignoring: .init(id: kCGNullWindowID, owner: getpid()),
                     in: windows, eligible: [target.window.identity: target.owner], scope: group.scope),
@@ -201,8 +207,8 @@ enum WindowCaptureDiagnostic {
     }
 
     private static func waitForPanels(_ group: WindowPickerGroup, workers: [Worker], hitPoint: CGPoint? = nil,
-                                      report: inout Report) async throws -> PanelCheck? {
-        var check = PanelCheck(group: group, hitPoint: hitPoint)
+                                      requiredRegion: CGRect? = nil, report: inout Report) async throws -> PanelCheck? {
+        var check = PanelCheck(group: group, hitPoint: hitPoint, requiredRegion: requiredRegion)
         report.status = "panelsUnstable"
         for _ in 0..<20 {
             try await Task.sleep(for: .milliseconds(50))
@@ -235,18 +241,30 @@ enum WindowCaptureDiagnostic {
     private static func checkRegionScroll(worker: Worker, pinned: PinnedWindowScrollSource,
                                           member: WindowPickerGroup.Member, report: inout Report) async throws {
         let scale = CGFloat(pinned.pointPixelScale)
-        let start = ScrollRegionPreview.Start(scope: pinned.target.scope)
-        _ = try await worker.frame(.first, source: pinned)
         let edge = ScrollCheckPattern.edge * scale
         let local = CGRect(x: 1, y: edge + 1, width: CGFloat(pinned.width) - 3,
                            height: CGFloat(pinned.height) - 2 * edge - 3)
         let bounds = pinned.controlAvoidance
         let pixels = local.offsetBy(dx: bounds.minX, dy: bounds.minY)
+        let scope = pinned.target.scope
+        let group = WindowPickerGroup(scope: scope, selections: [member])
+        let region = ScrollRegionTarget.global(pixels, on: scope)
+        // Allow a transient overlay to disappear before the preview. The preview and
+        // every subsequent frame must still independently validate the pinned source.
+        guard try await waitForPanels(group, workers: [worker], requiredRegion: region, report: &report) != nil else {
+            throw WindowSetCaptureError.unavailable
+        }
+        let start = ScrollRegionPreview.Start(scope: scope)
+        report.status = "scrollFrameMismatch"
+        _ = try await worker.frame(.first, source: pinned)
+        report.status = "regionScrollUnavailable"
         let target = try start.finish().target(in: pixels)
-        guard target.group.selections == [member], member.window.identity.owner == worker.process.processIdentifier,
-              bounds.contains(pixels), worker.process.isRunning else { throw WindowSetCaptureError.unavailable }
+        guard target.group.selections == [member] else { throw ScrollRegionTarget.Failure.empty }
+        guard member.window.identity.owner == worker.process.processIdentifier,
+              bounds.contains(pixels), worker.process.isRunning else { throw ScrollRegionTarget.Failure.changed }
         let source = try await PinnedScrollRegion(target)
-        guard let first = try await source.image() else { throw WindowSetCaptureError.unavailable }
+        guard let first = try await source.image() else { throw ScrollRegionTarget.Failure.empty }
+        report.status = "regionScrollMismatch"
         let native = try CaptureExport.png(first, dpi: source.dpi)
         guard let origin = CaptureCheckImage(png: native, scale: scale, scroll: .first, scrollPixels: local) else {
             throw ScrollStitch.StitchError.size
@@ -262,9 +280,12 @@ enum WindowCaptureDiagnostic {
         report.regionScroll = detail
         var result = try ScrollComposite(first, direction: .down)
         for pattern in [ScrollCheckPattern.below, .first, .above] {
+            report.status = "scrollFrameMismatch"
             _ = try await worker.frame(pattern, source: pinned)
-            guard let next = try await source.image(),
-                  try result.append(next) == (pattern == .first ? .revisited : .extended) else {
+            report.status = "regionScrollUnavailable"
+            guard let next = try await source.image() else { throw ScrollRegionTarget.Failure.empty }
+            report.status = "regionScrollMismatch"
+            guard try result.append(next) == (pattern == .first ? .revisited : .extended) else {
                 throw ScrollStitch.StitchError.overlap
             }
         }
@@ -330,9 +351,14 @@ enum WindowCaptureDiagnostic {
                     "width": check.width, "height": check.height, "dpiMatches": check.dpiMatches, "wrongPixels": check.mismatches])
                 guard check.passed, stitch.frames == 3 else { return report }
                 if !layout.isClipped {
-                    report.status = "regionScrollMismatch"
                     try await checkRegionScroll(worker: worker, pinned: pinned, member: member, report: &report)
                 }
+            } catch ScrollRegionTarget.Failure.empty {
+                report.status = "panelsCovered"
+                return report
+            } catch ScrollRegionTarget.Failure.changed {
+                report.status = "panelsChanged"
+                return report
             } catch let mismatch as ScrollFrameMismatch {
                 report.failedScrollFrame = ["pattern": String(describing: mismatch.pattern),
                     "wrongPixels": mismatch.check.mismatches, "dpiMatches": mismatch.check.dpiMatches]

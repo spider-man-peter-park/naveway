@@ -57,6 +57,86 @@ struct ImageTranslationExportTests {
         #expect(exported.hex(at: CGPoint(x: 200, y: 2)) == "#0000FF")
     }
 
+    @Test func overlappingOCRBoxesKeepUntranslatedPixelsInPreviewAndExport() throws {
+        let translated = ImageTranslationRegion(id: "a", source: "First",
+            bounds: CGRect(x: 0.125, y: 0.375, width: 0.75, height: 0.25))
+        let missing = ImageTranslationRegion(id: "b", source: "Second",
+            bounds: CGRect(x: 0.125, y: 0.5, width: 0.375, height: 0.125))
+        let image = try source()
+        let original = try MeasurementPixels(image)
+        for regions in [[translated, missing], [missing, translated]] {
+            let result = ImageTranslationResult(regions: regions, responses: [(id: "a", text: "保存副本")])
+            let preview = try ImageTranslationPreview(image: image, result: result)
+            #expect(!preview.hasClippedText && result.hasMissingTranslations)
+            #expect(result.copyText == "保存副本")
+            for raster in [preview.image, try decode(preview.pngData())] {
+                let pixels = try MeasurementPixels(raster)
+                var changed = 0
+                for y in 90..<120 {
+                    for x in 40..<160 where pixels.rgba(x: x, y: y) != original.rgba(x: x, y: y) { changed += 1 }
+                }
+                #expect(changed == 0)
+                #expect(pixels.hex(at: CGPoint(x: 260, y: 140)) == "#000000")
+            }
+        }
+    }
+
+    @Test func reflowsAllTranslatedGlyphsBetweenUntranslatedLabels() throws {
+        let full = ImageTranslationRegion(id: "line", source: "Save a copy",
+            bounds: CGRect(x: 0, y: 0.25, width: 1, height: 0.5))
+        let safe = ImageTranslationRegion(id: "line", source: full.source,
+            bounds: CGRect(x: 0.125, y: 0.25, width: 0.5, height: 0.5))
+        let left = ImageTranslationRegion(id: "left", source: "ID",
+            bounds: CGRect(x: 0, y: 0.25, width: 0.125, height: 0.5))
+        let right = ImageTranslationRegion(id: "right", source: "REF 079",
+            bounds: CGRect(x: 0.625, y: 0.25, width: 0.375, height: 0.5))
+        let image = try source(width: 640, height: 240)
+        let answers = [(id: Optional("line"), text: "保存副本")]
+        let expected = try ImageTranslationPreview(image: image, result: .init(regions: [safe], responses: answers))
+        let reference = try MeasurementPixels(expected.image)
+        for rows in [[left, full, right], [right, full, left]] {
+            let preview = try ImageTranslationPreview(image: image, result: .init(regions: rows, responses: answers))
+            #expect(!preview.hasClippedText)
+            for raster in [preview.image, try decode(preview.pngData())] {
+                let actual = try MeasurementPixels(raster)
+                var mismatch = 0
+                for y in 60..<180 {
+                    for x in 80..<400 where actual.rgba(x: x, y: y) != reference.rgba(x: x, y: y) { mismatch += 1 }
+                }
+                #expect(mismatch == 0)
+            }
+        }
+        let covered = ImageTranslationRegion(id: "all", source: "Untranslated", bounds: full.bounds)
+        let hidden = try ImageTranslationPreview(image: image, result: .init(regions: [full, covered], responses: answers))
+        #expect(hidden.hasClippedText)
+        #expect(hidden.result.copyText == "保存副本")
+    }
+
+    @Test func estimatedLineMasksCoverTallGlyphsWithoutMovingTextOrCoveringMissingRows() throws {
+        // The upper edge of "Save a copy" was 4.6 pixels above the local OCR line on a 720 × 360 image.
+        let box = CGRect(x: 61.4 / 720, y: (360 - 239.6 - 43.75) / 360, width: 289.2 / 720, height: 43.75 / 360)
+        let row = ImageTranslationRegion(id: "a", source: "Save a copy", bounds: box, estimatedLineHeight: true)
+        let adjacent = ImageTranslationRegion(id: "b", source: "Keep", bounds:
+            CGRect(x: 0.125, y: 60.0 / 360, width: 0.25, height: 16.0 / 360))
+        let image = try source(width: 720, height: 360)
+        func render(_ line: ImageTranslationRegion) throws -> MeasurementPixels {
+            let result = ImageTranslationResult(regions: [line, adjacent], responses: [(id: "a", text: "保存副本")])
+            let raster = try ImageTranslationPreview.pngData(image: image, result: result)
+            return try MeasurementPixels(decode(raster))
+        }
+        let local = try render(row)
+        #expect(local.hex(at: CGPoint(x: 78, y: 235)) == "#000000")
+        #expect(local.hex(at: CGPoint(x: 78, y: 232)) == "#FF0000")
+        #expect(local.hex(at: CGPoint(x: 110, y: 285)) == "#FF0000")
+        #expect(local.hex(at: CGPoint(x: 300, y: 285)) == "#000000")
+        let plugin = try render(.init(id: row.id, source: row.source, bounds: box))
+        #expect(plugin.hex(at: CGPoint(x: 78, y: 235)) == "#FF0000")
+        for y in 240...282 {
+            let same = (62...350).allSatisfy { local.rgba(x: $0, y: y) == plugin.rgba(x: $0, y: y) }
+            #expect(same)
+        }
+    }
+
     @Test func constrainedOverlayKeepsAllTextForCopyAndSignalsClipping() throws {
         let fullText = String(repeating: "全文\n", count: 80)
         let result = translation(fullText, in: CGRect(x: 0.2, y: 0.25, width: 0.125, height: 0.05))

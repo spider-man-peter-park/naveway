@@ -39,16 +39,26 @@ def designated_requirement(bundle):
     for line in result.stdout.splitlines():
         if line.startswith(prefix):
             return line[len(prefix):]
+        # codesign marks the implicit requirement of an ad hoc signature with "# ".
+        # Accept only its exact CDHash, never an arbitrary commented expression.
+        implicit = re.fullmatch(r'# designated => (cdhash H"[0-9a-fA-F]{40}")', line)
+        if implicit:
+            return implicit.group(1)
     raise ValueError(f"Cannot read the signing requirement for {bundle}.")
 
 
 def require_signing_continuity(installed, candidate):
     verify_bundle(installed)
-    for original, replacement in [(installed, candidate), (candidate, installed)]:
-        requirement = designated_requirement(original)
+    current = designated_requirement(installed)
+    incoming = designated_requirement(candidate)
+    for requirement, replacement in [(current, candidate), (incoming, installed)]:
         if subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict",
                            "-R", "=" + requirement, replacement]).returncode != 0:
-            raise ValueError("The installer and installed app use incompatible signing requirements.")
+            reason = "The installer and installed app use incompatible signing requirements."
+            if current.startswith('cdhash H"'):
+                reason += (" The installed ad hoc signature is tied to this specific build."
+                           " Keeping its path alone cannot preserve its identity.")
+            raise ValueError(reason)
 
 
 def file_digest(path):
@@ -161,6 +171,41 @@ def replace_bundle(candidate, installed, previous):
     if rename(os.fsencode(candidate), os.fsencode(installed), flags) != 0:
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error), installed)
+
+
+def finish_build(candidate, mode):
+    """Finalize only the private, same-volume staging folder made by build-app.sh."""
+    if (mode not in {"build", "verify-update", "update-existing"} or candidate.name != "Naveway.verify"
+            or not re.fullmatch(r"package\.[a-zA-Z0-9]{6}", candidate.parent.name)
+            or candidate.parent.is_symlink()):
+        raise ValueError("Unexpected local build stage or update mode.")
+    installed = candidate.parent.parent.resolve() / APP_NAME
+    previous = installed.lstat() if os.path.lexists(installed) else None
+    if previous is None and mode != "build":
+        raise ValueError(f"No installed Naveway app at {installed}.")
+    verify_bundle(candidate)
+    if previous is not None:
+        require_signing_continuity(installed, candidate)
+    # Never run a changed build that failed the fixed installation's requirements.
+    subprocess.run([candidate / EXECUTABLE, "--verify-resources"], check=True)
+    if mode == "verify-update":
+        if not os.path.samestat(previous, installed.lstat()):
+            raise ValueError("The installed bundle changed during verification. Run the check again.")
+        print(f"Verified signing compatibility with {installed}. No installation was performed.")
+        return
+
+    # Share the archive installer's lock and atomic swap. The old bundle stays
+    # under the temporary .verify name until the build script removes the stage.
+    descriptor = os.open(installed.parent / ".naveway-install.lock",
+                         os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if previous is not None:
+            require_signing_continuity(installed, candidate)
+        replace_bundle(candidate, installed, previous)
+    finally:
+        os.close(descriptor)
+    print(installed)
 
 
 def install(archive, digest, output):

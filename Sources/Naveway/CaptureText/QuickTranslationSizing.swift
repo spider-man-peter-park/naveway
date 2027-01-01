@@ -8,14 +8,20 @@ enum QuickTranslationSizing {
     static let limits = [40, 50, 60, 70, 80, 90, 100]
     static let defaultLimit = 70
     static let minimum = CGSize(width: 345, height: 144)
+    static let defaultWidth = 420.0
+    static let widthPresets = [Double(minimum.width), defaultWidth, 560, 700, 840]
+    private static let validWidths = Double(minimum.width)...32_768
+
+    static func effectiveWidth(_ value: Double) -> Double {
+        validWidths.contains(value) ? value : defaultWidth
+    }
 
     static func initialSize(in defaults: UserDefaults = .standard) -> CGSize {
-        let width = defaults.double(forKey: widthKey)
-        return CGSize(width: width.isFinite && width >= minimum.width && width <= 32_768 ? width : 420, height: 200)
+        CGSize(width: effectiveWidth(defaults.double(forKey: widthKey)), height: 200)
     }
 
     static func rememberWidth(_ width: CGFloat, in defaults: UserDefaults = .standard) {
-        guard width.isFinite, width >= minimum.width, width <= 32_768 else { return }
+        guard validWidths.contains(Double(width)) else { return }
         defaults.set(Double(width), forKey: widthKey)
     }
 
@@ -30,10 +36,14 @@ enum QuickTranslationSizing {
     static func lastOrigin(for height: CGFloat, displays: [CGRect] = [],
                            in defaults: UserDefaults = .standard) -> CGPoint? {
         guard var origin = QuickToolWindowPlacement.translation.savedOrigin(in: defaults) else { return nil }
+        // Choose the display before adjusting height. Otherwise a stale top
+        // edge can put the origin on a different, vertically stacked display.
+        let display = displays.first { $0.contains(origin) }
+        guard displays.isEmpty || display != nil else { return nil }
         let oldHeight = defaults.double(forKey: lastHeightKey)
         if oldHeight.isFinite, oldHeight > 0, oldHeight <= 32_768 {
-            let lowerEdge = displays.first { $0.contains(origin) }?.minY ?? -.infinity
-            origin.y = max(lowerEdge, origin.y + oldHeight - height)
+            let top = min(display?.maxY ?? .infinity, origin.y + oldHeight)
+            origin.y = max(display?.minY ?? -.infinity, top - height)
         }
         return origin
     }

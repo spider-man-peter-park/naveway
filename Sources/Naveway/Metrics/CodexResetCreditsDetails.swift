@@ -12,10 +12,11 @@ struct ResetCreditDisplay {
 
     init(_ summary: ResetCreditSummary, now: Date, cached: Bool) {
         // Used and expired cards can occupy part of a capped list.
-        let available = (summary.credits ?? []).filter { $0.status.lowercased() == "available" }
+        let cards = summary.credits ?? []
+        let available = cards.filter { $0.status.lowercased() == "available" }
         if summary.credits == nil {
             details = .countOnly
-        } else if available.count > summary.availableCount {
+        } else if available.count > summary.availableCount || Set(cards.map(\.id)).count != cards.count {
             details = .inconsistent
         } else if summary.availableCount == 0 {
             details = .noneAvailable

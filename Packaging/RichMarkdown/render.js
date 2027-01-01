@@ -28,6 +28,8 @@ async function renderDocument(source, remoteImages) {
         if (safeImage(path) || pluginImage(path)) return originalImage(tokens, index, ...args);
         return md.utils.escapeHtml(token.content || "Image");
     };
+    md.renderer.rules.table_open = () => '<div class="table-scroll" tabindex="0"><table>\n';
+    md.renderer.rules.table_close = () => "</table></div>\n";
     function tex(formula, block) {
         return katex.renderToString(formula,{displayMode:block, throwOnError:false, trust:false, strict:"ignore", output:"mathml", maxExpand:500});
     }
@@ -36,7 +38,8 @@ async function renderDocument(source, remoteImages) {
         if (state.src[start] !== "$" || state.src[start+1] === "$" || /\s/.test(state.src[start+1] || " ")) return false;
         let end=start+1;
         while ((end=state.src.indexOf("$",end)) >= 0 && state.src[end-1] === "\\") end++;
-        if (end <= start+1 || /\s/.test(state.src[end-1])) return false;
+        // In a price range like $5–$10, the second dollar starts another amount.
+        if (end <= start+1 || /\s/.test(state.src[end-1]) || /\d/.test(state.src[end+1])) return false;
         const content=state.src.slice(start+1,end);
         if (content.includes("\n")) return false;
         if (!silent) state.push("math_inline", "math", 0).content=content;
@@ -62,8 +65,10 @@ async function renderDocument(source, remoteImages) {
     md.renderer.rules.math_block = (tokens,i) => tex(tokens[i].content,true);
     const main=document.getElementById("document");
     main.innerHTML=md.render(source);
-    mermaid.initialize({startOnLoad:false,securityLevel:"strict",maxTextSize:40000,
-        secure:["securityLevel","startOnLoad","maxTextSize","htmlLabels","flowchart","themeCSS"],htmlLabels:false,
+    // Mermaid's default error SVG is appended to the body, outside the
+    // translated text. Keep the original code block as the only fallback.
+    mermaid.initialize({startOnLoad:false,securityLevel:"strict",maxTextSize:40000,suppressErrorRendering:true,
+        secure:["securityLevel","startOnLoad","maxTextSize","suppressErrorRendering","htmlLabels","flowchart","themeCSS"],htmlLabels:false,
         flowchart:{htmlLabels:false},theme:matchMedia("(prefers-color-scheme: dark)").matches ? "dark":"default"});
     let index=0;
     for (const block of main.querySelectorAll("pre > code.language-mermaid")) {

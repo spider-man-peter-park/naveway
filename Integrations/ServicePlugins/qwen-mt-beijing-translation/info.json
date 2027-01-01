@@ -1,6 +1,6 @@
 {
   "identifier": "io.github.naveway.qwen.mt.beijing.translation",
-  "version": "1.0.1",
+  "version": "1.0.3",
   "name": "Qwen-MT (Beijing)",
   "category": "translate",
   "author": "Naveway contributors",

@@ -1,6 +1,6 @@
 {
   "identifier": "io.github.naveway.azure.openai.translation",
-  "version": "1.0.4",
+  "version": "1.0.6",
   "name": "Azure OpenAI",
   "category": "translate",
   "author": "Naveway contributors",

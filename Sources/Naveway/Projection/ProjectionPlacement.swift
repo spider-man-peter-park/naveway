@@ -4,9 +4,13 @@ struct ProjectionPlacement: Codable, Equatable {
     var display: String
     var horizontal: Double
     var vertical: Double
+    // Older placements only stored the normalized center. It cannot identify
+    // the chosen edge after a change in aspect ratio.
+    let edge: FloatingHUDEdge?
 
-    init(display: String, orb: CGRect, screen: CGRect) {
+    init(display: String, orb: CGRect, screen: CGRect, edge: FloatingHUDEdge? = nil) {
         self.display = display
+        self.edge = edge ?? FloatingHUDGeometry.nearestEdge(to: orb, on: screen)
         horizontal = (orb.midX - screen.minX) / max(1, screen.width)
         vertical = (orb.midY - screen.minY) / max(1, screen.height)
     }
@@ -15,7 +19,7 @@ struct ProjectionPlacement: Codable, Equatable {
         let side = FloatingHUDGeometry.orbSize
         let point = CGRect(x: screen.minX + horizontal * screen.width - side / 2,
                            y: screen.minY + vertical * screen.height - side / 2, width: side, height: side)
-        return FloatingHUDGeometry.snappedOrb(point, on: screen)
+        return FloatingHUDGeometry.snappedOrb(point, on: screen, edge: edge)
     }
 
     static func identifier(_ screen: NSScreen) -> String {

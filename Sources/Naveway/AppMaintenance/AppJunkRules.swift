@@ -62,8 +62,7 @@ enum AppJunkRules {
             guard (result.groups[group]?.count ?? 0) < limit else { result.truncated = true; return }
             do {
                 guard let item = try InventoryItem(checking: url, directory: false, requiresSingleLink: true) else { return }
-                let modified = Double(item.modifiedSeconds) + Double(item.modifiedNanoseconds) / 1e9
-                guard modified < now.timeIntervalSince1970 - ageDays * 86400 else { return }
+                guard item.modifiedTime < now.timeIntervalSince1970 - ageDays * 86400 else { return }
                 if group == .codeExtensions {
                     guard try matchesVSIX(item) else { return }
                     try item.verify(in: root, directory: false, unchanged: true, requiresSingleLink: true)

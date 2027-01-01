@@ -9,7 +9,7 @@ struct CPUThreshold {
     static func resetBelow(limit: Int) -> Int { limit - 3 }
 
     mutating func update(_ value: Double?, limit: Int) -> Bool {
-        guard let value, value.isFinite else { return false }
+        guard let value, value.isFinite, (0...100).contains(value) else { return false }
         if value >= Double(limit) {
             guard !exceeded else { return false }
             exceeded = true
@@ -286,6 +286,10 @@ final class MonitorModel: NSObject, NSWindowDelegate {
     }
 
     func menuTitle(_ readout: MonitorReadout) -> String {
+        if paused {
+            let preferences = NavewayPreferences.shared
+            return String(format: preferences.text("%@ paused"), locale: preferences.locale, preferences.text(readout.rawValue))
+        }
         switch readout {
         case .cpu: return "CPU " + SystemMetricsFormatter.percent(menuSnapshot?.cpuUsagePercent)
         case .gpu: return "GPU " + SystemMetricsFormatter.percent(menuSnapshot?.gpuUsagePercent)
@@ -308,6 +312,7 @@ final class MonitorModel: NSObject, NSWindowDelegate {
     }
     var cpuLimit: Int {
         didSet {
+            guard cpuLimit != oldValue else { return }
             defaults.set(cpuLimit, forKey: "monitor.cpuLimit")
             clearAlert()
         }
@@ -538,6 +543,8 @@ final class MonitorModel: NSObject, NSWindowDelegate {
     }
 
     func accept(_ next: SystemMetricsSnapshot, screenLocked: Bool) {
+        guard demand.enabled, !demand.paused, !demand.sleeping,
+              next.sampledAt.timeIntervalSinceReferenceDate.isFinite else { return }
         snapshot = next
         // Avoid redrawing status items behind the lock screen. History and alerts
         // still consume every sample, and the next unlocked sample restores the labels.
@@ -547,7 +554,10 @@ final class MonitorModel: NSObject, NSWindowDelegate {
             menuSnapshot = nil
         }
         var updated = history
-        if let previous = updated.last, previous.date > next.sampledAt { updated = [] }
+        if let previous = updated.last {
+            if previous.date > next.sampledAt { updated = [] }
+            else if previous.date == next.sampledAt { updated.removeLast() }
+        }
         updated.removeAll { next.sampledAt.timeIntervalSince($0.date) > MonitorHistorySeries.duration }
         updated.append(Point(date: next.sampledAt, cpu: next.cpuUsagePercent,
                              gpu: next.gpuUsagePercent, memory: next.memoryUsagePercent))

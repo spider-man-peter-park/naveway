@@ -58,11 +58,12 @@ enum LiveScrollInput: String, CaseIterable, Identifiable {
         if let selection {
             guard selection.normalized(region) != nil else { return false }
         } else if !(region.width >= 0.025 && region.height >= 0.025) { return false }
-        return self != .automatic || accessibility == .granted
+        return self != .automatic || accessibility == .granted || accessibility == .limited
     }
 
-    @MainActor func checkAccess(_ state: NavewayPermissionState, isTrusted: () -> Bool = AXIsProcessTrusted) -> Bool {
-        self != .automatic || state.preflightAccessibility(isTrusted)
+    @MainActor func checkAccess(_ state: NavewayPermissionState,
+                                scope: () -> NavewayPermission.Access = { AccessibilityAuthorization.system.scope }) -> Bool {
+        self != .automatic || state.preflightAccessibility(scope())
     }
 }
 
@@ -432,7 +433,7 @@ enum LiveScrollCapture {
                 let candidate = underPointer == selectedWindow ? underPointer : nil
                 let decision = current.step(at: start.duration(to: clock.now), pointer: pointer,
                     candidate: candidate, foregroundPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
-                    permitted: NavewayPermission.hasAccessibilityAccess(),
+                    permitted: NavewayPermission.hasAccessibilityAccess(for: selectedWindow?.pid),
                     displayUnchanged: displayUnchanged(display, bounds: originalDisplayBounds))
                 plan = current
                 switch decision {
@@ -442,7 +443,7 @@ enum LiveScrollCapture {
                         controls.pauseAutomatic("Automatic scrolling paused. The scroll event could not be sent.")
                         continue
                     }
-                    guard NavewayPermission.hasAccessibilityAccess() else {
+                    guard NavewayPermission.hasAccessibilityAccess(for: target.pid) else {
                         controls.pauseAutomatic("Accessibility access changed. Scroll manually or Finish.")
                         continue
                     }
@@ -575,6 +576,9 @@ enum LiveScrollCapture {
         guard let target = ScrollCaptureTarget(region: region, ownPID: ProcessInfo.processInfo.processIdentifier,
                                                 candidates: target.group.selections.map(\.window)) else {
             throw input == .automatic ? AutomaticScrollError.automaticArea : AutomaticScrollError.keyboardArea
+        }
+        if input == .automatic, !NavewayPermission.hasAccessibilityAccess(for: target.automaticTarget.pid) {
+            throw AutomaticScrollError.permission
         }
         return target
     }

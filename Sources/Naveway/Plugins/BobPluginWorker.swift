@@ -13,6 +13,7 @@ struct BobJob: Codable {
     var to = "en"
     var detectFrom = "en"
     var automaticallySelectedTarget: Bool?
+    var systemTargetVariant: String?
     var image: Data?
     var pixelWidth: Int?
     var pixelHeight: Int?
@@ -22,7 +23,7 @@ struct BobJob: Codable {
 
     enum CodingKeys: String, CodingKey {
         case service, inspect, validate, text, from, to, detectFrom, image, pixelWidth, pixelHeight, wantsOCRLayout, sessionOptions
-        case automaticallySelectedTarget
+        case automaticallySelectedTarget, systemTargetVariant
     }
 }
 
@@ -168,9 +169,11 @@ enum BobPluginRunner {
 
     static func invoke(_ job: BobJob, timeout: TimeInterval? = nil, executable: URL? = Bundle.main.executableURL,
                        onProgress: TranslationComparisonService.Progress? = nil) async throws -> BobReply {
+        try Task.checkCancellation()
         guard job.inspect || job.validate == true || job.service.enabled else { throw BobPluginFailure("Enable this plugin before running it.") }
         guard let executable else { throw BobPluginFailure("Cannot find the Naveway plugin worker.") }
         let work = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             defer { try? FileManager.default.removeItem(at: folder) }

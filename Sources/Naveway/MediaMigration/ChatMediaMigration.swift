@@ -28,13 +28,13 @@ enum ChatMediaFolderAge: String, CaseIterable, Identifiable {
 
     func includes(_ created: Date?, asOf date: Date) -> Bool {
         guard self != .all else { return true }
-        guard let created else { return false }
+        guard let created, created <= date else { return false }
         let isOlder = date.timeIntervalSince(created) > 90 * 86_400
         return self == .old ? isOlder : !isOlder
     }
 }
 
-struct MigrationMediaFile: Identifiable, Sendable {
+struct MigrationMediaFile: Identifiable, Equatable, Sendable {
     let components: [String]
     let stamp: MediaFileStamp
     let folderCreated: Date?
@@ -58,6 +58,10 @@ struct MediaMigrationPlan: Sendable {
         })
     }
 
+    func selectedFiles(_ selection: Set<String>, excluding removed: Set<String>) -> [MigrationMediaFile] {
+        files.filter { selection.contains($0.id) && !removed.contains($0.id) }
+    }
+
     func filtered(by age: ChatMediaFolderAge) -> Self {
         guard age != .all else { return self }
         var visible = self
@@ -72,16 +76,43 @@ struct MediaDirectoryID: Hashable, Sendable {
     init(_ info: stat) { device = info.st_dev; inode = info.st_ino }
 }
 
-struct MediaCopyReceipt: Sendable {
+struct MediaCopyReceipt: Equatable, Sendable {
     let destinationStamp: MediaFileStamp
     let content: FileContentDigest
     var sha256: SHA256.Digest { content.sha256 }
+}
+
+// The sheet's identity, file list and verification records must travel together.
+// A new preview, selection or copy requires a new confirmation.
+struct MediaOriginalsReview: Identifiable, Sendable {
+    let id = UUID()
+    let plan: MediaMigrationPlan
+    let files: [MigrationMediaFile]
+    private let receipts: [String: MediaCopyReceipt]
+
+    init?(plan: MediaMigrationPlan, selection: Set<String>, receipts: [String: MediaCopyReceipt], removed: Set<String>) {
+        let files = plan.selectedFiles(selection, excluding: removed).filter { receipts[$0.id] != nil }
+        guard !files.isEmpty else { return nil }
+        self.plan = plan
+        self.files = files
+        self.receipts = receipts
+    }
+
+    func matches(_ current: MediaMigrationPlan?, selection: Set<String>,
+                 receipts currentReceipts: [String: MediaCopyReceipt], removed: Set<String>) -> Bool {
+        guard let current, current.scannedAt == plan.scannedAt,
+              current.sourceIdentity == plan.sourceIdentity, current.destinationIdentity == plan.destinationIdentity,
+              let next = Self(plan: current, selection: selection, receipts: currentReceipts, removed: removed)
+        else { return false }
+        return files == next.files && files.allSatisfy { receipts[$0.id] == currentReceipts[$0.id] }
+    }
 }
 
 struct MediaMigrationError: LocalizedError {
     let message: String
     init(_ message: String) { self.message = message }
     var errorDescription: String? { message }
+    static let spelling = Self("The file or folder name differs in spelling or case. Check both paths before copying again.")
 }
 
 private func systemError(_ path: String, _ code: Int32 = errno) -> NSError {
@@ -115,7 +146,7 @@ private func requireName(_ expected: String, of handle: FileHandle) throws {
     let result = buffer.withUnsafeMutableBufferPointer { fcntl(handle.fileDescriptor, F_GETPATH, $0.baseAddress!) }
     guard result == 0 else { throw systemError(expected) }
     guard let path = String(validatingCString: buffer), let name = path.split(separator: "/").last, name == expected else {
-        throw MediaMigrationError("The file or folder name differs in spelling or case. Check both paths before copying again.")
+        throw MediaMigrationError.spelling
     }
 }
 
@@ -175,25 +206,69 @@ private struct MediaDirectory {
         if independent && info.st_nlink != 1 {
             throw MediaMigrationError("Choose an independent copy, not a link.")
         }
-        if info.st_nlink == 1 { try requireName(name, of: file) }
+        if info.st_nlink > 1 {
+            try requireLinkedName(name, inode: info.st_ino)
+        } else {
+            try requireName(name, of: file)
+        }
         if let unchangedSince, MediaChangeTime(info) != unchangedSince {
             throw MediaMigrationError("Content changed. The original is still in place.")
         }
         return file
     }
+
+    // F_GETPATH can report a different hard link. Match this directory entry
+    // against both the selected spelling and the inode that was just opened.
+    private func requireLinkedName(_ name: String, inode: ino_t) throws {
+        let fd = openat(handle.fileDescriptor, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { throw systemError(name) }
+        guard let stream = fdopendir(fd) else {
+            let failure = systemError(name)
+            close(fd)
+            throw failure
+        }
+        defer { closedir(stream) }
+        while let entry = readdir(stream) {
+            try Task.checkCancellation()
+            guard entry.pointee.d_ino == inode else { continue }
+            let size = Int(entry.pointee.d_namlen) + 1
+            let spelling = withUnsafePointer(to: &entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: size) { String(validatingCString: $0) }
+            }
+            if spelling == name { return }
+        }
+        throw MediaMigrationError.spelling
+    }
 }
 
 enum ChatMediaMigration {
+    static func folderPath(_ url: URL) throws -> URL {
+        // Validate the original spelling before standardization can erase a "..".
+        // Expand only the built-in macOS root aliases. Directory traversal still
+        // rejects symbolic links component-by-component using O_NOFOLLOW.
+        let components = url.pathComponents
+        guard url.isFileURL, url.host == nil || url.host == "" || url.host == "localhost",
+              components.first == "/", components.dropFirst().allSatisfy(safeName) else {
+            throw MediaMigrationError("Choose an absolute directory without relative components.")
+        }
+        return InventoryItem.physicalSystemPath(url)
+    }
+
     static func readableDirectory(_ url: URL) throws -> MediaDirectoryID? {
         do {
-            return try MediaDirectory.open(url).id
+            let directory = try MediaDirectory.open(url)
+            guard faccessat(directory.handle.fileDescriptor, ".", R_OK | X_OK, 0) == 0 else {
+                throw systemError(url.path)
+            }
+            return directory.id
         } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == ENOENT {
             return nil
         }
     }
 
     static func preview(source: URL, destination: URL, includeChatData: Bool = false, choice: ChatMediaChoice? = nil) throws -> MediaMigrationPlan {
-        if let choice, choice.account.standardizedFileURL.path != source.standardizedFileURL.path {
+        let source = try folderPath(source), destination = try folderPath(destination)
+        if let choice, try folderPath(choice.account).path != source.path {
             throw MediaMigrationError("This category belongs to a different account.")
         }
         let roots = try directoryPair(source: source, destination: destination)

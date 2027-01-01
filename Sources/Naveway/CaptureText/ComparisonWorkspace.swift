@@ -163,7 +163,7 @@ struct ComparisonWorkspace: View {
                 appleResult.complete(request.id, with: .success(payload))
             } catch { appleResult.complete(request.id, with: .failure(error)) }
         }
-        .onChange(of: text) { invalidate() }
+        .onChange(of: VerbatimTranslationText(wrappedValue: text)) { invalidate() }
         .onChange(of: direction) { invalidate() }
         .onChange(of: selected) { invalidate() }
         .onDisappear { cancel() }
@@ -390,10 +390,11 @@ struct ComparisonWorkspace: View {
 
     @ViewBuilder
     private func resultRow(_ result: TranslationComparisonResult) -> some View {
+        let name = result.service.choiceLabel(among: serviceList, locale: locale)
         switch result.outcome {
         case .streaming(let payload):
             TranslationResultText(text: payload.text, format: payload.format, dictionary: payload.dictionary,
-                                  reasoning: payload.reasoning, reasoningServiceID: result.id,
+                                  reasoning: payload.reasoning, reasoningServiceID: result.id, reasoningServiceName: name,
                                   markdownSource: payload.markdownSource)
         case .translated(let payload):
             if let code = payload.detectedSourceLanguage, result.request.sourceLanguage == nil {
@@ -403,7 +404,7 @@ struct ComparisonWorkspace: View {
                 Text("Returned target: \(languageName(code))").font(.caption).foregroundStyle(.secondary)
             }
             TranslationResultText(text: payload.text, format: payload.format, dictionary: payload.dictionary,
-                                  reasoning: payload.reasoning, reasoningServiceID: result.id,
+                                  reasoning: payload.reasoning, reasoningServiceID: result.id, reasoningServiceName: name,
                                   markdownSource: payload.markdownSource)
             WrappingControls {
                 Button("Copy Result") { copyToClipboard(payload.text) }
@@ -454,7 +455,7 @@ struct ComparisonWorkspace: View {
 
     private func isCurrent(_ request: TranslationComparisonRequest) -> Bool {
         let current = direction
-        return text == request.text && current.source?.rawValue == request.sourceLanguage &&
+        return text.utf8.elementsEqual(request.text.utf8) && current.source?.rawValue == request.sourceLanguage &&
             current.target.rawValue == request.targetLanguage && current.automaticallySelectedTarget == request.automaticallySelectedTarget
     }
 

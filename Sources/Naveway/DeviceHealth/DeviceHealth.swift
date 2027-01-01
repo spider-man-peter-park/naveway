@@ -8,15 +8,34 @@ struct CaptureDeviceActivity: Identifiable, Equatable, Sendable {
     var name: String
     var kind: String
     var busyInAnotherApp: Bool
+
+    static func observed(uid: String, name: String, media: AVMediaType, reportedBusy: Bool,
+                         activeInputs: Set<String>) -> Self {
+        let kind = media == .audio ? "Microphone" : "Camera"
+        // A shared input stream can be running while AVFoundation still reports an idle device.
+        let sharedInput = media == .audio && activeInputs.contains(uid)
+        return Self(id: kind + "." + uid, name: name, kind: kind, busyInAnotherApp: reportedBusy || sharedInput)
+    }
 }
 
 struct ActivityTransitions {
-    private var previous: [String: Bool] = [:]
+    private(set) var devices: [CaptureDeviceActivity] = []
 
-    mutating func accept(_ devices: [CaptureDeviceActivity]) -> [CaptureDeviceActivity] {
-        let began = devices.filter { previous[$0.id] == false && $0.busyInAnotherApp }
-        previous = devices.reduce(into: [:]) { $0[$1.id] = $1.busyInAnotherApp }
-        return began
+    mutating func accept(_ observations: [CaptureDeviceActivity]) -> [CaptureDeviceActivity] {
+        let previous = Dictionary(uniqueKeysWithValues: devices.map { ($0.id, $0.busyInAnotherApp) })
+        // Prefer the active reading if discovery includes multiple rows for
+        // the same input. Preserve the UI order and keep camera and audio separate.
+        var indices: [String: Int] = [:]
+        devices.removeAll(keepingCapacity: true)
+        for observation in observations {
+            if let index = indices[observation.id] {
+                if observation.busyInAnotherApp { devices[index].busyInAnotherApp = true }
+            } else {
+                indices[observation.id] = devices.count
+                devices.append(observation)
+            }
+        }
+        return devices.filter { previous[$0.id] == false && $0.busyInAnotherApp }
     }
 }
 
@@ -38,15 +57,16 @@ struct PowerReading: Identifiable {
 enum DeviceHealthReader {
     // Discovery inspects device metadata. No capture session or audio engine is opened.
     static func devices() -> [CaptureDeviceActivity] {
-        let groups: [(AVMediaType, [AVCaptureDevice.DeviceType], String)] = [
-            (.video, [.builtInWideAngleCamera, .external, .continuityCamera], "Camera"),
-            (.audio, [.microphone, .external], "Microphone")
+        let groups: [(AVMediaType, [AVCaptureDevice.DeviceType])] = [
+            (.video, [.builtInWideAngleCamera, .external, .continuityCamera]),
+            (.audio, [.microphone, .external])
         ]
-        return groups.flatMap { media, types, kind in
+        let activeInputs = ActiveMicrophoneInputs.current()
+        return groups.flatMap { media, types in
             let session = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: media, position: .unspecified)
             return session.devices.map { device in
-                CaptureDeviceActivity(id: kind + "." + device.uniqueID, name: device.localizedName,
-                                      kind: kind, busyInAnotherApp: device.isInUseByAnotherApplication)
+                CaptureDeviceActivity.observed(uid: device.uniqueID, name: device.localizedName, media: media,
+                                               reportedBusy: device.isInUseByAnotherApplication, activeInputs: activeInputs)
             }
         }.sorted { ($0.kind, $0.name, $0.id) < ($1.kind, $1.name, $1.id) }
     }

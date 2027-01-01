@@ -200,6 +200,11 @@
 "Cancel Recognition" = "Cancel Recognition";
 "Cancel Starting" = "Cancel Starting";
 "Cancel Translation" = "Cancel Translation";
+"Cancel All Translations" = "Cancel All Translations";
+"Cancel translation by %@" = "Cancel translation by %@";
+"Close %@ result" = "Close %@ result";
+"Translating with %@" = "Translating with %@";
+"Model Reasoning for %@" = "Model Reasoning for %@";
 "Cancel actions" = "Cancel actions";
 "Capture Appearance" = "Capture Appearance";
 "Capture Next Scroll Frame" = "Capture Next Scroll Frame";
@@ -510,6 +515,7 @@
 "Above" = "Above";
 "AC Power" = "AC Power";
 "Access is limited to the photos you shared with Naveway." = "Access is limited to the photos you shared with Naveway.";
+"Naveway can only control selected apps. Check the app you want to use in System Settings → Accessibility." = "Naveway can only control selected apps. Check the app you want to use in System Settings → Accessibility.";
 "Accessibility access changed. Scroll manually or Finish." = "Accessibility access changed. Scroll manually or Finish.";
 "Account allowance" = "Account allowance";
 "Account checked" = "Account checked";
@@ -722,6 +728,7 @@
 "Comparing file contents…" = "Comparing file contents…";
 "Comparing photos…" = "Comparing photos…";
 "Compatible settings and existing host grants carry forward. Changed private options need new values." = "Compatible settings and existing host grants carry forward. Changed private options need new values.";
+"Review model settings before updating." = "Review model settings before updating.";
 "Completed" = "Completed";
 "Completed: %@." = "Completed: %@.";
 "Concave" = "Concave";
@@ -1596,6 +1603,7 @@
 "Tencent Cloud does not support the selected image or language." = "Tencent Cloud does not support the selected image or language.";
 "Check Tencent Cloud image translation activation and available quota." = "Check Tencent Cloud image translation activation and available quota.";
 "Tencent Cloud could not translate the image." = "Tencent Cloud could not translate the image.";
+"Tencent Cloud ImageTranslate is unavailable for this request. Check legacy service access." = "Tencent Cloud ImageTranslate is unavailable for this request. Check legacy service access.";
 "Select a target language supported by Tencent Cloud Image Translation." = "Select a target language supported by Tencent Cloud Image Translation.";
 "Choose a readable image within the Tencent Cloud upload limit." = "Choose a readable image within the Tencent Cloud upload limit.";
 "Choose a Tencent Cloud image translation mode." = "Choose a Tencent Cloud image translation mode.";
@@ -2258,8 +2266,11 @@
 "Start Collapsed" = "Start Collapsed";
 "Quick Windows" = "Quick Windows";
 "Quick Translation Position" = "Quick Translation Position";
+"Translation Window Width" = "Translation Window Width";
+"%lld pt (Default)" = "%lld pt (Default)";
+"Custom · %@ pt" = "Custom · %@ pt";
 "Maximum Translation Window Height" = "Maximum Translation Window Height";
-"Drag the edges of the translation window to adjust its width. The height limit is a percentage of the available screen height." = "Drag the edges of the translation window to adjust its width. The height limit is a percentage of the available screen height.";
+"The width applies the next time you open Quick Translation. You can also drag either side of the window. The height limit uses the available screen height." = "The width applies the next time you open Quick Translation. You can also drag either side of the window. The height limit uses the available screen height.";
 "Quick OCR Position" = "Quick OCR Position";
 "Translation Input Box" = "Translation Input Box";
 "Remember Input Box State" = "Remember Input Box State";
@@ -2520,6 +2531,7 @@
 "JavaScriptCore is unavailable." = "JavaScriptCore is unavailable.";
 "Microsoft returned no translation." = "Microsoft returned no translation.";
 "Missing HTTPS response." = "Missing HTTPS response.";
+"The service returned an invalid UTF-8 event stream." = "The service returned an invalid UTF-8 event stream.";
 "Missing OCR lines." = "Missing OCR lines.";
 "Missing audio." = "Missing audio.";
 "Missing plugin result." = "Missing plugin result.";
@@ -2678,6 +2690,7 @@
 "In Finder, open Get Info and check Sharing & Permissions for the affected folder. Review Naveway’s access in Privacy & Security, then rescan." = "In Finder, open Get Info and check Sharing & Permissions for the affected folder. Review Naveway’s access in Privacy & Security, then rescan.";
 "Open Privacy & Security Settings" = "Open Privacy & Security Settings";
 "One item was excluded because Naveway could not read it." = "One item was excluded because Naveway could not read it.";
+"Unsaved Draft" = "Unsaved Draft";
 "Unsaved Drafts" = "Unsaved Drafts";
 "Previous Draft" = "Previous Draft";
 "Next Draft" = "Next Draft";

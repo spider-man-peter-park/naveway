@@ -1,8 +1,61 @@
+import Darwin
 import Foundation
 import Testing
 @testable import Naveway
 
 struct RecordingHandoffTests {
+    @Test func metadataUpdatesDoNotInvalidateUnchangedDraftsOrExportedRecordings() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = RecordingDrafts(root: root.appending(path: "Drafts", directoryHint: .isDirectory))
+        for format in VideoRecordingFormat.allCases {
+            let draft = try store.create(format: format)
+            try Data("recording".utf8).write(to: draft)
+            let entry = try #require(store.entries().first)
+            let info = try #require(try InventoryItem.attributes(at: draft))
+            // On filesystems without write generations, retain conservative change-time checks.
+            guard case .generation = FileWriteVersion(draft.path, info: info) else { return }
+            try #require(setxattr(draft.path, "io.naveway.fixture", "a", 1, 0, XATTR_CREATE) == 0)
+            try #require(entry.isCurrent)
+            let output = root.appending(path: "Output." + format.rawValue)
+            let saved = try store.export(entry, to: store.destinationForSave(output))
+            #expect(saved.outcome == .saved && store.entries().isEmpty)
+            try #require(setxattr(output.path, "io.naveway.metadata", "b", 1, 0, XATTR_CREATE) == 0)
+            #expect(saved.file.isCurrent)
+            let handle = try FileHandle(forReadingFrom: output)
+            defer { try? handle.close() }
+            #expect(RecordingHandoffFile(url: output, descriptor: handle.fileDescriptor) == saved.file)
+            #expect(try Data(contentsOf: output) == Data("recording".utf8))
+        }
+    }
+
+    @Test func recordingEvidenceStillRejectsRestoredTimestampWritesAndChangedAccess() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let files = FileManager.default
+        try files.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        let url = root.appending(path: "Recording.mov")
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        try Data([1, 2, 3]).write(to: url)
+        try files.setAttributes([.modificationDate: date, .posixPermissions: 0o600], ofItemAtPath: url.path)
+        let first = try #require(RecordingHandoffFile(url: url))
+        let writer = try FileHandle(forWritingTo: url)
+        try writer.write(contentsOf: Data([3, 2, 1]))
+        try writer.close()
+        try files.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        let second = try #require(RecordingHandoffFile(url: url))
+        #expect(first.bytes == second.bytes && first.modifiedAt == second.modifiedAt)
+        #expect(!first.isCurrent)
+        let info = try #require(try InventoryItem.attributes(at: url))
+        if case .generation = FileWriteVersion(url.path, info: info) {
+            #expect(first.relocated(to: url) == nil)
+        }
+        #expect(FileWriteVersion(descriptor: -1, info: info) ==
+                .changeTime(seconds: info.st_ctimespec.tv_sec, nanoseconds: info.st_ctimespec.tv_nsec))
+        try files.setAttributes([.posixPermissions: 0o400], ofItemAtPath: url.path)
+        #expect(!second.isCurrent)
+    }
+
     @Test func onlyAnExplicitStartStopAndBothNativeCompletionsMakeADraftEligible() {
         let draft = URL(fileURLWithPath: "/private/tmp/naveway-recording-fixture.mp4")
         for events: [RecordingHandoffRun.Event] in [[.streamStopped, .writerFinished], [.writerFinished, .streamStopped]] {

@@ -987,6 +987,41 @@ struct BundledServiceTests {
         #expect(denied["error"] as? String == "Choose a thinking mode supported by this model.")
     }
 
+    @Test func qwenStreamingRequirementIsCheckedWhenSavingAndReviewingAnUpdate() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = BobPluginStore(file: dir.appendingPathComponent("services.json"))
+        for folder in ["qwen-beijing-translation", "qwen-singapore-translation"] {
+            let pkg = try package(in: folder, helpers: ["service.js", "chat-completion.js", "thinking.js"])
+            try await store.installNew(pkg)
+            let version = pkg.info.version
+            let message = "Choose Stream Response to enable thinking with this model."
+            for model in ["qwen3.5-122b-a10b", "qwen3.5-27b"] {
+                var options = ["model": " " + model + " ", "thinkingMode": "enabled"]
+                #expect(pkg.info.modelSettingsError(options) == message)
+                options["responseMode"] = "complete"
+                #expect(pkg.info.modelSettingsError(options) == message)
+                let record = NavewaySettingsBackup.Service(package: pkg, options: options, credentials: [:])
+                #expect(throws: SettingsBackupError.self) { try record.validate() }
+                await #expect(throws: BobPluginFailure.self) {
+                    try await store.configure(id: pkg.id, version: version, enabled: true, options: options, hosts: [])
+                }
+                let installed = BobService(package: pkg, enabled: true, options: options)
+                let review = BobUpdateReview(installed: installed, package: pkg, source: "local")
+                #expect(review.modelMenus.contains { $0.id == "responseMode" })
+                #expect(throws: BobPluginFailure.self) { try review.optionsForInstallation(corrected: nil) }
+                options["responseMode"] = "stream"
+                #expect(pkg.info.modelSettingsError(options) == nil)
+                #expect(try review.optionsForInstallation(corrected: options) == options)
+                try await store.configure(id: pkg.id, version: version, enabled: true, options: options, hosts: [])
+                options["thinkingMode"] = "disabled"
+                options["responseMode"] = "complete"
+                #expect(pkg.info.modelSettingsError(options) == nil)
+            }
+            #expect(pkg.info.modelSettingsError(["model": "qwen3.5-plus", "thinkingMode": "enabled"]) == nil)
+        }
+    }
+
     @Test func qwenThinkingChecksStreamSupportAndSeparatesReasoningFromOutput() throws {
         let model = "qwen3.5-27b"
         let options = ["thinkingMode": "enabled"]
@@ -1072,6 +1107,32 @@ struct BundledServiceTests {
         #expect((body["messages"] as? [[String: String]])?.first?["role"] == "system")
         let future = try exercise(folder, response: response, model: "future-compatible-model", options: ["reasoningEffort": "high"])
         #expect((((future["request"] as? [String: Any])?["body"] as? [String: Any])?["reasoning_effort"] as? String) == "high")
+    }
+
+    @Test func translationStreamPreservesTheFirstTokenAcrossBOMAndSplitSSELineEndings() throws {
+        let first = #"data: {"choices":[{"delta":{"content":"开"}}]}"#
+        let last = #"data: {"choices":[{"delta":{"content":"窗"},"finish_reason":"stop"}]}"#
+        let done = "data: [DONE]"
+        for newline in ["\n", "\r", "\r\n"] {
+            let body = [first, "", ": heartbeat", last, "", done, "", ""].joined(separator: newline)
+            let chunks = ["", "\u{FEFF}"] + body.unicodeScalars.map(String.init)
+            let result = try exercise("openai-translation", response: [:], model: "gpt-5.4",
+                                      responseMode: "stream", chunks: chunks)
+            #expect(result["previews"] as? [String] == ["开", "开窗"])
+            #expect(try chatResult(result)["text"] == "开窗")
+        }
+    }
+
+    @Test func splitCRLFDoesNotEndAnSSEEventEarlyOrPublishATruncatedStream() throws {
+        let chunks = ["data: {\"choices\":\r", "\n", #"data:[{"delta":{"content":"a\uFEFFb"},"finish_reason":"stop"}]}"#, "\r", "\n\r", "\n"]
+        let result = try exercise("openai-translation", response: [:], model: "gpt-5.4",
+                                  responseMode: "stream", chunks: chunks + ["data: [DONE]\r", "\n", "\r"])
+        #expect(result["previews"] as? [String] == ["a\u{FEFF}b"])
+        #expect(try chatResult(result)["text"] == "a\u{FEFF}b")
+        let truncated = try exercise("openai-translation", response: [:], model: "gpt-5.4",
+                                     responseMode: "stream", chunks: chunks + ["data: [DONE]\r", "\n"])
+        #expect(truncated["value"] == nil)
+        #expect((truncated["error"] as? String)?.contains("before completion") == true)
     }
 
     @Test func openAIOnlyPublishesACompletedStreamAndDistinguishesRefusalFromReasoning() throws {
@@ -1182,6 +1243,46 @@ struct BundledServiceTests {
         #expect(BobUpdateReview.bundled(installed: external, package: fixture("1.0.10", id: external.id)) == nil)
     }
 
+    @Test func anUpdateCannotCarryIncompatibleModelOptionsIntoAnEnabledServiceOrItsBackup() async throws {
+        let next = try package(in: "openai-translation", helpers: ["service.js", "chat-completion.js"])
+        var oldFields = try #require(next.info.options)
+        for index in oldFields.indices { oldFields[index].navewayMenuByModel = nil }
+        let oldInfo = BobPluginManifest(identifier: next.id, name: next.info.name, version: "1.0.0",
+                                       category: .translate, options: oldFields, minBobVersion: nil)
+        let previous = BobPluginPackage(info: oldInfo, scripts: ["main.js": "function translate(){}"])
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = BobPluginStore(file: folder.appendingPathComponent("services.json"))
+        let settings = ["key": "session-only", "model": "gpt-4o", "reasoningEffort": "minimal",
+                        "responseMode": "stream", "userPrompt": "Translate $query.text"]
+        try await store.installNew(previous)
+        try await store.configure(id: previous.id, version: oldInfo.version, enabled: true,
+                                  options: settings, hosts: ["api.openai.com"])
+        let installed = try #require(try await store.list().first)
+        let review = try #require(BobUpdateReview.bundled(installed: installed, package: next))
+        await #expect(throws: BobPluginFailure.self) { try await store.apply(review, confirmScopeChanges: false) }
+        let unchanged = try #require(try await store.list().first)
+        #expect(unchanged.installationID == installed.installationID && unchanged.options == installed.options)
+        for record in try await store.backupServices(includingCredentials: false) { try record.validate() }
+        #expect(review.modelMenus.map(\.id) == ["reasoningEffort"] && !review.needsPromptCorrection)
+        #expect(review.carriedOptions["reasoningEffort"] == "minimal" && review.carriedOptions["key"] == nil)
+        var edited = review.carriedOptions
+        edited["reasoningEffort"] = "default"
+        edited["key"] = "not-a-public-option"
+        edited["responseMode"] = "complete"
+        edited["userPrompt"] = "unrelated edit"
+        try await store.apply(review, confirmScopeChanges: false, correctedOptions: edited)
+        let result = try await store.runnable(id: next.id, kind: .translate)
+        #expect(result.service.options["reasoningEffort"] == "default")
+        #expect(result.service.options["responseMode"] == "stream")
+        #expect(result.service.options["userPrompt"] == settings["userPrompt"])
+        #expect(result.service.options["key"] == nil && result.sessionOptions["key"] == "session-only")
+        #expect(result.service.hosts == installed.hosts && result.service.package.info.version == next.info.version)
+        let backup = try #require(try await store.backupServices(includingCredentials: false).first)
+        try backup.validate()
+        #expect(backup.credentials.isEmpty && backup.options == result.service.options)
+    }
+
     @Test func openAIUpdatePreservesTheExistingServiceAndValidatesModelSettings() async throws {
         let next = try package(in: "openai-translation", helpers: ["service.js", "chat-completion.js"])
         let oldOptions = next.info.options?.filter { ["model", "key"].contains($0.id) }
@@ -1213,6 +1314,37 @@ struct BundledServiceTests {
         try await store.configure(id: next.id, version: next.info.version, enabled: true, options: valid, hosts: hosts)
         let configured = try await store.runnable(id: next.id, kind: .translate)
         #expect(configured.service.options["reasoningEffort"] == "low" && configured.sessionOptions["key"] == "fixture-key")
+    }
+
+    @Test func updateReviewProtectsLaterEditsAndRepairsOnlyTheIncompatibleOutputOption() async throws {
+        let next = try package(in: "openai-translation", helpers: ["service.js", "chat-completion.js"])
+        let oldInfo = BobPluginManifest(identifier: next.id, name: next.info.name, version: "1.0.0",
+                                       category: .translate, options: next.info.options, minBobVersion: nil)
+        let old = BobPluginPackage(info: oldInfo, scripts: ["main.js": "function translate(){}"])
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = BobPluginStore(file: folder.appendingPathComponent("services.json"))
+        try await store.installNew(old)
+        var settings = ["model": "gpt-5.4", "reasoningEffort": "high", "temperature": "0.8", "maxOutputTokens": "300"]
+        try await store.configure(id: old.id, version: oldInfo.version, enabled: true, options: settings, hosts: [])
+        let initial = try #require(try await store.list().first)
+        let stale = try #require(BobUpdateReview.bundled(installed: initial, package: next))
+        #expect(throws: BobPluginFailure.self) { try stale.optionsForInstallation(corrected: nil) }
+        var edited = stale.carriedOptions
+        edited.removeValue(forKey: "temperature")
+        settings["maxOutputTokens"] = "700"
+        try await store.configure(id: old.id, version: oldInfo.version, enabled: true, options: settings, hosts: [])
+        let staleEdits = edited
+        await #expect(throws: BobPluginFailure.self) {
+            try await store.apply(stale, confirmScopeChanges: false, correctedOptions: staleEdits)
+        }
+        let current = try #require(try await store.list().first)
+        #expect(current.options == settings && current.installationID == initial.installationID)
+        let review = try #require(BobUpdateReview.bundled(installed: current, package: next))
+        settings.removeValue(forKey: "temperature")
+        try await store.apply(review, confirmScopeChanges: false, correctedOptions: settings)
+        let saved = try #require(try await store.list().first)
+        #expect(saved.options == settings && saved.package.info.version == next.info.version)
     }
 
     @Test func promptFieldsAreLimitedToGeneralChatServices() throws {
@@ -1795,6 +1927,39 @@ struct BundledServiceTests {
         #expect(try chatResult(response) == ["format": "markdown", "text": "Final translation"])
         let final = try #require((response["value"] as? [String: Any])?["result"] as? [String: Any])
         #expect(final["thinkInfo"] as? [String: String] == ["content": "Summary. Explanation."])
+    }
+
+    @Test func malformedOrLateChatDeltasCannotSilentlyTruncateTheTranslation() throws {
+        func frame(_ json: String) -> String { "data: " + json + "\n\n" }
+        let first = frame(#"{"choices":[{"delta":{"content":"first"}}]}"#)
+        let stop = frame(#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#)
+        let late = frame(#"{"choices":[{"delta":{"content":" lost"}}]}"#)
+        let done = frame("[DONE]")
+        let cases = [
+            [first, frame(#"{"choices":"lost"}"#), stop, done],
+            [first, frame(#"{"choices":[null]}"#), stop, done],
+            [first, frame(#"{"choices":[{"delta":"lost"}]}"#), stop, done],
+            [first, frame(#"{"choices":[{"delta":{"content":["lost"]}}]}"#), stop, done],
+            [first, frame(#"{"choices":[{"message":{"content":"lost"}}]}"#), stop, done],
+            [first, stop, late, done],
+            [first, stop, done, late],
+            [first, stop, done, frame(#"{"error":{"message":"private detail"}}"#)]
+        ]
+        for chunks in cases {
+            let reply = try exercise("deepseek-translation", response: [:], model: "deepseek-flash",
+                                     responseMode: "stream", chunks: chunks)
+            #expect(reply["value"] == nil)
+            #expect((reply["error"] as? String)?.contains("invalid translation stream") == true)
+            #expect(reply["requestCount"] as? Int == 1)
+            #expect(reply["previews"] as? [String] == ["first"])
+        }
+        let metadata = frame(#"{"choices":[],"usage":{"total_tokens":16}}"#)
+        let role = frame(#"{"choices":[{"delta":{"role":"assistant","content":null}}]}"#)
+        let ignored = frame(#"{"choices":[{"index":1,"delta":{"content":"other"}}]}"#)
+        let valid = try exercise("deepseek-translation", response: [:], model: "deepseek-flash",
+                                 responseMode: "stream", chunks: [role, first, ignored, stop, metadata, stop, done, ": ping\n\n"])
+        #expect(try chatResult(valid)["text"] == "first")
+        #expect(valid["previews"] as? [String] == ["first"])
     }
 
     @Test func chatStreamFailuresNeverTurnPartialTextIntoFinalResultsOrResend() throws {
@@ -3036,6 +3201,38 @@ extension BundledServiceTests {
         ], options: region)
         #expect((denied["error"] as? String)?.contains("credentials") == true)
         #expect((denied["error"] as? String)?.contains("private fixture") == false)
+    }
+
+    @Test(arguments: ["ocr", "imageTranslate"])
+    func tencentImageErrorsIdentifyTheAffectedAPIAndRejectInvalidTokens(category: String) throws {
+        let legacy = category == "ocr"
+        let folder = legacy ? "tencent-image-ocr" : "tencent-image-translation"
+        let unavailable = legacy ? "Check legacy service access" : "could not translate the image"
+        for (status, code, expected) in [
+            (410, "", unavailable), (200, "ActionOffline", unavailable),
+            (200, "InvalidAction", unavailable),
+            (200, "UnauthorizedOperation.ActionNotFound", legacy ? unavailable : "permissions"),
+            (200, "UnauthorizedOperation", "permissions"),
+            (200, "AuthFailure.InvalidSecretId", "credentials"),
+            (429, "", "rate-limited"), (200, "LimitExceeded.LimitedAccessFrequency", "rate-limited"),
+            (200, "LimitExceeded", "activation and available quota"),
+            (200, "UnsupportedRegion", "region supported"),
+            (200, "UnsupportedOperation.UnsupportedLanguage", "image or language"),
+            (503, "", "could not translate the image")
+        ] {
+            let reply = ["Response": ["Error": ["Code": code, "Message": "internal fixture detail"]]]
+            let result = try exercise(folder, category: category, response: reply, status: status,
+                                      options: ["region": "ap-guangzhou"])
+            let message = try #require(result["error"] as? String)
+            #expect(message.contains(expected) && !message.contains("internal fixture detail"), "\(status) \(code) → \(message)")
+            #expect(result["requestCount"] as? Int == 1 && result["value"] == nil)
+        }
+        for token in ["temp\ntoken", "temp\u{7F}token"] {
+            let result = try exercise(folder, category: category, response: [:],
+                                      options: ["region": "ap-guangzhou", "token": token])
+            #expect(result["error"] as? String == "Enter a valid Tencent Cloud session token.")
+            #expect(result["requestCount"] as? Int == 0)
+        }
     }
 
     @Test func legacyTencentImageOCRReturnsSourceLinesAndValidPositions() throws {

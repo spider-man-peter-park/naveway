@@ -52,7 +52,7 @@ struct SpecialStorageScan {
         let files = FileManager.default
         let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey]
         func walk(_ relative: String, in base: URL? = nil, maximumEntries: Int? = nil,
-                  options: FileManager.DirectoryEnumerationOptions = .skipsHiddenFiles,
+                  options: FileManager.DirectoryEnumerationOptions = [.skipsHiddenFiles, .skipsPackageDescendants],
                   visit: (URL, [String], Bool, URL) throws -> Bool) throws {
             let root = (base ?? home).appendingPathComponent(relative).standardizedFileURL
             guard root.resolvingSymlinksInPath().path == root.path else { return }
@@ -88,7 +88,7 @@ struct SpecialStorageScan {
             guard trash || includeReviewOnly else { return }
             do {
                 guard let item = try InventoryItem(checking: url, directory: directory),
-                      days == 0 || Double(item.modifiedSeconds) < now.addingTimeInterval(-Double(days) * 86400).timeIntervalSince1970 else { return }
+                      days == 0 || item.modifiedTime < now.timeIntervalSince1970 - Double(days) * 86400 else { return }
                 result.entries.append(SpecialStorageEntry(area: area, item: item, root: root, category: category,
                                                           directory: directory, allowsTrash: trash))
             } catch { result.recordFailure(at: url) }
@@ -190,7 +190,8 @@ struct SpecialStorageScan {
                 return true
             }
             if includeReviewOnly {
-                try walk("Library/Mail") { url, parts, directory, root in
+                // Mailbox packages are traversed only for the read-only attachment list.
+                try walk("Library/Mail", options: .skipsHiddenFiles) { url, parts, directory, root in
                     guard let version = parts.first, version.first == "V", version.count > 1,
                           version.dropFirst().utf8.allSatisfy({ (48...57).contains($0) }) else { return false }
                     if ["MailData", "Messages", "Attachments"].contains(url.lastPathComponent), parts.count < 3 { return false }
@@ -215,7 +216,8 @@ struct SpecialStorageScan {
             if let cache = UserCacheDirectory.applicationCache(id, in: userCacheRoot) {
                 try addSketchCache(id, in: cache.deletingLastPathComponent(), "Sketch User Cache")
             }
-            try walk("Library/Logs/" + id) { url, _, directory, root in
+            try walk("Library/Logs/" + id) { url, parts, directory, root in
+                guard !parts.contains(where: { $0.lowercased().hasSuffix(".sketch") }) else { return false }
                 if !directory, url.pathExtension.lowercased() == "log" { add(url, root: root, "Sketch log", trash: true, days: 7) }
                 return true
             }

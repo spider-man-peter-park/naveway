@@ -134,6 +134,18 @@ struct BobService: Codable, Identifiable {
     var privateFiles: BobPrivateFiles?
     var recommendedHosts: [String]?
     var id: String { package.id }
+
+    // Removing and reinstalling the same release creates a new installation.
+    // Older stores can still have an installation without a UUID.
+    struct Installation: Hashable, Sendable {
+        let id: String
+        let version: String
+        let installationID: UUID?
+    }
+
+    var installation: Installation {
+        Installation(id: id, version: package.info.version, installationID: installationID)
+    }
 }
 
 struct BobPluginFailure: LocalizedError {
@@ -291,41 +303,45 @@ actor BobPluginStore {
     static let didChange = Notification.Name("NavewayBobServicesChanged")
     private let file: URL
     private let vault: any BobSecretVault
-    private var session: [String: [String: String]] = [:]
+    private var session: [String: (installation: BobService.Installation, values: [String: String])] = [:]
     private var configurationRevision = UUID()
-    private var ocrInspections: [OCRInspectionKey: Bool] = [:]
-
-    private struct OCRInspectionKey: Hashable {
-        let id: String
-        let version: String
-        let installationID: UUID?
-
-        init(_ service: BobService) {
-            id = service.id
-            version = service.package.info.version
-            installationID = service.installationID
-        }
-    }
+    private var ocrInspections: [BobService.Installation: Bool] = [:]
 
     init(file: URL, vault: any BobSecretVault = BobKeychainVault()) {
         self.file = file
         self.vault = vault
     }
 
-    func credentials(id: String, version: String) throws -> [String: String] {
-        guard let service = try list().first(where: { $0.id == id && $0.package.info.version == version }) else {
+    private func checkedList(id: String, expected: BobService.Installation?) throws -> [BobService] {
+        let items = try list()
+        if let expected, items.first(where: { $0.id == id })?.installation != expected {
+            throw BobPluginFailure("The plugin changed. Reopen its settings.")
+        }
+        return items
+    }
+
+    func credentials(id: String, version: String, expected: BobService.Installation? = nil) throws -> [String: String] {
+        guard let service = try checkedList(id: id, expected: expected).first(where: { $0.id == id && $0.package.info.version == version }) else {
             throw BobPluginFailure("The plugin changed. Reopen its settings.")
         }
         return try credentials(for: service)
     }
 
-    private func credentials(for service: BobService) throws -> [String: String] {
-        if let account = service.credentialsAccount { return try vault.load(account: account) }
-        return session[service.id] ?? [:]
+    private func sessionOptions(for service: BobService) -> [String: String] {
+        guard let entry = session[service.id], entry.installation == service.installation else { return [:] }
+        return entry.values
     }
 
-    func runnable(id: String, kind: BobPluginKind, version: String? = nil) throws -> BobJob {
-        guard let service = try list().first(where: { $0.id == id && $0.enabled && $0.package.info.category == kind }) else {
+    private func credentials(for service: BobService) throws -> [String: String] {
+        // A queued request may have been cancelled while waiting for the store.
+        try Task.checkCancellation()
+        if let account = service.credentialsAccount { return try vault.load(account: account) }
+        return sessionOptions(for: service)
+    }
+
+    func runnable(id: String, kind: BobPluginKind, version: String? = nil, expected: BobService.Installation? = nil) throws -> BobJob {
+        let items = try checkedList(id: id, expected: expected)
+        guard let service = items.first(where: { $0.id == id && $0.enabled && $0.package.info.category == kind }) else {
             throw BobPluginFailure("The selected plugin is disabled or was removed.")
         }
         if let version, version != service.package.info.version {
@@ -395,7 +411,7 @@ actor BobPluginStore {
                 }
                 service.options = record.options
                 if includingCredentials, service.credentialsAccount == nil,
-                   session[record.id]?.isEmpty != false, !record.credentials.isEmpty {
+                   sessionOptions(for: service).isEmpty, !record.credentials.isEmpty {
                     let account = UUID().uuidString
                     do { try vault.save(record.credentials, account: account) }
                     catch { throw SettingsBackupError.credentialWriteFailed }
@@ -433,7 +449,7 @@ actor BobPluginStore {
         var supported: [BobService] = []
         for var service in try list() where service.enabled && service.package.info.category == .ocr && (id == nil || service.id == id) {
             try Task.checkCancellation()
-            let key = OCRInspectionKey(service)
+            let key = service.installation
             var capability = service.package.supportsOCRBounds ?? ocrInspections[key]
             if capability == nil {
                 // Inspect only the package. Configured options, credentials and grants stay in the store.
@@ -490,7 +506,7 @@ actor BobPluginStore {
         configurationRevision = UUID()
     }
 
-    func apply(_ review:BobUpdateReview, confirmScopeChanges:Bool) throws {
+    func apply(_ review:BobUpdateReview, confirmScopeChanges:Bool, correctedOptions: [String: String]? = nil) throws {
         try Task.checkCancellation()
         let previous = try list()
         var items = previous
@@ -498,6 +514,7 @@ actor BobPluginStore {
         let old = items[i], next = review.package
         guard old.installationID == review.installed.installationID, old.package.info.version == review.installed.package.info.version,
               old.downloadHosts == review.installed.downloadHosts, old.hosts == review.installed.hosts,
+              old.options == review.installed.options,
               old.id == next.id, old.package.info.category == next.info.category,
               next.info.version.compare(old.package.info.version,options:.numeric) == .orderedDescending else {
             throw BobPluginFailure("The plugin or its grants changed. Check the update again.")
@@ -505,19 +522,16 @@ actor BobPluginStore {
         guard review.changes.isEmpty || confirmScopeChanges else { throw BobPluginFailure("Review and approve the private-option or update-source changes.") }
         let oldFields = Dictionary(uniqueKeysWithValues:(old.package.info.options ?? []).map { ($0.id,$0) })
         let fields = next.info.options ?? []
-        let reusablePublic = fields.filter { !$0.secret && oldFields[$0.id]?.secret == false && oldFields[$0.id]?.type == $0.type }
         var updated = BobService(package:next,enabled:old.enabled,hosts:old.hosts,updateHosts:old.updateHosts,
                                  credentialsAccount:old.credentialsAccount,installationID:UUID(),privateFiles:old.privateFiles)
-        for field in reusablePublic {
-            if let value = old.options[field.id], field.type != "menu" || field.menuValues?.contains(where:{ $0.value == value }) == true {
-                updated.options[field.id] = value
-            }
-        }
+        updated.options = try review.optionsForInstallation(corrected: correctedOptions)
         let oldSecrets = Set((old.package.info.options ?? []).filter(\.secret).map(\.id))
         let preserved = Set(fields.filter { $0.secret && oldFields[$0.id]?.secret == true && oldFields[$0.id]?.title == $0.title }.map(\.id))
         if preserved == oldSecrets {
+            let values = sessionOptions(for: old)
             items[i] = updated
             try commit(items,previous:previous,retiring:nil)
+            session[old.id] = values.isEmpty ? nil : (updated.installation, values)
         } else {
             let values = try credentials(id:old.id,version:old.package.info.version).filter { preserved.contains($0.key) }
             let newAccount = old.credentialsAccount != nil && !values.isEmpty ? UUID().uuidString : nil
@@ -526,17 +540,18 @@ actor BobPluginStore {
             items[i] = updated
             do { try commit(items,previous:previous,retiring:old.credentialsAccount) }
             catch { if let newAccount { try? vault.remove(account:newAccount) }; throw error }
-            session[old.id] = newAccount == nil ? values : nil
+            session[old.id] = newAccount == nil && !values.isEmpty ? (updated.installation, values) : nil
         }
     }
 
-    func validationJob(id:String,version:String) throws -> BobJob {
-        guard let service = try list().first(where:{ $0.id == id && $0.package.info.version == version }) else {
+    func validationJob(id: String, version: String, expected: BobService.Installation? = nil) throws -> BobJob {
+        let items = try checkedList(id: id, expected: expected)
+        guard let service = items.first(where: { $0.id == id && $0.package.info.version == version }) else {
             throw BobPluginFailure("The plugin changed. Reopen its settings.")
         }
         var job = BobJob(service:service,inspect:false)
         job.validate = true
-        job.sessionOptions = try credentials(id:id,version:version)
+        job.sessionOptions = try credentials(for: service)
         return job
     }
 
@@ -557,8 +572,8 @@ actor BobPluginStore {
     }
 
     func configure(id: String, version: String, enabled: Bool, options: [String: String], hosts: [String],
-                   rememberSecrets: Bool = false) throws {
-        let previous = try list()
+                   rememberSecrets: Bool = false, expected: BobService.Installation? = nil) throws {
+        let previous = try checkedList(id: id, expected: expected)
         var items = previous
         guard let i = items.firstIndex(where: { $0.id == id && $0.package.info.version == version }) else {
             throw BobPluginFailure("This plugin has changed. Reopen it to configure the current version.")
@@ -588,7 +603,7 @@ actor BobPluginStore {
             if let account { try vault.remove(account: account) }
             throw error
         }
-        session[id] = account == nil ? secrets : nil
+        session[id] = account == nil && !secrets.isEmpty ? (items[i].installation, secrets) : nil
     }
 
     static func normalizedHosts(_ hosts: [String]) throws -> [String] {
@@ -599,8 +614,8 @@ actor BobPluginStore {
         return normalized.sorted()
     }
 
-    func remove(id: String) throws {
-        let previous = try list()
+    func remove(id: String, expected: BobService.Installation? = nil) throws {
+        let previous = try checkedList(id: id, expected: expected)
         try commit(previous.filter { $0.id != id }, previous: previous, retiring: previous.first { $0.id == id }?.credentialsAccount)
         session[id] = nil
     }

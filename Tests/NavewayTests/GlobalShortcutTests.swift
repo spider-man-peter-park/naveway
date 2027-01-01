@@ -24,6 +24,33 @@ struct GlobalShortcutTests {
         #expect(center.bindings[.selection] == new)
     }
 
+    @Test func disablingUnavailableChordsOnRestoreClearsOnlyResolvedFailures() async throws {
+        let domain = "naveway.backup.shortcuts." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let input = NavewayShortcutAction.input
+        let pin = NavewayShortcutAction.pinClipboard
+        defaults.set(try Config.standard.encoded(), forKey: input.storageKey)
+        defaults.set(try Config(enabled: true, key: .p, modifiers: [.option]).encoded(), forKey: pin.storageKey)
+        let center = GlobalShortcutCenter(defaults: defaults) { action, _, _ in
+            if action == pin { throw CocoaError(.userCancelled) }
+        }
+        center.start { _ in }
+        #expect(center.errors[input] is GlobalShortcutCenter.Conflict)
+        #expect(center.errors[pin] != nil)
+        #expect(center.active == [.selection])
+
+        for action in [input, pin] {
+            let disabled = action.defaultBinding
+            try TranslationSettingsProfile(values: [action.storageKey: .bytes(try disabled.encoded())]).apply(to: defaults)
+            for _ in 0..<50 where center.bindings[action] != disabled { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(center.bindings[action] == disabled)
+            #expect(center.errors[action] == nil)
+            #expect(center.active == [.selection])
+            if action == input { #expect(center.errors[pin] != nil) }
+        }
+    }
+
     @Test func importsLegacyBindingAndEnablesOnlySelectionOnFreshProfiles() throws {
         let domain = "naveway.test.shortcuts." + UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: domain))

@@ -248,8 +248,13 @@ final class RegionOverlayView: NSView {
         start = point
         update(event)
     }
-    override func mouseDragged(with event: NSEvent) { update(event) }
+    override func mouseDragged(with event: NSEvent) {
+        guard start != nil || draggedEdge != nil else { return }
+        update(event)
+    }
     override func mouseUp(with event: NSEvent) {
+        // The gesture may have started before this picker took over.
+        guard start != nil || draggedEdge != nil else { return }
         update(event)
         start = nil
         if case .adjustScroll = mode { draggedEdge = nil; return }
@@ -264,17 +269,23 @@ final class RegionOverlayView: NSView {
         }
         if event.keyCode == 53 { finish(nil) }
         else if event.keyCode == 36 || event.keyCode == 76 {
-            if case .fixed = mode, selection == nil { return }
-            if case .element = mode, start != nil { return }
+            guard !event.isARepeat, start == nil, draggedEdge == nil else { return }
+            if case .ruler = mode { finish(selection); return }
+            guard let selection, !selection.isEmpty else { return }
             finish(selection)
         }
         else if nudgeEdge(event) { return }
         else if let inspector, let window, inspector.handleCopy(event, at: location(window.mouseLocationOutsideOfEventStream)) { return }
         else if event.charactersIgnoringModifiers?.lowercased() == "c",
-                case let .element(snapshot, _, includesHexPrefix) = mode,
-                let samplePoint, let hex = snapshot.hex(at: samplePoint, includingPrefix: includesHexPrefix) {
+                case let .element(snapshot, _, includesHexPrefix) = mode {
+            guard CapturePixelInspector.isCopyKey(event), let samplePoint,
+                  let hex = snapshot.hex(at: samplePoint, includingPrefix: includesHexPrefix) else { return }
             copyColor(hex)
-        } else if event.keyCode == 49, case .element = mode { frozen = false; updateFromCursor() }
+        } else if event.keyCode == 49, case .element = mode {
+            guard DisplayWindowOverlay.isModeSwitch(event), !event.isARepeat, start == nil else { return }
+            frozen = false
+            updateFromCursor()
+        }
         else { super.keyDown(with: event) }
     }
 

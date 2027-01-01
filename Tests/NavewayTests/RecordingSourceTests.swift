@@ -150,6 +150,28 @@ struct RecordingSourceTests {
         #expect(geometry.sourceRect.size == CGSize(width: 720, height: 337))
     }
 
+    @Test func normalizingAWindowDoesNotLosePixelsAtExactRecordingEdges() throws {
+        let size = CGSize(width: 1_440, height: 900)
+        let frame = CGRect(origin: CGPoint(x: -1_440, y: -300), size: size)
+        let bounds = CGRect(x: 4, y: 115, width: 320, height: 180)
+        let owner = WindowPickerOwner(launch: Date(timeIntervalSince1970: 7), bundle: "fixture")
+        var window = try #require(RecordingWindowOption(id: 3, owningPID: 9, appName: "Fixture", title: nil,
+            bounds: bounds.offsetBy(dx: frame.minX, dy: frame.minY), isOnScreen: true, layer: 0, recordingPID: 100))
+        window.instance = owner
+        let choice = RecordingWindowChoice(identity: window.identity, owner: owner)
+        for scale: CGFloat in [1, 2] {
+            let pixels = CGSize(width: size.width * scale, height: size.height * scale)
+            let display = CaptureDisplay(id: 91, permanentID: "test", name: "Fixture", frame: frame, pixels: pixels)
+            let region = try choice.recordingRegion(in: [window], on: .init(display: display, screenBounds: frame))
+            let geometry = try #require(RecordingRegionGeometry(normalized: region, displaySize: size, scale: scale))
+            #expect(geometry.sourceRect == bounds)
+            #expect(geometry.width == Int(320 * scale) && geometry.height == Int(180 * scale))
+        }
+        let fractional = CGRect(x: 3.9999 / size.width, y: 0, width: 320 / size.width, height: 1)
+        let clipped = try #require(RecordingRegionGeometry(normalized: fractional, displaySize: size, scale: 1))
+        #expect(clipped.sourceRect.origin.x == 3 && clipped.width == 320)
+    }
+
     @Test func clipsAtDisplayBoundsAndRejectsTinyOrInvalidAreas() throws {
         let size = CGSize(width: 1_000, height: 600)
         let cropped = try #require(RecordingRegionGeometry(

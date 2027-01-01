@@ -107,6 +107,7 @@ struct ScrollRegionTarget {
             guard group.isCurrent(in: current, owner: owner) else { throw Failure.changed }
             return isVisible(in: current)
         }
+        try Task.checkCancellation()
         guard try allowed() else { return nil }
         let frame = try await read()
         try Task.checkCancellation()

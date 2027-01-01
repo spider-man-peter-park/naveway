@@ -87,6 +87,61 @@ struct DuplicateSelectionTests {
         #expect(selection.totalCopies == 3 && selection.selected.isEmpty)
     }
 
+    @Test func lateGroupActionsCannotReselectCopiesHiddenByTheCurrentFilter() throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for name in ["a.png", "b.png"] { try file(name, in: root) }
+        for name in ["x.pdf", "y.pdf"] { try file(name, in: root, content: "doc") }
+        let report = try DuplicateReport.scan(root)
+        var choices = DuplicateSelection(report)
+        let photos = try #require(report.groups.first { $0.files[0].url.pathExtension == "png" })
+        let keeper = choices.keeper(in: photos)
+        let other = try #require(photos.files.first { $0 != keeper })
+        choices.filters.kind = .documents
+        choices.select(other, in: photos, enabled: true)
+        #expect(choices.selected.isEmpty)
+        choices.keep(other, in: photos)
+        choices.selectCopies(in: photos, enabled: true)
+        #expect(choices.selected.isEmpty && choices.keeper(in: photos) == keeper)
+        choices.selectCopies(in: choices.visible)
+        let documents = Set(choices.selected.keys)
+        #expect(documents.count == 1)
+        choices.selectCopies(in: report)
+        #expect(Set(choices.selected.keys) == documents)
+        #expect(choices.review(in: report) == nil)
+        let plan = try #require(choices.review(in: choices.visible))
+        #expect(Set(plan.entries.map(\.id)) == documents)
+        choices.filters = DuplicateFilters()
+        #expect(choices.selected.isEmpty && choices.keeper(in: photos) == keeper)
+    }
+
+    @Test func anOldGroupWithTheSamePathCannotReplaceTheRescannedKeeper() throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = try file("a", in: root)
+        let second = try file("b", in: root)
+        let original = try DuplicateReport.scan(root)
+        let oldGroup = try #require(original.groups.first)
+        try Data("new text".utf8).write(to: first, options: .atomic)
+        try Data("new text".utf8).write(to: second, options: .atomic)
+        let refreshed = try DuplicateReport.scan(root)
+        let group = try #require(refreshed.groups.first)
+        #expect(oldGroup.id == group.id && oldGroup.files != group.files)
+        var choices = DuplicateSelection(refreshed)
+        let keeper = choices.keeper(in: group)
+        let stale = try #require(oldGroup.files.first { $0.id != keeper.id })
+        choices.selectCopies(in: refreshed)
+        let before = Set(choices.selected.keys)
+        choices.keep(stale, in: oldGroup)
+        choices.selectCopies(in: oldGroup, enabled: true)
+        choices.selectCopies(in: original)
+        #expect(choices.keeper(in: group) == keeper)
+        #expect(Set(choices.selected.keys) == before)
+        #expect(choices.review(in: original) == nil)
+        let plan = try #require(choices.review(in: refreshed))
+        #expect(plan.entries.allSatisfy { $0.keeper == keeper })
+    }
+
     @Test func deniedParentOfAChosenFolderIsNotReportedAsAMove() throws {
         let root = try folder()
         let files = FileManager.default
@@ -354,6 +409,47 @@ struct DuplicateSelectionTests {
         let review = try #require(choices.review(in: report, root: root))
         #expect(review.entries.count == originals.count)
         #expect(Set(review.entries.map { $0.keeper.url }) == originals)
+    }
+
+    @Test func smartSelectionRecognizesCopiesOfCompressedTarArchivesOnlyForKnownExtensions() throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var originals = Set<URL>()
+        for (index, ext) in ["tar.gz", "TAR.BZ2", "tar.xz", "tar.zst"].enumerated() {
+            let name = "Archive.v\(index)"
+            originals.insert(try file(name + "." + ext, in: root, content: name))
+            for suffix in [" Copy", "的副本", " (2)", "-COPY"] {
+                try file(name + suffix + "." + ext, in: root, content: name, modified: 200)
+            }
+        }
+        let report = try DuplicateReport.scan(root)
+        var choices = DuplicateSelection(report)
+        #expect(choices.selected.isEmpty)
+        choices.selectCopies(in: report)
+        let review = try #require(choices.review(in: report, root: root))
+        #expect(review.entries.count == 16)
+        #expect(Set(review.entries.map { $0.keeper.url }) == originals)
+        for name in ["Chapter-2.tar.gz", "report copy.notes.gz", "report copy.tar.txt", "notacopy.tar.gz"] {
+            #expect(!DuplicateGroup.hasCopySuffix(root.appendingPathComponent(name)))
+        }
+    }
+
+    @Test func olderRevisionCannotChangeTheChoiceBetweenTwoEquallyRecentFiles() throws {
+        func version(_ name: String, modified: Int, created: Int) throws -> InventoryItem {
+            var info = stat()
+            info.st_mode = S_IFREG
+            info.st_mtimespec.tv_sec = modified
+            info.st_birthtimespec.tv_sec = created
+            return try #require(InventoryItem(url: URL(fileURLWithPath: "/fixture/" + name),
+                                              directory: false, info: info, trackWrites: false))
+        }
+        let first = try version("A", modified: 100, created: 10)
+        let second = try version("B", modified: 100, created: 20)
+        let old = try version("C", modified: 90, created: 30)
+        #expect(DuplicateGroup(files: [first, second]).suggestedKeeper == second)
+        #expect(DuplicateGroup(files: [first, second, old]).suggestedKeeper == second)
+        let tie = try version("D", modified: 100, created: 20)
+        #expect(DuplicateGroup(files: [first, second, old, tie]).suggestedKeeper == second)
     }
 
     @Test func smartSelectionUsesFileNamesThenDatesWithoutPreselectingAnything() throws {

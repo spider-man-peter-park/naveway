@@ -34,6 +34,7 @@ struct PinReplacement: Sendable {
         guard let data = try file.read(upToCount: size + 1), data.count == size,
               let source = CGImageSourceCreateWithData(data as CFData, nil),
               let identifier = CGImageSourceGetType(source), UTType(identifier as String)?.conforms(to: .image) == true,
+              identifier != UTType.png.identifier as CFString || CaptureExport.hasValidPNGChunks(data),
               CGImageSourceGetStatus(source) == .statusComplete,
               let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = info[kCGImagePropertyPixelWidth] as? Int,

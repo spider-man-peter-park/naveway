@@ -19,32 +19,8 @@ enum ScreenCapture {
         switch mode {
         case .screen: return try await captureDisplay(displayID ?? CGMainDisplayID())
         case .window: return try await captureWindow()
-        case .region: break
+        case .region: return try await captureOCRRegion()
         }
-        let files = FileManager.default
-        let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try files.createDirectory(at: directory, withIntermediateDirectories: false,
-                                  attributes: [.posixPermissions: 0o700])
-        defer { try? files.removeItem(at: directory) }
-
-        let destination = directory.appendingPathComponent("capture.png")
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        process.arguments = ["-i", "-s", "-x", "-t", "png", destination.path]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-
-        let status: Int32 = try await withCheckedThrowingContinuation { continuation in
-            process.terminationHandler = { process in
-                continuation.resume(returning: process.terminationStatus)
-            }
-            do {
-                try process.run()
-            } catch {
-                continuation.resume(throwing: error)
-            }
-        }
-        return try captureResult(at: destination, status: status, mode: mode, hasAccess: CGPreflightScreenCaptureAccess)
     }
 
     @MainActor
@@ -151,24 +127,74 @@ enum ScreenCapture {
         return try CaptureExport.png(shot.image, dpi: Double(shot.scale) * 72)
     }
 
-    @MainActor
-    static func captureStyledRegion(settings: CaptureRegionSettings, defaults: UserDefaults = .standard) async throws -> Data? {
-        let appearance = CaptureAppearance(defaults: defaults)
-        let outline = RegionSelectionOutline(defaults: defaults)
-        let includesCursor = defaults.bool(forKey: CaptureAppearance.includesCursorKey)
-        let pixels = CapturePixelInspector.Settings(
-            showsMagnifier: defaults.object(forKey: CapturePixelInspector.Settings.magnifierKey) as? Bool ?? true,
-            includesHexPrefix: defaults.object(forKey: CaptureAppearance.includesHexPrefixKey) as? Bool ?? true)
-        return try await withNativeSelection {
-            guard let selected = try await DisplayWindowOverlay.selectRegion(in: displayScopes(), settings: settings,
-                                                                             outline: outline, pixels: pixels) else { return nil }
-            let shot = try await captureRegion(on: selected.scope, pixels: selected.pixels, includesCursor: includesCursor)
+    struct RegionOptions {
+        let settings: CaptureRegionSettings
+        let outline: RegionSelectionOutline
+        let inspector: CapturePixelInspector.Settings?
+        let includesCursor: Bool
+        let appearance: CaptureAppearance
+
+        init(screenshot settings: CaptureRegionSettings, defaults: UserDefaults) {
+            self.settings = settings
+            outline = RegionSelectionOutline(defaults: defaults)
+            inspector = CapturePixelInspector.Settings(
+                showsMagnifier: defaults.object(forKey: CapturePixelInspector.Settings.magnifierKey) as? Bool ?? true,
+                includesHexPrefix: defaults.object(forKey: CaptureAppearance.includesHexPrefixKey) as? Bool ?? true)
+            includesCursor = defaults.bool(forKey: CaptureAppearance.includesCursorKey)
+            appearance = CaptureAppearance(defaults: defaults)
+        }
+
+        init(ocr defaults: UserDefaults) {
+            // Recognize only the area explicitly dragged for this request. A saved
+            // fixed rectangle, cursor, rounded corners or shadow would change the text.
+            let saved = CaptureRegionSettings(defaults: defaults)
+            settings = CaptureRegionSettings(style: .drag, width: saved.width, height: saved.height,
+                                             ratio: .free, showsHints: saved.showsHints)
+            outline = RegionSelectionOutline(defaults: defaults)
+            inspector = nil
+            includesCursor = false
+            appearance = CaptureAppearance(radius: 0, shadow: false)
+        }
+
+        @MainActor func capture(
+            select: () async throws -> (scope: WindowPickerScope, pixels: CGRect)?,
+            read: (WindowPickerScope, CGRect, Bool) async throws -> (image: CGImage, dpi: Double)
+        ) async throws -> Data? {
+            try Task.checkCancellation()
+            guard let region = try await select() else { return nil }
+            try Task.checkCancellation()
+            let pixels = try region.scope.display.validated(region.pixels)
+            let shot = try await read(region.scope, pixels, includesCursor)
+            try Task.checkCancellation()
             return try appearance.png(shot.image, dpi: shot.dpi)
         }
     }
 
     @MainActor
+    static func captureStyledRegion(settings: CaptureRegionSettings, defaults: UserDefaults = .standard) async throws -> Data? {
+        try await selectRegion(RegionOptions(screenshot: settings, defaults: defaults))
+    }
+
+    @MainActor
+    static func captureOCRRegion() async throws -> Data? {
+        try await selectRegion(RegionOptions(ocr: .standard))
+    }
+
+    @MainActor
+    private static func selectRegion(_ options: RegionOptions) async throws -> Data? {
+        try await withNativeSelection {
+            try await options.capture {
+                try await DisplayWindowOverlay.selectRegion(in: displayScopes(), settings: options.settings,
+                                                            outline: options.outline, pixels: options.inspector)
+            } read: { scope, pixels, includesCursor in
+                try await captureRegion(on: scope, pixels: pixels, includesCursor: includesCursor)
+            }
+        }
+    }
+
+    @MainActor
     private static func withNativeSelection<T>(_ select: () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
         guard !selectingNativeRegion else { throw CaptureAutomationSession.Failure.busy }
         guard NavewayPermission.hasScreenCaptureAccess() else { throw CaptureError.permission }
         selectingNativeRegion = true
@@ -218,22 +244,9 @@ enum ScreenCapture {
         return png
     }
 
-    static func captureResult(at destination: URL, status: Int32, mode: Mode, hasAccess: () -> Bool) throws -> Data? {
-        if FileManager.default.fileExists(atPath: destination.path) {
-            let image = try Data(contentsOf: destination)
-            if !image.isEmpty { return image }
-        }
-        if status != 0 && !hasAccess() {
-            throw CaptureError.permission
-        }
-        if mode == .screen { throw CaptureError.noImage(status) }
-        return nil
-    }
-
     private enum CaptureError: LocalizedError {
         case permission
         case noVisibleWindows
-        case noImage(Int32)
 
         var errorDescription: String? {
             switch self {
@@ -241,8 +254,6 @@ enum ScreenCapture {
                 "Allow screen recording for Naveway in System Settings → Privacy & Security, then reopen the app."
             case .noVisibleWindows:
                 "No eligible windows are visible. Open a window and try again."
-            case .noImage(let status):
-                "The display capture produced no image (exit status \(status))."
             }
         }
     }

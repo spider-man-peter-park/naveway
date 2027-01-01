@@ -224,6 +224,8 @@ enum AnnotationDrawing {
         guard arrow == .plain, length > 0 else { return }
         let head = min(length * 0.5, unit * 5), ux = dx / length, uy = dy / length
         let base = CGPoint(x: end.x - ux * head, y: end.y - uy * head)
+        // Dashes belong to the shaft. A gap at the join can erase the point.
+        context.setLineDash(phase: 0, lengths: [])
         context.move(to: CGPoint(x: base.x - uy * head * 0.5, y: base.y + ux * head * 0.5))
         context.addLine(to: end)
         context.addLine(to: CGPoint(x: base.x + uy * head * 0.5, y: base.y - ux * head * 0.5))

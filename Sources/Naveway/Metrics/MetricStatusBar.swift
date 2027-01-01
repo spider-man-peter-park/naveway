@@ -132,8 +132,10 @@ final class MetricStatusBar: NSObject, ObservableObject, NSPopoverDelegate {
     }
 
     private struct Presented {
+        enum Phase { case opening, interrupted, open }
         let id: MetricStatusItemID
         let popover: NSPopover
+        var phase: Phase = .opening
     }
 
     private var items: [MetricStatusItemID: Item] = [:]
@@ -282,6 +284,7 @@ final class MetricStatusBar: NSObject, ObservableObject, NSPopoverDelegate {
 
     func presentCommands(_ menu: NSMenu, for id: MetricStatusItemID, at origin: CGPoint) {
         guard !isStopping, commandsMenu == nil else { return }
+        if let presented, presented.phase != .open { return }
         let item = items[id]
         commandsMenu = (id, menu)
         closeDetails()
@@ -332,14 +335,24 @@ final class MetricStatusBar: NSObject, ObservableObject, NSPopoverDelegate {
     }
 
     func presentDetails(_ popover: NSPopover, for id: MetricStatusItemID, relativeTo anchor: NSView) {
-        guard !isStopping, presented == nil else { return }
+        guard !isStopping, commandsMenu == nil, presented == nil else { return }
         let openedAt = ProcessInfo.processInfo.systemUptime
         popover.delegate = self
         presented = Presented(id: id, popover: popover)
+        // AppKit can deliver workspace changes while show() lays out the
+        // content. Observe now and defer teardown until show() returns.
+        notifications.observeInterruptions(self, selector: #selector(menuInterrupted(_:)))
+        notifications.workspace.addObserver(self, selector: #selector(otherApplicationActivated(_:)),
+                                             name: NSWorkspace.didActivateApplicationNotification, object: nil)
         items[id]?.setSelected(true)
         popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
-        guard presented?.popover === popover else { return }
-        guard popover.isShown, let window = popover.contentViewController?.view.window else {
+        guard presented?.popover === popover else {
+            if popover.isShown { popover.close() }
+            return
+        }
+        let interrupted = presented?.phase == .interrupted
+        presented?.phase = .open
+        guard !interrupted, popover.isShown, let window = popover.contentViewController?.view.window else {
             closeDetails()
             return
         }
@@ -371,9 +384,6 @@ final class MetricStatusBar: NSObject, ObservableObject, NSPopoverDelegate {
                                                anchor: NavewayStatusItemAnchor.screenFrame(of: anchor)) else { return }
             self?.closeDetails()
         }
-        notifications.observeInterruptions(self, selector: #selector(menuInterrupted(_:)))
-        notifications.workspace.addObserver(self, selector: #selector(otherApplicationActivated(_:)),
-                                             name: NSWorkspace.didActivateApplicationNotification, object: nil)
         window.makeKey()
     }
 
@@ -397,6 +407,10 @@ final class MetricStatusBar: NSObject, ObservableObject, NSPopoverDelegate {
 
     func closeDetails() {
         guard let closing = presented else { return }
+        guard closing.phase == .open else {
+            presented?.phase = .interrupted
+            return
+        }
         release(closing)
     }
 

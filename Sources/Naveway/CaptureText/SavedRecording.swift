@@ -23,7 +23,7 @@ extension RecordingHandoffFile {
 
     private var shareType: UTType? {
         let ext = url.pathExtension.lowercased()
-        return ext == "m4a" ? .mpeg4Audio : VideoRecordingFormat(rawValue: ext)?.contentType
+        return ext == "m4a" ? RecordingDrafts.audioContentType : VideoRecordingFormat(rawValue: ext)?.contentType
     }
 
     func shareProvider(onFailure: @escaping @MainActor @Sendable () -> Void) -> NSItemProvider? {

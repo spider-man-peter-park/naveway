@@ -3,6 +3,43 @@ import Testing
 @testable import Naveway
 
 struct TranslationMarkdownPreviewTests {
+    @MainActor @Test func changingOnlyCodeNormalizationResetsCopyFeedback() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let first = TranslationMarkdownPreview.CodeBlock(language: "text", text: "\u{ac00}", complete: true)
+        let second = TranslationMarkdownPreview.CodeBlock(language: "text", text: "\u{1100}\u{1161}", complete: true)
+        #expect(first.text == second.text)
+        #expect(first != second)
+        for block in [first, second] {
+            #expect(block.copy(to: board))
+            let copied = try #require(board.string(forType: .string))
+            #expect(copied.utf8.elementsEqual(block.text.utf8))
+        }
+    }
+
+    @MainActor @Test func indentedExampleFencesDoNotCloseStreamingCodeOrCutOffCopiedLines() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let revision = board.changeCount
+        for marker in ["```", "~~~~"] {
+            let partial = "  \(marker)swift meta\r\n    first\r\n    \(marker)\r\n\tlast"
+            let expected = "  first\n  \(marker)\n  last"
+            let lines = TranslationMarkdownPreview.lines(in: partial)
+            #expect(lines == [.code(.init(language: "swift", text: expected, complete: false))])
+            if case .code(let block) = lines.first {
+                #expect(!block.copy(to: board))
+                #expect(board.changeCount == revision)
+            }
+        }
+        let full = "  ~~~swift\n    first\n\t~~~\n\tlast\n   ~~~~\t"
+        guard case .code(let block) = TranslationMarkdownPreview.lines(in: full).first else {
+            Issue.record("Expected a Swift code block")
+            return
+        }
+        #expect(block.copy(to: board))
+        #expect(board.string(forType: .string) == "  first\n  ~~~\n  last")
+    }
+
     @Test func nestedQuotesAndSeparatorsRespectCodeAndPlainText() {
         let source = "> **Quote**\n> > Deeper\n>\n- - -\n***\n___\n- Item\n1 > 2\n~~~txt\n> text\n---\n~~~"
         #expect(TranslationMarkdownPreview.lines(in: source) == [

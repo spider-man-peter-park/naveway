@@ -134,7 +134,7 @@ enum WindowSetCapture {
             config.height = height
             config.showsCursor = includesCursor
             config.ignoreShadowsSingleWindow = true
-            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            let image = try await PinnedDisplayCapture.captureImage(contentFilter: filter, configuration: config)
             try request.validate()
             guard image.width == width, image.height == height else { throw WindowSetCaptureError.unavailable }
             return (image, Double(scale))

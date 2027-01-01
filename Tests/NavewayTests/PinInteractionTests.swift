@@ -272,6 +272,35 @@ struct PinInteractionTests {
                                       image: image, view: view, angle: 0, flipped: false) == nil)
     }
 
+    @MainActor @Test func zoomedPinOCRDoesNotReadBeyondTheVisibleDrag() async throws {
+        _ = NSApplication.shared
+        let size = CGSize(width: 300, height: 140)
+        let display = NSImage(cgImage: try image(), size: size)
+        var crops = [CGSize]()
+        let pin = FloatingPin(media: .image(display), title: "Visible crop") { pixels in
+            crops.append(CGSize(width: pixels.width, height: pixels.height))
+            return "Visible text"
+        }
+        let canvas = PinCanvas.Canvas(pin: pin, image: display)
+        let panel = NSPanel(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless,
+                            backing: .buffered, defer: true)
+        panel.contentView = canvas
+        func mouse(_ type: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(with: type, location: canvas.convert(CGPoint(x: x, y: y), to: nil),
+                modifierFlags: [], timestamp: 0, windowNumber: panel.windowNumber, context: nil,
+                eventNumber: 1, clickCount: 1, pressure: 1))
+        }
+        pin.viewport.magnify(by: 2, at: CGPoint(x: 150, y: 70), image: size, view: size, angle: 0)
+        pin.beginRegionRecognition()
+        canvas.mouseDown(with: try mouse(.leftMouseDown, 200, 90))
+        canvas.mouseDragged(with: try mouse(.leftMouseDragged, 390, 175))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, 390, 175))
+        for _ in 0..<100 where pin.recognizing { await Task.yield() }
+        #expect(crops == [CGSize(width: 100, height: 50)])
+        #expect(!pin.selectingRegion && pin.recognizedText == "Visible text")
+        #expect(!panel.isVisible)
+    }
+
     @MainActor @Test func imageSelectionCropsExactSourcePixelsAcrossRotationsAndFlips() throws {
         let size = CGSize(width: 400, height: 212)
         let selection = CGRect(x: 280, y: 68, width: 64, height: 64)
@@ -713,6 +742,38 @@ struct PinInteractionTests {
         pin.receiveHTMLText("a browser-normalized version")
         #expect(pin.copyText(to: output))
         #expect(output.string(forType: .string) == plain)
+    }
+
+    @MainActor @Test func clipboardHTMLRespectsByteOrderAndStripsOnlyTheTransportMarkers() throws {
+        let html = " \t\n<pre>café · 中文 👩🏻‍💻<br>e\u{301}</pre>\n "
+        for encoding in [String.Encoding.utf8, .utf16, .utf16LittleEndian, .utf16BigEndian, .utf32] {
+            let item = NSPasteboardItem()
+            let bytes = try #require((html + "\0").data(using: encoding))
+            let mark = encoding == .utf8 ? Data([0xef, 0xbb, 0xbf]) : Data()
+            try #require(item.setData(mark + bytes, forType: .html))
+            try #require(item.setString("Plain text", forType: .string))
+            guard case .html(let decoded) = FormattedPinText.read(from: item) else {
+                Issue.record("Could not decode HTML for \(encoding)")
+                continue
+            }
+            #expect(decoded.markup.utf8.elementsEqual(html.utf8))
+            #expect(decoded.plainText == "Plain text")
+        }
+    }
+
+    @MainActor @Test func invalidClipboardHTMLCannotMaskTheUsablePlainRepresentation() throws {
+        let source = NSPasteboard.withUniqueName()
+        defer { source.releaseGlobally() }
+        for data in [Data("<b>bad\0markup</b>".utf8), Data([60, 0, 97, 0, 62]), Data([0, 0, 0])] {
+            source.clearContents()
+            let item = NSPasteboardItem()
+            try #require(item.setData(data, forType: .html))
+            try #require(item.setString("Plain text", forType: .string))
+            try #require(source.writeObjects([item]))
+            let content = try PinLibrary.readClipboardMedia(source)
+            guard case .text(let text) = content.media else { Issue.record("Broken HTML won"); continue }
+            #expect(text == "Plain text")
+        }
     }
 
     @MainActor @Test func rtfClipboardRetainsNativeFontAndColor() throws {

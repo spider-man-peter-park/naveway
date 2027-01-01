@@ -157,6 +157,130 @@ struct ScrollStitchTests {
         #expect(repeated.image === original)
     }
 
+    @Test func panoramaUsesDistinctMarksInOneSmallPartOfALargelyBlankPage() throws {
+        func page(_ dx: Int, _ dy: Int, single: Bool = false, changed: Bool = false) throws -> CGImage {
+            try makeImage(width: 396, height: 324) { x, y in
+                let x = x + dx, y = y + dy
+                if (63...66).contains(x), (50...54).contains(y) { return [0, 80, 180, 255] }
+                if !single, (76...80).contains(x), (60...63).contains(y) { return [60, 160, 15, 255] }
+                if changed, x == 90, y == 94 { return [40, 40, 40, 255] }
+                return [255, 255, 255, 255]
+            }
+        }
+        let first = try page(0, 0)
+        let moved = try page(21, 15)
+        var composite = try ScrollComposite(first)
+        #expect(throws: ScrollStitch.StitchError.overlap) { try composite.append(page(21, 15, changed: true)) }
+        #expect(composite.image === first)
+        #expect(try composite.append(moved) == .extended)
+        #expect(composite.image.width == 417 && composite.image.height == 339)
+        let reused = try #require(composite.image.cropping(to: CGRect(x: 21, y: 15, width: 396, height: 324)))
+        #expect(try ScrollStitch.samePixels(reused, moved))
+        #expect(try composite.append(first) == .revisited)
+
+        var isolated = try ScrollComposite(page(0, 0, single: true))
+        #expect(throws: ScrollStitch.StitchError.overlap) { try isolated.append(page(21, 15, single: true)) }
+    }
+
+    @Test func panoramaCanDisambiguateDenseTableRulesUsingCellContents() throws {
+        let width = 660, height = 510
+        func table(_ populated: Bool) throws -> CGImage {
+            try makeImage(width: width + 48, height: height + 28) { x, y in
+                let column = x % 14, row = y % 13
+                if column == 0 || row == 0 { return [218, 218, 218, 255] }
+                if populated && (5...10).contains(column) && (5...9).contains(row) {
+                    return [UInt8(x / 14), 64, UInt8(y / 13), 255]
+                }
+                return [255, 255, 255, 255]
+            }
+        }
+        let a = CGRect(x: 0, y: 0, width: width, height: height)
+        let b = a.offsetBy(dx: 37, dy: 19)
+        let page = try table(true)
+        let original = try #require(page.cropping(to: a))
+        let next = try #require(page.cropping(to: b))
+        var panorama = try ScrollComposite(original)
+        #expect(try panorama.append(next) == .extended)
+        #expect(try panorama.append(original) == .revisited)
+        let restored = try #require(panorama.image.cropping(to: b))
+        #expect(try ScrollStitch.samePixels(restored, next))
+        let blank = try table(false)
+        let first = try #require(blank.cropping(to: a))
+        let second = try #require(blank.cropping(to: b))
+        var ambiguous = try ScrollComposite(first)
+        #expect(throws: ScrollStitch.StitchError.overlap) { try ambiguous.append(second) }
+        #expect(ambiguous.image === first)
+    }
+
+    @Test func panoramaReverseStepCanCrossRegularlySpacedCellGaps() throws {
+        // In this table a uniform sample of some overlaps hits only backgrounds.
+        let page = try #require(ScrollStitch.bitmap(width: 1730, height: 1141))
+        page.setFillColor(gray: 1, alpha: 1)
+        page.fill(CGRect(x: 0, y: 0, width: page.width, height: page.height))
+        for row in 0...(page.height / 13) {
+            for column in 0...(page.width / 20) {
+                let x = 20 * column, y = 13 * row
+                page.setFillColor(gray: 0.9, alpha: 1)
+                page.fill(CGRect(x: x, y: y, width: 20, height: 1))
+                page.fill(CGRect(x: x, y: y, width: 1, height: 13))
+                page.setFillColor(red: CGFloat(column % 11) / 12, green: CGFloat((row + column) % 7) / 10,
+                                  blue: CGFloat(row % 19) / 20, alpha: 1)
+                page.fill(CGRect(x: x + 6, y: y + 5, width: 7, height: 4))
+                page.fill(CGRect(x: x + 15, y: y + 5, width: 2, height: 1 + row % 5))
+            }
+        }
+        let sheet = try #require(page.makeImage())
+        let view = CGRect(x: 285, y: 237, width: 1180, height: 765)
+        let original = try #require(sheet.cropping(to: view))
+        let moved = try #require(sheet.cropping(to: view.offsetBy(dx: -101, dy: -23)))
+        let delta = try ScrollStitch.panoramaOffset(previous: original, next: moved)
+        #expect(delta == PanoramaOffset(x: -101, y: -23))
+    }
+
+    @Test func panoramaUsesSparseCellDetailsWhenAllRegularSamplesHitGridLinesOrGaps() throws {
+        let page = try #require(ScrollStitch.bitmap(width: 1100, height: 860))
+        page.setFillColor(gray: 1, alpha: 1)
+        page.fill(CGRect(x: 0, y: 0, width: page.width, height: page.height))
+        page.setFillColor(gray: 0.78, alpha: 1)
+        for position in stride(from: 0, to: page.width, by: 12) {
+            page.fill(CGRect(x: position, y: 0, width: 1, height: page.height))
+            page.fill(CGRect(x: 0, y: position, width: page.width, height: 1))
+        }
+        let first = CGRect(x: 110, y: 140, width: 830, height: 645)
+        let second = first.offsetBy(dx: 37, dy: 29)
+        let empty = try #require(page.makeImage())
+        let blank = try #require(empty.cropping(to: first))
+        let shifted = try #require(empty.cropping(to: second))
+        #expect(throws: ScrollStitch.StitchError.overlap) {
+            try ScrollStitch.panoramaOffset(previous: blank, next: shifted)
+        }
+
+        func marks(distinct: Bool) throws -> CGImage {
+            for (row, y) in stride(from: 7, to: page.height, by: 108).enumerated() {
+                for (column, x) in stride(from: 13, to: page.width, by: 108).enumerated() {
+                    let red = distinct ? CGFloat((column * 7 + 3) % 26) / 26 : CGFloat(column + 1) / 50
+                    let green = distinct ? CGFloat((row * 11 + 5) % 26) / 26 : CGFloat(row + 1) / 50
+                    page.setFillColor(red: red, green: green, blue: 0.32, alpha: 1)
+                    page.fill(CGRect(x: x, y: y, width: 3, height: 4))
+                }
+            }
+            return try #require(page.makeImage())
+        }
+        // Neighbouring colors within the rounding tolerance must still count as ambiguous.
+        let faint = try marks(distinct: false)
+        let low = try #require(faint.cropping(to: first))
+        let lowShifted = try #require(faint.cropping(to: second))
+        #expect(throws: ScrollStitch.StitchError.overlap) {
+            try ScrollStitch.panoramaOffset(previous: low, next: lowShifted)
+        }
+        // These cell contents identify both axes even though they occupy less than 0.2% of the view.
+        let marked = try marks(distinct: true)
+        let a = try #require(marked.cropping(to: first))
+        let b = try #require(marked.cropping(to: second))
+        #expect(try ScrollStitch.panoramaOffset(previous: a, next: b) == PanoramaOffset(x: 37, y: 29))
+        #expect(try ScrollStitch.panoramaOffset(previous: b, next: a) == PanoramaOffset(x: -37, y: -29))
+    }
+
     @Test func panoramaChecksSparseRoundingWithoutAcceptingChangedContent() throws {
         func frame(_ offset: Int, rounded: Bool = false, change: Int = 0) throws -> CGImage {
             try makeImage(width: 96, height: 96) { x, y in
@@ -209,6 +333,112 @@ struct ScrollStitchTests {
         #expect(try stitch.append(frame(17)) == .revisited)
         #expect(try stitch.append(frame(0)) == .revisited)
         #expect(try ScrollStitch.samePixels(stitch.image, page))
+    }
+
+    @Test(arguments: ScrollDirection.allCases)
+    func aShortExactRepeatCannotHideALongerRoundedOverlap(direction: ScrollDirection) throws {
+        let vertical = direction.isVertical
+        func frame(_ offset: Int) throws -> CGImage {
+            try makeImage(width: vertical ? 91 : 79, height: vertical ? 79 : 91) { x, y in
+                let along = vertical ? y : x
+                let across = vertical ? x : y
+                let red = across == 3 ? 28 + 11 * ((along + offset) % 17) : 242
+                let tint = offset != 0 && across == 12 && (along == 27 || along == 58)
+                return [UInt8(red), tint ? 233 : 230, 229, 255]
+            }
+        }
+        // Scrolling 24 pixels leaves a 55-pixel overlap with one rounded
+        // pixel. The leading 21 pixels are also an exact match at offset 58.
+        let first = try frame(0)
+        var stitch = try ScrollComposite(first, direction: direction)
+        #expect(throws: ScrollStitch.StitchError.overlap) { try stitch.append(frame(24)) }
+        #expect(stitch.image === first)
+    }
+
+    @Test func comparisonBudgetCountsTheOverlappingPixelsOnEachAxis() throws {
+        let lines = (0..<96).map(UInt64.init)
+        let reversed = Array(lines.reversed())
+        // Sixteen short matches cover 504 lines. The fixed cross-axis size
+        // makes eight full frames equivalent to 768 lines of comparisons.
+        let short = try ScrollOverlap.candidates(lines, reversed) { length, _ in length <= 39 }
+        #expect(short == Array(24...39))
+        #expect(throws: ScrollStitch.StitchError.overlap) {
+            _ = try ScrollOverlap.candidates(lines, reversed) { length, _ in length >= 54 && length <= 66 }
+        }
+    }
+
+    @Test(arguments: ScrollDirection.allCases)
+    func shortTraceCandidatesDoNotCrowdOutTheOnlyMatchingFrame(direction: ScrollDirection) throws {
+        let vertical = direction.isVertical
+        func frame(_ offset: Int, tint: UInt8) throws -> CGImage {
+            try makeImage(width: vertical ? 91 : 193, height: vertical ? 193 : 91) { x, y in
+                let index = vertical ? y : x
+                let across = vertical ? x : y
+                let row = index + offset
+                let trace = 25 + (row * 47 + row / 11 * 6) % 170
+                let background = across == 0 && index == 96 ? tint : 242
+                return [across == 45 ? UInt8(trace) : background, 230, 229, 255]
+            }
+        }
+        let first = try frame(0, tint: 242)
+        let next = try frame(26, tint: 245)
+        var stitch = try ScrollComposite(first, direction: direction)
+        #expect(try stitch.append(next) == .extended)
+        #expect(stitch.image.width == (vertical ? 91 : 219))
+        #expect(stitch.image.height == (vertical ? 219 : 91))
+        #expect(try stitch.append(first) == .revisited)
+    }
+
+    @Test(arguments: ScrollDirection.allCases)
+    func damagedTraceCannotBeMistakenForAReverseStep(direction: ScrollDirection) throws {
+        let vertical = direction.isVertical
+        func frame(_ offset: Int, damaged: Bool) throws -> CGImage {
+            try makeImage(width: vertical ? 173 : 79, height: vertical ? 79 : 173) { x, y in
+                let index = vertical ? y : x
+                let across = vertical ? x : y
+                let row = index + offset
+                // At displacement -45 the thin trace is a near match. Only the
+                // real +23 displacement includes the changed margin pixel.
+                if across == 0 && index == 39 && damaged { return [5, 230, 229, 255] }
+                let red = across == 86 ? 25 + (row * 47 + row / 11 * 6) % 170 : 242
+                return [UInt8(red), 230, 229, 255]
+            }
+        }
+        let first = try frame(0, damaged: false)
+        var stitch = try ScrollComposite(first, direction: direction)
+        #expect(throws: ScrollStitch.StitchError.overlap) {
+            try stitch.append(frame(23, damaged: true))
+        }
+        #expect(stitch.image === first)
+        #expect(try stitch.append(frame(23, damaged: false)) == .extended)
+    }
+
+    @Test(arguments: ScrollDirection.allCases)
+    func sparseRulesStillMatchAfterMinorColorRounding(direction: ScrollDirection) throws {
+        let vertical = direction.isVertical
+        func frame(_ offset: Int, tint: Int, damaged: Bool = false) throws -> CGImage {
+            try makeImage(width: vertical ? 172 : 144, height: vertical ? 144 : 172) { x, y in
+                let along = (vertical ? y : x) + offset
+                let across = vertical ? x : y
+                let row = along / 17
+                if along.isMultiple(of: 17), (9..<(49 + (row * 7) % 91)).contains(across) {
+                    return [UInt8(30 + (row * 37) % 140 + (across < 13 ? tint : 0)),
+                            UInt8(25 + (row * 17) % 120), 50, 255]
+                }
+                return [238, damaged && across == 2 && along == 72 ? 0 : 235, 234, 255]
+            }
+        }
+        let start = direction.prepends ? 24 : 0
+        let first = try frame(start, tint: 0)
+        var stitch = try ScrollComposite(first, direction: direction)
+        #expect(throws: ScrollStitch.StitchError.overlap) {
+            try stitch.append(frame(24 - start, tint: 2, damaged: true))
+        }
+        #expect(stitch.image === first)
+        #expect(try stitch.append(frame(24 - start, tint: 2)) == .extended)
+        #expect(stitch.image.width == (vertical ? 172 : 168))
+        #expect(stitch.image.height == (vertical ? 168 : 172))
+        #expect(try stitch.append(first) == .revisited)
     }
 
     @Test(arguments: ScrollDirection.allCases)

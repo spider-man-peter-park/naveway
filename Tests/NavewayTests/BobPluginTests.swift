@@ -146,6 +146,42 @@ struct BobPluginTests {
         }
     }
 
+    @Test func silentSystemTargetPrefersDeclaredVariantsAndReportsTheResolvedLanguage() async throws {
+        let fixture = try Fixture(kind: .translate, script: """
+            exports.supportLanguages = () => ['auto','fr','en','en-cn','zh-Hant','sr'];
+            exports.translate = (q,done) => {
+              const result = {content:{format:'plain',text:[q.from,q.to,q.detectTo].join('/')}};
+              if (q.text !== 'omitted') result.to = q.to;
+              done({result});
+            };
+            """)
+        defer { fixture.close() }
+        let store = BobPluginStore(file: fixture.root.appendingPathComponent("state/services.json"), vault: FixtureVault())
+        let package = try BobPluginArchive.read(fixture.file)
+        try await store.install(package)
+        try await store.configure(id: package.id, version: package.info.version, enabled: true, options: [:], hosts: [])
+        let adapter = try #require(try await BobWorkflowServices.translationAdapters(store: store, executable: fixture.executable).first)
+        let name = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let prefs = SilentTranslationPreferences(defaults: defaults)
+        for (system, input, text, reported) in [
+            ("en-CN", "hello", "fr/en-cn/en-cn", "en-CN"),
+            ("en-CN", "omitted", "fr/en-cn/en-cn", "en-CN"),
+            ("en-NZ", "hello", "fr/en/en", "en"),
+            ("zh-Hant-MO", "hello", "fr/zh-Hant/zh-Hant", "zh-Hant")
+        ] {
+            let request = try prefs.request(text: input, source: "fr", target: nil, preferredLanguages: [system])
+            let result = try await adapter.translate(request)
+            #expect(result.text == text)
+            #expect(result.reportedTargetLanguage == reported)
+        }
+        for (source, system) in [("en", "en-NZ"), ("fr", "sr-Latn-BA"), ("fr", "zh-Hans-US")] {
+            let request = try prefs.request(text: "hello", source: source, target: nil, preferredLanguages: [system])
+            await #expect(throws: BobPluginFailure.self) { try await adapter.translate(request) }
+        }
+    }
+
     @Test func translationNeverSubstitutesAnotherRegionOrScriptOrSendsACollapsedPair() throws {
         let fixture = try Fixture(kind: .translate, script: """
             exports.supportLanguages = () => ['auto','en','pt-br','es','sr','zh-Hans'];
@@ -291,6 +327,36 @@ struct BobPluginTests {
         #expect(!serializedEntry.contains("Complete thought"))
     }
 
+    @Test func nestedReasoningStaysOutOfStreamedAndSavedTranslations() throws {
+        let package = try Fixture(kind: .translate, script: #"""
+            function supportLanguages() { return ['en','fr']; }
+            function translate(q, done) {
+              const a = 'Bon<think>Outer <think>inner</think> tail';
+              const b = a + '</think>jour<think>check</think> !';
+              q.onStream({thinkInfo:{splitThinkTag:true},content:{format:'markdown',text:a + '</thi'}});
+              q.onStream({content:{text:b}});
+              done({result:{content:{format:'markdown',text:q.text === 'unfinished' ? a : b}}});
+            }
+            """#)
+        defer { package.close() }
+        var job = BobJob(service: try package.service(), inspect: false)
+        job.to = "fr"
+        job.text = "Hello"
+        var updates: [TranslationComparisonPayload] = []
+        let reply = try BobPluginWorker.evaluate(job, onProgress: { updates.append($0) })
+        #expect(updates.map(\.text) == ["Bon", "Bonjour !"])
+        #expect(updates.map(\.reasoning) == ["Outer inner tail", "Outer inner tail\ncheck"])
+        #expect(reply.text == "Bonjour !")
+        #expect(reply.reasoning == "Outer inner tail\ncheck")
+        var history = TranslationHistory()
+        history.record(source: job.text, result: try #require(reply.text), provider: "Test", language: "fr")
+        #expect(history.exportMarkdown(.history).hasSuffix("> Bonjour !\n"))
+
+        job.text = "unfinished"
+        let incomplete = try BobPluginWorker.evaluate(job)
+        #expect(incomplete.text == nil && incomplete.error == "The plugin returned an unfinished reasoning block.")
+    }
+
     @Test func splitThinkTagRequiresAnOptInAndPreservesLegacyAndLinesFormats() throws {
         let package = try Fixture(kind: .translate, script: #"""
             function supportLanguages() { return ['en','fr']; }
@@ -302,6 +368,7 @@ struct BobPluginTests {
                 literal:{content:{text:tag + 'Bonjour'}},
                 lines:{content:{format:'lines',text:tag + 'Bonjour'}, thinkInfo:{...split,content:'Separate thought'}},
                 unfinished:{content:{text:'<think>hidden'},thinkInfo:split},
+                unmatched:{content:{text:'hidden</think>Bonjour'},thinkInfo:split},
                 empty:{thinkInfo:{content:'Thinking without an answer'}},
                 bounded:{content:{text:'Bonjour'},thinkInfo:{content:'A'.repeat(65535) + '😀tail'}}
               };
@@ -323,6 +390,8 @@ struct BobPluginTests {
         #expect(lines.text == literal.text && lines.reasoning == "Separate thought")
         let unfinished = try reply("unfinished")
         #expect(unfinished.text == nil && unfinished.error == "The plugin returned an unfinished reasoning block.")
+        let unmatched = try reply("unmatched")
+        #expect(unmatched.text == nil && unmatched.error == unfinished.error)
         let empty = try reply("empty")
         #expect(empty.text == nil && empty.error == "The provider returned reasoning without a translation.")
         let bounded = try reply("bounded")
@@ -352,6 +421,49 @@ struct BobPluginTests {
             Issue.record("An audio result URL must still require its HTTPS host grant.")
         } catch {
             #expect(error.localizedDescription.contains("HTTPS permission"))
+        }
+    }
+
+    @Test func emptyTopLevelOCRListKeepsStructuredTextAndOverlayPositions() async throws {
+        let fixture = try Fixture(kind: .ocr, script: """
+            function supportLanguages() { return ['en']; }
+            function supportBoundingBox() { return true; }
+            function ocr(q, done) {
+              const boundingBox = {points:[{x:0,y:0},{x:1,y:0},{x:1,y:.25},{x:0,y:.25}]};
+              const paragraphInfos = [{texts:[{text:'Open', boundingBox}]}, {texts:[{text:'Save'}]}];
+              done({result:{texts:[], regionInfos:[{paragraphInfos}]}});
+            }
+            """)
+        defer { fixture.close() }
+        var job = BobJob(service: try fixture.service(), inspect: false)
+        job.image = Data([1])
+        job.wantsOCRLayout = true
+        let reply = try await BobPluginRunner.invoke(job, executable: fixture.executable)
+        let layout = try #require(reply.ocrLayout)
+        #expect(layout.textByParagraph == "Open\n\nSave")
+        let recognized = ImageTranslationRecognition(layout: layout)
+        #expect(recognized.regions.map(\.source) == ["Open"])
+        #expect(recognized.regions.first?.bounds == CGRect(x: 0, y: 0.75, width: 1, height: 0.25))
+        #expect(recognized.hasUnpositionedText)
+        job.wantsOCRLayout = false
+        let plain = try await BobPluginRunner.invoke(job, executable: fixture.executable)
+        #expect(plain.text == "Open\nSave")
+    }
+
+    @Test func malformedTopLevelOCRListCannotMasqueradeAsAnEmptyList() throws {
+        let fixture = try Fixture(kind: .ocr, script: """
+            function supportLanguages() { return ['en']; }
+            function ocr(q, done) {
+              done({result:{texts:{length:0}, regionInfos:[{paragraphInfos:[{texts:[{text:'wrong'}]}]}]}});
+            }
+            """)
+        defer { fixture.close() }
+        var job = BobJob(service: try fixture.service(), inspect: false)
+        job.image = Data([1])
+        for layout in [false, true] {
+            job.wantsOCRLayout = layout
+            let reply = try BobPluginWorker.evaluate(job)
+            #expect(reply.text == nil && reply.ocrLayout == nil && reply.error == "Missing OCR lines.")
         }
     }
 
@@ -793,6 +905,7 @@ struct BobPluginTests {
 private final class FixtureVault: BobSecretVault, @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [String: [String: String]] = [:]
+    private var reads = 0
     private let refusedValue: String?
     private let onSave: (@Sendable () throws -> Void)?
     init(refusing value: String? = nil, onSave: (@Sendable () throws -> Void)? = nil) {
@@ -800,7 +913,13 @@ private final class FixtureVault: BobSecretVault, @unchecked Sendable {
         self.onSave = onSave
     }
     var isEmpty: Bool { lock.withLock { entries.isEmpty } }
-    func load(account: String) throws -> [String: String] { lock.withLock { entries[account] ?? [:] } }
+    var readCount: Int { lock.withLock { reads } }
+    func load(account: String) throws -> [String: String] {
+        lock.withLock {
+            reads += 1
+            return entries[account] ?? [:]
+        }
+    }
     func save(_ secrets: [String: String], account: String) throws {
         if let refusedValue, secrets.values.contains(refusedValue) { throw CocoaError(.fileWriteNoPermission) }
         try onSave?()
@@ -810,6 +929,113 @@ private final class FixtureVault: BobSecretVault, @unchecked Sendable {
 }
 
 extension BobPluginTests {
+    @Test func cancelledPluginWorkSkipsCredentialReadsAndWorkerSetup() async throws {
+        let fixture = try Fixture(kind: .translate, script: "exports.supportLanguages=()=>['en','fr'];")
+        defer { fixture.close() }
+        let package = try BobPluginArchive.read(fixture.file)
+        let vault = FixtureVault()
+        let store = BobPluginStore(file: fixture.root.appendingPathComponent("services.json"), vault: vault)
+        try await store.installNew(package)
+        try await store.configure(id: package.id, version: package.info.version, enabled: true,
+                                  options: ["secret": "fixture-only"], hosts: [], rememberSecrets: true)
+        let job = try await store.runnable(id: package.id, kind: .translate)
+        try #require(job.sessionOptions["secret"] == "fixture-only" && vault.readCount > 0)
+        let before = vault.readCount
+        for operation in ["translate", "validate", "invoke"] {
+            let task = Task {
+                withUnsafeCurrentTask { $0?.cancel() }
+                switch operation {
+                case "translate": _ = try await store.runnable(id: package.id, kind: .translate)
+                case "validate": _ = try await store.validationJob(id: package.id, version: package.info.version)
+                default: _ = try await BobPluginRunner.invoke(job, executable: nil)
+                }
+            }
+            await #expect(throws: CancellationError.self) { try await task.value }
+        }
+        #expect(vault.readCount == before)
+    }
+
+    @Test func reinstallingTheSameVersionInvalidatesEveryOldSettingsAction() async throws {
+        let fixture = try Fixture(kind: .translate, script: "exports.supportLanguages=()=>['en','fr'];")
+        defer { fixture.close() }
+        let package = try BobPluginArchive.read(fixture.file)
+        let store = BobPluginStore(file: fixture.root.appendingPathComponent("services.json"), vault: FixtureVault())
+        try await store.installNew(package)
+        let old = try #require(try await store.list().first)
+        try await store.remove(id: old.id)
+        try await store.installNew(package)
+        let version = package.info.version
+        try await store.configure(id: package.id, version: version, enabled: true,
+                                  options: ["prefix": "current"], hosts: ["current.invalid"])
+        let current = try #require(try await store.list().first)
+        #expect(current.installationID != old.installationID)
+        await #expect(throws: BobPluginFailure.self) {
+            _ = try await store.credentials(id: old.id, version: version, expected: old.installation)
+        }
+        await #expect(throws: BobPluginFailure.self) {
+            _ = try await store.validationJob(id: old.id, version: version, expected: old.installation)
+        }
+        await #expect(throws: BobPluginFailure.self) {
+            _ = try await store.runnable(id: old.id, kind: .translate, expected: old.installation)
+        }
+        await #expect(throws: BobPluginFailure.self) {
+            try await store.configure(id: old.id, version: version, enabled: false, options: [:], hosts: [], expected: old.installation)
+        }
+        await #expect(throws: BobPluginFailure.self) { try await store.remove(id: old.id, expected: old.installation) }
+        let remaining = try #require(try await store.list().first)
+        #expect(remaining.installationID == current.installationID)
+        #expect(remaining.enabled && remaining.hosts == ["current.invalid"] && remaining.options["prefix"] == "current")
+        let validated = try await store.validationJob(id: current.id, version: version, expected: current.installation)
+        #expect(validated.service.installation == current.installation)
+        try await store.remove(id: current.id, expected: current.installation)
+        #expect(try await store.list().isEmpty)
+    }
+
+    @Test func reviewedCompatibleUpdateCarriesInMemoryOptionsUntilRelaunch() async throws {
+        let script = "exports.supportLanguages=()=>['en','fr'];"
+        let first = try Fixture(kind: .translate, script: script, version: "1.0")
+        defer { first.close() }
+        let next = try Fixture(kind: .translate, script: script, version: "1.1")
+        defer { next.close() }
+        let file = first.root.appendingPathComponent("services.json")
+        let vault = FixtureVault()
+        let store = BobPluginStore(file: file, vault: vault)
+        let base = try BobPluginArchive.read(first.file)
+        try await store.installNew(base)
+        try await store.configure(id: base.id, version: "1.0", enabled: true,
+                                  options: ["secret": "memory-only"], hosts: [])
+        let installed = try #require(try await store.list().first)
+        let review = BobUpdateReview(installed: installed, package: try BobPluginArchive.read(next.file), source: "local")
+        try await store.apply(review, confirmScopeChanges: false)
+        let updated = try #require(try await store.list().first)
+        #expect(updated.installation != installed.installation)
+        #expect(try await store.credentials(id: base.id, version: "1.1", expected: updated.installation) == ["secret": "memory-only"])
+        #expect(try !Data(contentsOf: file).contains(Data("memory-only".utf8)))
+        #expect(vault.isEmpty)
+        let reopened = BobPluginStore(file: file, vault: vault)
+        #expect(try await reopened.credentials(id: base.id, version: "1.1").isEmpty)
+    }
+
+    @Test func sessionOptionsBelongToTheInstallationAcrossStoreRefreshes() async throws {
+        let fixture = try Fixture(kind: .translate, script: "exports.supportLanguages=()=>['en','fr'];")
+        defer { fixture.close() }
+        let package = try BobPluginArchive.read(fixture.file)
+        let file = fixture.root.appendingPathComponent("services.json")
+        let store = BobPluginStore(file: file, vault: FixtureVault())
+        try await store.installNew(package)
+        let version = package.info.version
+        try await store.configure(id: package.id, version: version, enabled: true,
+                                  options: ["secret": "fixture-only"], hosts: [])
+        #expect(try await store.credentials(id: package.id, version: version) == ["secret": "fixture-only"])
+        let restarted = BobPluginStore(file: file, vault: FixtureVault())
+        try await restarted.remove(id: package.id)
+        try await restarted.installNew(package)
+        try await restarted.configure(id: package.id, version: version, enabled: true, options: [:], hosts: [])
+        #expect(try await store.credentials(id: package.id, version: version).isEmpty)
+        #expect(try await store.validationJob(id: package.id, version: version).sessionOptions.isEmpty)
+        #expect(try await store.runnable(id: package.id, kind: .translate).sessionOptions.isEmpty)
+    }
+
     @Test func backupRejectsAnExternalOptionChangeAfterPreview() async throws {
         let fixture = try Fixture(kind: .translate, script: "exports.supportLanguages=()=>['en','fr'];")
         defer { fixture.close() }

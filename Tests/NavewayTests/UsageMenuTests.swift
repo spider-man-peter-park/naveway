@@ -260,26 +260,53 @@ struct UsageMenuTests {
 
     private final class SessionPopover: NSPopover {
         private var visible = false
+        var duringShow: (() -> Void)?
         override var isShown: Bool { visible }
 
         override func show(relativeTo positioningRect: NSRect, of positioningView: NSView,
                            preferredEdge: NSRectEdge) {
+            duringShow?()
             visible = true
         }
 
         override func close() { visible = false }
     }
 
-    @MainActor private func openDetails(_ bar: MetricStatusBar, in window: NSPanel) throws -> NSPopover {
+    @MainActor private func openDetails(_ bar: MetricStatusBar, in window: NSPanel,
+                                        interrupt: (() -> Void)? = nil) throws -> NSPopover {
         let anchor = try #require(window.contentView)
         let controller = NSViewController()
         controller.view = NSView(frame: anchor.bounds)
         anchor.addSubview(controller.view)
         let popover = SessionPopover()
+        popover.duringShow = interrupt
         popover.contentViewController = controller
         bar.presentDetails(popover, for: .codex(.weekly), relativeTo: anchor)
-        try #require(popover.isShown)
+        if interrupt == nil { try #require(popover.isShown) }
         return popover
+    }
+
+    @MainActor @Test func interruptionsDuringInitialLayoutCannotLeaveAnOrphanedPopover() throws {
+        let centers = MetricMenuNotifications(workspace: NotificationCenter(), session: NotificationCenter(),
+                                              application: NotificationCenter())
+        let bar = MetricStatusBar(notifications: centers)
+        let window = panel()
+        defer { bar.stop(); window.simulateDisplay = false }
+        for (center, name) in [(centers.workspace, NSWorkspace.activeSpaceDidChangeNotification),
+                               (centers.workspace, NSWorkspace.willSleepNotification),
+                               (centers.session, MetricMenuNotifications.screenLock),
+                               (centers.application, NSApplication.didHideNotification)] {
+            let interrupted = try openDetails(bar, in: window) {
+                center.post(name: name, object: nil)
+                center.post(name: name, object: nil)
+            }
+            #expect(!interrupted.isShown && interrupted.delegate == nil && interrupted.contentViewController == nil)
+            bar.closeDetails()
+            let current = try openDetails(bar, in: window)
+            bar.popoverDidClose(Notification(name: NSPopover.didCloseNotification, object: interrupted))
+            #expect(current.isShown)
+            bar.closeDetails()
+        }
     }
 
     @MainActor @Test func workspaceInterruptionsReleaseDetailsAndPermitImmediateReopening() throws {

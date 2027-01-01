@@ -1,6 +1,6 @@
 {
   "identifier": "io.github.naveway.qwen.mt.singapore.translation",
-  "version": "1.0.1",
+  "version": "1.0.3",
   "name": "Qwen-MT (Singapore)",
   "category": "translate",
   "author": "Naveway contributors",

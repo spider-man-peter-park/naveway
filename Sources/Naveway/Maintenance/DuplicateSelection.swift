@@ -5,18 +5,23 @@ extension DuplicateGroup {
     var suggestedKeeper: InventoryItem {
         let originals = files.filter { !Self.hasCopySuffix($0.url) }
         let eligible = originals.isEmpty ? files : originals
-        let newest = eligible.max { ($0.modifiedSeconds, $0.modifiedNanoseconds) < ($1.modifiedSeconds, $1.modifiedNanoseconds) }!
-        let matches = eligible.filter {
-            $0.modifiedSeconds == newest.modifiedSeconds && $0.modifiedNanoseconds == newest.modifiedNanoseconds
-        }
-        let latestCreation = eligible.map(\.created).max()
-        if let both = matches.first(where: { $0.created == latestCreation }) { return both }
-        // A stable path order resolves equal timestamps in the scan.
-        return matches.min { $0.created < $1.created } ?? newest
+        // Compare creation dates only when the modification dates tie. The first
+        // path in scan order wins if both timestamps match.
+        return eligible.max {
+            ($0.modifiedSeconds, $0.modifiedNanoseconds, $0.created)
+                < ($1.modifiedSeconds, $1.modifiedNanoseconds, $1.created)
+        }!
     }
 
     static func hasCopySuffix(_ url: URL) -> Bool {
-        let name = url.deletingPathExtension().lastPathComponent
+        var stem = url.deletingPathExtension()
+        if stem.pathExtension.lowercased() == "tar" {
+            switch url.pathExtension.lowercased() {
+            case "gz", "bz2", "xz", "zst", "z", "lz", "lz4", "lzma", "br": stem.deletePathExtension()
+            default: break
+            }
+        }
+        let name = stem.lastPathComponent
         if name.hasSuffix("的副本") { return true }
         guard let split = name.lastIndex(where: { $0.isWhitespace || $0 == "-" || $0 == "_" }),
               split != name.startIndex else { return false }
@@ -65,11 +70,14 @@ struct DuplicateSelection {
     var selectedBytes: Int64 { selected.values.reduce(0) { $0 + $1.bytes } }
     private let report: DuplicateReport
     private(set) var visible: DuplicateReport
+    private var visibleGroups: [URL: DuplicateGroup] = [:]
     var filters = DuplicateFilters() {
         didSet {
             guard filters != oldValue else { return }
             clear()
             visible = filters.apply(to: report)
+            visibleGroups.removeAll(keepingCapacity: true)
+            for group in visible.groups { visibleGroups[group.id] = group }
         }
     }
 
@@ -78,7 +86,20 @@ struct DuplicateSelection {
     init(_ report: DuplicateReport) {
         self.report = report
         visible = report
-        for group in report.groups { keepers[group.id] = group.suggestedKeeper }
+        for group in report.groups {
+            keepers[group.id] = group.suggestedKeeper
+            visibleGroups[group.id] = group
+        }
+    }
+
+    // A delayed list action can outlive a filter or rescan. The first path
+    // identifies a group in SwiftUI but does not identify a version of its files.
+    private func isVisible(_ group: DuplicateGroup) -> Bool {
+        !group.files.isEmpty && visibleGroups[group.id] == group
+    }
+
+    private func isCurrent(_ candidate: DuplicateReport) -> Bool {
+        candidate.folders.items == visible.folders.items && candidate.groups == visible.groups
     }
 
     func keeper(in group: DuplicateGroup) -> InventoryItem {
@@ -86,13 +107,13 @@ struct DuplicateSelection {
     }
 
     mutating func keep(_ item: InventoryItem, in group: DuplicateGroup) {
-        guard group.files.contains(item) else { return }
+        guard isVisible(group), group.files.contains(item) else { return }
         keepers[group.id] = item
         selected.removeValue(forKey: item.id)
     }
 
     mutating func select(_ item: InventoryItem, in group: DuplicateGroup, enabled: Bool) {
-        guard item.id != keeper(in: group).id, group.files.contains(item) else { return }
+        guard isVisible(group), item.id != keeper(in: group).id, group.files.contains(item) else { return }
         selected[item.id] = enabled ? Choice(item: item, bytes: group.bytesPerCopy) : nil
     }
 
@@ -102,6 +123,7 @@ struct DuplicateSelection {
     }
 
     mutating func selectCopies(in group: DuplicateGroup, enabled: Bool) {
+        guard isVisible(group) else { return }
         let protected = keeper(in: group)
         for item in group.files where item.id != protected.id {
             selected[item.id] = enabled ? Choice(item: item, bytes: group.bytesPerCopy) : nil
@@ -109,6 +131,7 @@ struct DuplicateSelection {
     }
 
     mutating func selectCopies(in report: DuplicateReport) {
+        guard isCurrent(report) else { return }
         selected.removeAll()
         for group in report.groups { selectCopies(in: group, enabled: true) }
     }
@@ -116,6 +139,7 @@ struct DuplicateSelection {
     mutating func clear() { selected.removeAll() }
 
     func review(in report: DuplicateReport, root: URL? = nil) -> DuplicateCleanup? {
+        guard isCurrent(report) else { return nil }
         if let root {
             guard report.folders.items.count == 1,
                   report.folders.items.first?.url.path == InventoryItem.physicalSystemPath(root).path else { return nil }

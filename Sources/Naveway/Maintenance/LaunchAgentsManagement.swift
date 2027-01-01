@@ -13,6 +13,14 @@ struct UserLaunchAgent: Identifiable, Sendable {
 
     var id: URL { file.url }
 
+    func matchesReview(_ reviewed: Self) -> Bool {
+        // The status read can outlive the inventory scan. Recheck the on-disk
+        // write generation even when the label, file size and mtime still match.
+        file.url == reviewed.file.url && label == reviewed.label &&
+            file.matchesVersion(of: reviewed.file) && file.writeVersion == reviewed.file.writeVersion &&
+            (try? reviewed.file.verifyWriteVersion()) != nil
+    }
+
     init(candidate: CleanupCandidate) throws {
         guard candidate.item.bytes <= 1_000_000 else {
             throw CocoaError(.propertyListReadCorrupt)
@@ -132,7 +140,7 @@ enum LaunchAgentControl {
 
         let report = LaunchAgentReport.scan(locations, run: run)
         guard let current = report.entries.first(where: { $0.id == agent.id && $0.location == .user })?.agent,
-              current.file.matchesVersion(of: agent.file), current.label == agent.label, !report.sharedLabel(current),
+              current.matchesReview(agent), !report.sharedLabel(current),
               let actual = report.enabled(current) else {
             return ChangeResult(report: report, error: Failure.unverified.rawValue)
         }

@@ -12,11 +12,12 @@ struct TranslationControlRow<Controls: View>: View {
 }
 
 struct TranslationResultText: View {
-    let text: String
+    @VerbatimTranslationText var text: String
     let format: TranslationContentFormat
     var dictionary: TranslationDictionary? = nil
     var reasoning: String? = nil
     var reasoningServiceID: String? = nil
+    var reasoningServiceName: Text? = nil
     var markdownSource: BobMarkdownSource? = nil
     var textPointSize: CGFloat? = nil
     var previewText: String? = nil
@@ -31,6 +32,11 @@ struct TranslationResultText: View {
     @ViewState private var readingDictionary = false
 
     private var canRender: Bool { rendersMarkdown && format == .markdown && !text.isEmpty }
+
+    var reasoningAccessibilityLabel: Text {
+        guard let reasoningServiceName else { return Text("Model Reasoning") }
+        return Text("Model Reasoning for \(reasoningServiceName)")
+    }
 
     private var reasoningExpansion: Binding<Bool> {
         guard let reasoningServiceID else { return $localReasoningExpansion }
@@ -47,10 +53,12 @@ struct TranslationResultText: View {
         let dictionaryOnly = dictionary?.plainText == text
         VStack(alignment: .leading, spacing: 6) {
             if let reasoning {
-                DisclosureGroup("Model Reasoning", isExpanded: reasoningExpansion) {
+                DisclosureGroup(isExpanded: reasoningExpansion) {
                     Text(verbatim: reasoning)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.vertical, 4)
+                } label: {
+                    Text("Model Reasoning").accessibilityLabel(reasoningAccessibilityLabel)
                 }
             }
             if canRender {
@@ -211,7 +219,7 @@ enum TranslationMarkdownPreview {
 
     struct CodeBlock: Equatable {
         let language: String
-        let text: String
+        @VerbatimTranslationText var text: String
         let complete: Bool
         var canCopy: Bool { complete && !text.isEmpty }
 
@@ -241,18 +249,19 @@ enum TranslationMarkdownPreview {
             let row = rows[index]
             index += 1
             let trimmed = row.trimmingCharacters(in: .whitespaces)
-            if let marker = trimmed.first, marker == "`" || marker == "~" {
-                let fence = trimmed.prefix(while: { $0 == marker })
-                let info = trimmed.dropFirst(fence.count)
+            if let opening = fenceStart(row), let marker = opening.text.first, marker == "`" || marker == "~" {
+                let fence = opening.text.prefix(while: { $0 == marker })
+                let info = opening.text.dropFirst(fence.count)
                 if fence.count >= 3, marker != "`" || !info.contains("`") {
                     let language = info.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
                     let start = index
                     while index < rows.count {
-                        let candidate = rows[index].trimmingCharacters(in: .whitespaces)
-                        if candidate.hasPrefix(fence), candidate.allSatisfy({ $0 == marker }) { break }
+                        if let candidate = fenceStart(rows[index])?.text,
+                           candidate.hasPrefix(fence),
+                           candidate.drop(while: { $0 == marker }).allSatisfy({ $0 == " " || $0 == "\t" }) { break }
                         index += 1
                     }
-                    let code = rows[start..<index].joined(separator: "\n")
+                    let code = rows[start..<index].map { codeLine($0, indent: opening.indent) }.joined(separator: "\n")
                     let complete = index < rows.count
                     lines.append(.code(CodeBlock(language: language, text: code, complete: complete)))
                     if complete { index += 1 }
@@ -297,6 +306,25 @@ enum TranslationMarkdownPreview {
             }
         }
         return lines
+    }
+
+    // Match the document renderer. Four leading columns make a fence part
+    // of the code itself, even if the current stream ends on that line.
+    private static func fenceStart(_ row: String) -> (text: Substring, indent: Int)? {
+        let indent = row.prefix(4).prefix(while: { $0 == " " }).count
+        guard indent < 4 else { return nil }
+        return (row.dropFirst(indent), indent)
+    }
+
+    private static func codeLine(_ row: String, indent: Int) -> String {
+        guard indent > 0 else { return row }
+        let spaces = row.prefix(indent).prefix(while: { $0 == " " }).count
+        let rest = row.dropFirst(spaces)
+        // When a tab straddles the opening indent, preserve its remaining columns.
+        if spaces < indent, rest.first == "\t" {
+            return String(repeating: " ", count: 4 - indent) + rest.dropFirst()
+        }
+        return String(rest)
     }
 
     private static func table(header: String, remaining: [String], index: inout Int) -> PipeTable? {

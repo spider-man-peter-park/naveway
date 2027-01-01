@@ -44,10 +44,7 @@ extension BobWorkflowServices {
         guard service.package.imageTranslationTargets?.contains(target) == true else {
             throw BobPluginFailure("Choose a target language supported by the image translation service.")
         }
-        var job = try await store.runnable(id: service.id, kind: .imageTranslate, version: service.package.info.version)
-        guard job.service.installationID == service.installationID else {
-            throw BobPluginFailure("The selected plugin changed. Reload the available services.")
-        }
+        var job = try await store.runnable(id: service.id, kind: .imageTranslate, expected: service.installation)
         job.image = try BobOCRImageInput.imageTranslationData(image)
         job.to = target
         return job

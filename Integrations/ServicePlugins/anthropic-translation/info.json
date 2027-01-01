@@ -1,6 +1,6 @@
 {
   "identifier": "io.github.naveway.anthropic.translation",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "name": "Anthropic Claude",
   "category": "translate",
   "author": "Naveway contributors",

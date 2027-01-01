@@ -76,27 +76,34 @@ async function complete(request, reviewFrame, showReasoning) {
 }
 
 async function stream(request, query, format, cumulative, reviewFrame, showReasoning) {
+  const invalid = "The provider returned an invalid translation stream.";
+  const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
   let text = "";
   let reasoning = "";
   let containsReasoning = false;
   let stopped = false;
   let ended = false;
   const consume = service.sseMessages(message => {
-    if (ended || !message.trim()) return;
+    if (!message.trim()) return;
     if (message.trim() === "[DONE]") {
       ended = true;
       return;
     }
+    if (ended) throw Error(invalid);
     let frame;
     try { frame = JSON.parse(message); }
-    catch { throw Error("The provider returned an invalid translation stream."); }
-    if (!frame || typeof frame !== "object" || Array.isArray(frame)) {
-      throw Error("The provider returned an invalid translation stream.");
-    }
+    catch { throw Error(invalid); }
+    if (!object(frame)) throw Error(invalid);
     const choice = firstChoice(frame);
     const delta = choice?.delta;
-    const additionalReasoning = reviewFrame?.(frame);
     checkCompletion(frame?.error, choice, delta);
+    // Empty usage frames and role-only deltas are valid. A broken choice or a
+    // content-bearing frame after stop must never turn a preview into a result.
+    if (frame.choices != null && (!Array.isArray(frame.choices) || !frame.choices.every(object))) throw Error(invalid);
+    if ((delta != null && !object(delta)) || (delta?.content != null && typeof delta.content !== "string") ||
+        choice?.message != null || choice?.text != null ||
+        (stopped && (delta?.content || hasReasoning(delta)))) throw Error(invalid);
+    const additionalReasoning = reviewFrame?.(frame);
     containsReasoning ||= hasReasoning(delta) || additionalReasoning === true;
     if (!stopped) {
       const visibleText = typeof delta?.content === "string" ? delta.content : "";

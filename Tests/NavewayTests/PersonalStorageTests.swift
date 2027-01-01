@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import Naveway
 
@@ -79,6 +80,30 @@ struct PersonalStorageTests {
         #expect(files.fileExists(atPath: home.appendingPathComponent("old/" + original.lastPathComponent).path))
     }
 
+    @MainActor @Test func replacingTheReviewedParentBlocksDownloadsAndBackupsEvenWhenChildrenReturn() async throws {
+        let home = fixtureHome()
+        defer { try? files.removeItem(at: home) }
+        let pdf = try make("Downloads/A.pdf", in: home)
+        let backup = try makeBackup(in: home, name: currentID, target: currentID, encrypted: false)
+        for (scope, item) in [(PersonalStorage.downloads, pdf), (.deviceBackups, backup)] {
+            let root = scope.folder(in: home)
+            let old = home.appendingPathComponent(UUID().uuidString)
+            let report = try scope.scan(home: home)
+            let entries = try #require(report.groups[scope.group])
+            try #require(entries.map(\.id) == [item])
+            try files.moveItem(at: root, to: old)
+            try files.createDirectory(at: root, withIntermediateDirectories: false)
+            try files.moveItem(at: old.appendingPathComponent(item.lastPathComponent), to: item)
+            let result = await UnifiedCleanup.move(entries, running: { [] }, trash: { _ in
+                Issue.record("A different parent requires a fresh review.")
+            })
+            #expect(result.moved == 0 && result.failures.map(\.id) == [item])
+            let fresh = try #require(scope.scan(home: home).groups[scope.group])
+            let retry = await UnifiedCleanup.move(fresh, running: { [] }, trash: { _ in })
+            #expect(retry.moved == 1 && retry.failures.isEmpty)
+        }
+    }
+
     @Test func downloadReviewMeasuresBothFilesAndFoldersWithoutFollowingLinksOrPartialDownloads() throws {
         let home = fixtureHome()
         defer { try? files.removeItem(at: home) }
@@ -148,6 +173,27 @@ struct PersonalStorageTests {
         let entries = try #require(report.groups[.downloads])
         #expect(Set(entries.map(\.id.lastPathComponent)) == ["Extra.PART.txt", "Complete"])
         #expect(Set(report.finderItems.map(\.id.lastPathComponent)) == Set(markers + destinations + ["Folder", "Folder.ArIa2"]))
+    }
+
+    @Test func progressChecksRefreshWhenMixedCaseMarkersChangeDuringOnePass() throws {
+        // Allow this test to exercise a case-sensitive volume even if the user's default temp folder isn't on one.
+        let temp = ProcessInfo.processInfo.environment["TMPDIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+        let home = (temp ?? files.temporaryDirectory).resolvingSymlinksInPath()
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? files.removeItem(at: home) }
+        let first = try make("Downloads/one.zip", in: home)
+        let second = try make("Downloads/two.zip", in: home)
+        let progress = DownloadedItem.ProgressFiles()
+        for (scope, suffix) in [(DownloadedItem.ProgressFiles.Scope.downloads, "CrDownload"), (.homebrew, "LoCk")] {
+            try progress.check(first, scope: scope)
+            let marker = try make("Downloads/two.zip." + suffix, in: home)
+            #expect(throws: CocoaError.self) { try progress.check(second, scope: scope) }
+            let fresh = DownloadedItem.ProgressFiles()
+            #expect(throws: CocoaError.self) { try fresh.check(second, scope: scope) }
+            try files.removeItem(at: marker)
+            try fresh.check(second, scope: scope)
+            try progress.check(second, scope: scope)
+        }
     }
 
     @MainActor
@@ -393,6 +439,125 @@ struct PersonalStorageTests {
         #expect(try UnifiedCleanup.scan(home: home).groups[.deviceBackups] == nil)
     }
 
+    @Test(arguments: ["Info.plist", "Status.plist", "Manifest.plist", "Manifest.db"])
+    func backupReviewRejectsMetadataRewrittenBeforeTheDirectorySnapshot(_ name: String) throws {
+        let home = fixtureHome()
+        defer { try? files.removeItem(at: home) }
+        let backup = try makeBackup(in: home, name: currentID, target: currentID, encrypted: false)
+        let root = backup.deletingLastPathComponent()
+        let file = backup.appendingPathComponent(name)
+        try files.setAttributes([.modificationDate: backupDate], ofItemAtPath: file.path)
+        let original = try #require(InventoryItem(url: file))
+        var changed = false
+        #expect(throws: CocoaError.self) {
+            try LocalDeviceBackup.scan(backup, in: root) { folder, parent in
+                if name == "Manifest.db" {
+                    var db: OpaquePointer?
+                    try #require(sqlite3_open(file.path, &db) == SQLITE_OK)
+                    defer { sqlite3_close(db) }
+                    try #require(sqlite3_exec(db, "PRAGMA user_version=42", nil, nil, nil) == SQLITE_OK)
+                } else {
+                    let input = try Data(contentsOf: file)
+                    let plist = try PropertyListSerialization.propertyList(from: input, format: nil)
+                    var fields = try #require(plist as? [String: Any])
+                    switch name {
+                    case "Info.plist": fields["Device Name"] = "Updated iPhone"
+                    case "Status.plist": fields["Date"] = backupDate.addingTimeInterval(3600)
+                    default: fields["IsEncrypted"] = true
+                    }
+                    let bytes = try PropertyListSerialization.data(fromPropertyList: fields, format: .binary, options: 0)
+                    try #require(input.count == bytes.count && input != bytes)
+                    let handle = try FileHandle(forWritingTo: file)
+                    try handle.write(contentsOf: bytes)
+                    try handle.close()
+                }
+                try files.setAttributes([.modificationDate: backupDate], ofItemAtPath: file.path)
+                let current = try #require(InventoryItem(url: file))
+                try #require(original.matchesVersion(of: current) && current.writeVersion != original.writeVersion)
+                changed = true
+                return try ReviewedDirectory.scan(folder, in: parent, allowsLinks: false)
+            }
+        }
+        #expect(changed)
+        let fresh = try #require(try LocalDeviceBackup.scan(backup, in: root))
+        if name == "Info.plist" { #expect(fresh.deviceName == "Updated iPhone") }
+        if name == "Status.plist" { #expect(fresh.date == backupDate.addingTimeInterval(3600)) }
+        if name == "Manifest.plist" { #expect(fresh.encrypted) }
+        try fresh.verifyReady(running: [])
+    }
+
+    @Test func unsupportedBackupDatabaseVersionsStayOutOfTheCleanupBatch() throws {
+        let home = fixtureHome()
+        defer { try? files.removeItem(at: home) }
+        let backup = try makeBackup(in: home, name: currentID, target: currentID, encrypted: false)
+        let index = backup.appendingPathComponent("Manifest.db")
+        var data = try Data(contentsOf: index)
+        data[19] = 3
+        try data.write(to: index)
+        let result = try PersonalStorage.deviceBackups.scan(home: home)
+        #expect(result.groups[.deviceBackups] == nil)
+        #expect(result.finderItems.map(\.item.url) == [backup])
+        #expect(try Data(contentsOf: index) == data)
+    }
+
+    @Test func onlyRealArchiveDatesAndFiniteBackupTimestampsAreEligibleForCleanup() throws {
+        let home = fixtureHome()
+        defer { try? files.removeItem(at: home) }
+        let valid = try makeBackup(in: home, name: currentID + "-20240229-235959", target: currentID, encrypted: false)
+        for suffix in ["20260229-180000", "20261131-120000", "20261201-246100", "20261201-000060"] {
+            _ = try makeBackup(in: home, name: currentID + "-" + suffix, target: currentID, encrypted: false)
+        }
+        let invalid = try makeBackup(in: home, name: currentID, target: currentID, encrypted: false)
+        let status: [String: Any] = ["SnapshotState": "finished", "Date": Date(timeIntervalSinceReferenceDate: .infinity)]
+        try PropertyListSerialization.data(fromPropertyList: status, format: .binary, options: 0)
+            .write(to: invalid.appendingPathComponent("Status.plist"))
+        let report = try PersonalStorage.deviceBackups.scan(home: home)
+        #expect(report.groups[.deviceBackups]?.map(\.id) == [valid])
+        #expect(report.finderItems.count == 5)
+    }
+
+    @Test func ambiguousBackupIndexesAndMalformedMetadataAreFinderOnly() throws {
+        let home = fixtureHome()
+        defer { try? files.removeItem(at: home) }
+        let modern = try makeBackup(in: home, name: currentID, target: currentID, encrypted: false)
+        let legacy = try makeBackup(in: home, name: legacyID, target: legacyID, encrypted: false, legacy: true)
+        let extraIndex = modern.appendingPathComponent("Manifest.mbdb")
+        try files.copyItem(at: legacy.appendingPathComponent("Manifest.mbdb"), to: extraIndex)
+        let held = try FileHandle(forReadingFrom: extraIndex)
+        defer { try? held.close() }
+        try Data([1]).write(to: legacy.appendingPathComponent("Manifest.db-wal"))
+        let damaged = try makeBackup(in: home, name: legacyID + "-20261001-000000", target: legacyID,
+                                     encrypted: false, legacy: true)
+        try Data("mbdb\0\0".utf8).write(to: damaged.appendingPathComponent("Manifest.mbdb"))
+        let wrongType = try makeBackup(in: home, name: currentID + "-20261001-000000", target: currentID, encrypted: true)
+        try PropertyListSerialization.data(fromPropertyList: ["IsEncrypted": 1], format: .binary, options: 0)
+            .write(to: wrongType.appendingPathComponent("Manifest.plist"))
+        let report = try PersonalStorage.deviceBackups.scan(home: home)
+        #expect(report.groups.isEmpty)
+        #expect(Set(report.finderItems.map(\.id)) == [modern, legacy, damaged, wrongType])
+    }
+
+    @Test(arguments: [512, 4096, 65_536])
+    func incompleteSQLiteBackupIndexesStayOutOfCleanup(pageSize: Int) throws {
+        let home = fixtureHome()
+        defer { try? files.removeItem(at: home) }
+        let folder = try makeBackup(in: home, name: currentID, target: currentID, encrypted: false, pageSize: pageSize)
+        let index = folder.appendingPathComponent("Manifest.db")
+        let contents = try Data(contentsOf: index)
+        try #require(contents.count >= 2 * pageSize)
+        #expect(try PersonalStorage.deviceBackups.scan(home: home).groups[.deviceBackups]?.count == 1)
+
+        // A recognizable prefix can survive a cancelled copy, even after losing whole pages.
+        for length in [16, 100, pageSize - 1, pageSize, contents.count - 1] {
+            try contents.prefix(length).write(to: index)
+            let report = try PersonalStorage.deviceBackups.scan(home: home)
+            #expect(report.groups.isEmpty && report.finderItems.map(\.id) == [folder], "remaining bytes \(length)")
+        }
+        try contents.write(to: index)
+        #expect(try PersonalStorage.deviceBackups.scan(home: home).groups[.deviceBackups]?.count == 1)
+        #expect(try Data(contentsOf: index) == contents)
+    }
+
     @MainActor
     @Test func finderReviewUsesTheScannedItemsAndRejectsReplacements() throws {
         let home = fixtureHome()
@@ -442,6 +607,7 @@ struct PersonalStorageTests {
         let report = try PersonalStorage.deviceBackups.scan(home: home)
         let selected = try #require(report.groups[.deviceBackups]?.first { $0.id.path == first.path })
         let index = first.appendingPathComponent("Manifest.db")
+        let original = try Data(contentsOf: index)
         let staged = home.appendingPathComponent("fixture-trash", isDirectory: true)
 
         let handle = try FileHandle(forReadingFrom: index)
@@ -458,7 +624,7 @@ struct PersonalStorageTests {
         #expect(moving.moved == 1 && moving.failures.isEmpty)
         #expect(!files.fileExists(atPath: first.path) && files.fileExists(atPath: other.path))
         try files.moveItem(at: staged, to: first)
-        #expect(try Data(contentsOf: index) == Data("SQLite format 3\0".utf8))
+        #expect(try Data(contentsOf: index) == original)
     }
 
     @MainActor
@@ -489,7 +655,7 @@ struct PersonalStorageTests {
     }
 
     private func makeBackup(in home: URL, name: String, target: String, encrypted: Bool,
-                            legacy: Bool = false, status: String = "finished") throws -> URL {
+                            legacy: Bool = false, status: String = "finished", pageSize: Int = 4096) throws -> URL {
         let relative = "Library/Application Support/MobileSync/Backup/" + name
         let metadata: [(String, [String: Any])] = [
             ("Info.plist", ["Target Identifier": target, "Device Name": "Fixture iPhone", "Product Version": "18.5"]),
@@ -500,11 +666,19 @@ struct PersonalStorageTests {
             let data = try PropertyListSerialization.data(fromPropertyList: fields, format: .binary, options: 0)
             _ = try make(relative + "/" + name, in: home, data: data)
         }
-        let data: Data
-        if legacy { data = Data([0x6d, 0x62, 0x64, 0x62, 5, 0]) }
-        else if encrypted { data = Data(repeating: 0xab, count: 48) }
-        else { data = Data("SQLite format 3\0".utf8) }
-        _ = try make(relative + (legacy ? "/Manifest.mbdb" : "/Manifest.db"), in: home, data: data)
+        if legacy {
+            _ = try make(relative + "/Manifest.mbdb", in: home, data: Data("mbdb\u{5}\0".utf8))
+        } else if encrypted {
+            _ = try make(relative + "/Manifest.db", in: home, data: Data(repeating: 0xab, count: 48))
+        } else {
+            let index = home.appendingPathComponent(relative + "/Manifest.db")
+            var db: OpaquePointer?
+            let opened = sqlite3_open(index.path, &db)
+            defer { sqlite3_close(db) }
+            try #require(opened == SQLITE_OK)
+            let schema = "PRAGMA page_size=\(pageSize); CREATE TABLE Files (fileID TEXT PRIMARY KEY);"
+            try #require(sqlite3_exec(db, schema, nil, nil, nil) == SQLITE_OK)
+        }
         _ = try make(relative + "/ab/abcdef0123456789abcdef0123456789abcdef01", in: home)
         return home.appendingPathComponent(relative, isDirectory: true)
     }

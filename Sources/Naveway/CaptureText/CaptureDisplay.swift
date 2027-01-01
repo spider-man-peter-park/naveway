@@ -140,6 +140,15 @@ struct PinnedDisplayCapture {
         self.display = display
     }
 
+    // ScreenCaptureKit can finish a pending read after the picker or scroll
+    // session has been cancelled. Check both sides of the system call.
+    static func captureImage(contentFilter: SCContentFilter, configuration: SCStreamConfiguration) async throws -> CGImage {
+        try Task.checkCancellation()
+        let image = try await SCScreenshotManager.captureImage(contentFilter: contentFilter, configuration: configuration)
+        try Task.checkCancellation()
+        return image
+    }
+
     func image(in rect: CGRect, preview: Bool = false, includesCursor: Bool = false) async throws -> CGImage {
         _ = try display.requireConnected(in: CaptureDisplay.connected())
         let rect = try display.validated(rect)
@@ -151,7 +160,7 @@ struct PinnedDisplayCapture {
         config.width = max(1, Int((rect.width * ratio).rounded()))
         config.height = max(1, Int((rect.height * ratio).rounded()))
         config.showsCursor = includesCursor && !preview
-        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        let image = try await Self.captureImage(contentFilter: filter, configuration: config)
         _ = try display.requireConnected(in: CaptureDisplay.connected())
         return image
     }
@@ -251,7 +260,7 @@ struct PinnedDisplayCapture {
         config.showsCursor = includesCursor
         config.ignoreShadowsSingleWindow = true
         config.shouldBeOpaque = false
-        let image = try await SCScreenshotManager.captureImage(contentFilter: windowFilter, configuration: config)
+        let image = try await Self.captureImage(contentFilter: windowFilter, configuration: config)
         _ = try display.requireConnected(in: CaptureDisplay.connected())
         try validate()
         return (image, scale)

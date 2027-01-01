@@ -173,7 +173,11 @@ struct PinCanvas: NSViewRepresentable {
         }
         private func local(_ event: NSEvent) -> CGPoint { convert(event.locationInWindow, from: nil) }
         private func selection(_ a: CGPoint, _ b: CGPoint) -> CGRect {
-            CGRect(x: min(a.x,b.x), y: min(a.y,b.y), width: abs(a.x-b.x), height: abs(a.y-b.y))
+            // Mouse-up can arrive outside the window. At high zoom the image
+            // continues past the canvas, but the OCR selection must stop here.
+            let drag = CGRect(x: min(a.x,b.x), y: min(a.y,b.y), width: abs(a.x-b.x), height: abs(a.y-b.y))
+            let visible = drag.intersection(bounds)
+            return visible.isNull ? .zero : visible
         }
         override func mouseDown(with event: NSEvent) {
             window?.makeFirstResponder(self)

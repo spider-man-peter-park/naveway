@@ -634,12 +634,16 @@ final class CodexMetricsModel {
 
     private static func cacheableQuota(_ snapshot: QuotaSnapshot, includeCredits: Bool) -> QuotaSnapshot {
         let credits = includeCredits ? snapshot.resetCredits.map { summary in
-            ResetCreditSummary(availableCount: summary.availableCount,
-                               credits: summary.credits?.enumerated().map { index, credit in
-                // The card's server identifier and description are unnecessary for the saved display.
-                ResetCredit(id: String(index), resetType: credit.resetType, status: credit.status,
-                            grantedAt: credit.grantedAt, expiresAt: credit.expiresAt, title: credit.title)
-            })
+            // Keep duplicate rows recognizable after reopening, without saving
+            // server identifiers, descriptions or a link between snapshots.
+            var aliases: [String: Int] = [:]
+            let cards = summary.credits?.map { credit in
+                let alias = aliases[credit.id] ?? aliases.count
+                aliases[credit.id] = alias
+                return ResetCredit(id: String(alias), resetType: credit.resetType, status: credit.status,
+                                   grantedAt: credit.grantedAt, expiresAt: credit.expiresAt, title: credit.title)
+            }
+            return ResetCreditSummary(availableCount: summary.availableCount, credits: cards)
         } : nil
         return QuotaSnapshot(fiveHour: snapshot.fiveHour, weekly: snapshot.weekly,
                              updatedAt: snapshot.updatedAt, source: snapshot.source,

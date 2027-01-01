@@ -77,8 +77,11 @@ private struct CaptureDragSource: NSViewRepresentable {
             guard hypot(point.x - press.point.x, point.y - press.point.y) >= 4 else { return }
             self.press = nil
             let result = press.content
-            let provider = CapturePNGDragProvider(png: result.png, filenameTemplate: result.filenameTemplate,
-                                                  onFileWritten: result.onFileWritten, onFailure: result.onFailure)
+            guard let provider = CapturePNGDragProvider(png: result.png, filenameTemplate: result.filenameTemplate,
+                                                        onFileWritten: result.onFileWritten, onFailure: result.onFailure) else {
+                result.onFailure("Could not save the dragged screenshot.")
+                return
+            }
             let item = NSDraggingItem(pasteboardWriter: provider)
             let size = result.image.size
             let scale = min(1, 144 / max(1, size.width), 104 / max(1, size.height))
@@ -98,8 +101,9 @@ private struct CaptureDragSource: NSViewRepresentable {
 final class CapturePNGDragProvider: NSFilePromiseProvider {
     private let promise: FilePromise
 
-    init(png: Data, filenameTemplate: String, onFileWritten: @escaping @MainActor (Data) -> Void,
-         onFailure: @escaping @MainActor (String) -> Void) {
+    init?(png: Data, filenameTemplate: String, onFileWritten: @escaping @MainActor (Data) -> Void,
+          onFailure: @escaping @MainActor (String) -> Void) {
+        guard CaptureExport.hasValidPNGChunks(png) else { return nil }
         let name = CaptureFilenameTemplate.filename(filenameTemplate, format: .png) ?? "Naveway Screenshot.png"
         promise = FilePromise(png: png, name: name, onFileWritten: onFileWritten, onFailure: onFailure)
         super.init()
