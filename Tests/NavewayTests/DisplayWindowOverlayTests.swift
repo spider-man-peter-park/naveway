@@ -650,7 +650,7 @@ struct DisplayWindowOverlayTests {
         for point in [CGPoint(x: 103, y: 107), CGPoint(x: 351, y: 107), end] {
             picker.mouseMoved(with: try mouse(.mouseMoved, at: point, in: picker, flags: .option))
         }
-        try await Task.sleep(for: .milliseconds(140))
+        try await waitForHighlight { changes.last.flatMap { $0 } == last }
         #expect(changes.last.flatMap { $0 } == last)
         picker.mouseDown(with: try mouse(.leftMouseDown, at: end, in: picker, flags: .option))
         picker.mouseUp(with: try mouse(.leftMouseUp, at: end, in: picker, flags: .option))
@@ -676,8 +676,15 @@ struct DisplayWindowOverlayTests {
         picker.mouseMoved(with: try mouse(.mouseMoved, at: CGPoint(x: 103, y: 107), in: picker))
         windows.insert(cover, at: 0)
         picker.mouseMoved(with: try mouse(.mouseMoved, at: CGPoint(x: 109, y: 107), in: picker))
-        try await Task.sleep(for: .milliseconds(140))
+        try await waitForHighlight { changes.count >= 2 }
         #expect(changes == [target, nil])
+    }
+
+    @MainActor private func waitForHighlight(_ ready: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !ready(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
     }
 
     @MainActor @Test func leavingThePickerOrHandingOffToAnotherDisplayCancelsPendingHover() async throws {

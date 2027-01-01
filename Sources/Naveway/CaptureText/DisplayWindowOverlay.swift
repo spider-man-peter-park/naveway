@@ -467,7 +467,7 @@ final class WindowPickerView: NSView {
     private var windowOnAnotherDisplay: CaptureWindowCandidate?
     private(set) var group: WindowPickerGroup
     private var groupChanged = false
-    private var lastLookup = -Double.infinity
+    private var nextLookup: ContinuousClock.Instant?
     private var pendingLookup: Task<Void, Never>?
     private var pendingPoint: CGPoint?
     var onHighlightedWindow: ((CaptureWindowCandidate?) -> Void)?
@@ -584,9 +584,9 @@ final class WindowPickerView: NSView {
     private func refresh(at point: CGPoint) {
         inspector?.move(to: convert(point, from: nil))
         guard region == nil else { return }
-        let remaining = 0.05 - (ProcessInfo.processInfo.systemUptime - lastLookup)
         let global = scope.globalPoint(from: convert(point, from: nil))
-        if remaining <= 0 || highlighted?.window.frame.contains(global) == false {
+        guard let deadline = nextLookup, ContinuousClock.now < deadline,
+              highlighted?.window.frame.contains(global) != false else {
             show(hit(at: point))
             return
         }
@@ -595,7 +595,10 @@ final class WindowPickerView: NSView {
         pendingPoint = point
         guard pendingLookup == nil else { return }
         pendingLookup = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(remaining))
+            // A busy main actor may not start this task until the next sample is already due.
+            if ContinuousClock.now < deadline {
+                try? await Task.sleep(until: deadline, clock: .continuous)
+            }
             guard !Task.isCancelled, let self, let point = self.pendingPoint else { return }
             self.show(self.hit(at: point))
         }
@@ -614,7 +617,7 @@ final class WindowPickerView: NSView {
 
     private func show(_ selection: WindowPickerSelection?) {
         cancelPendingLookup()
-        lastLookup = ProcessInfo.processInfo.systemUptime
+        nextLookup = .now + .milliseconds(50)
         let changed = highlighted?.window != selection?.window
         highlighted = selection
         if selection != nil { windowOnAnotherDisplay = nil }
@@ -638,13 +641,13 @@ final class WindowPickerView: NSView {
     }
     override func mouseEntered(with event: NSEvent) {
         if mode.tracksAcrossDisplays, let window, !window.isKeyWindow { window.makeKey() }
-        lastLookup = -Double.infinity
+        nextLookup = nil
         updateModifiers(event.modifierFlags)
         refresh(at: event.locationInWindow)
     }
     override func mouseExited(with event: NSEvent) {
         show(nil)
-        lastLookup = -Double.infinity
+        nextLookup = nil
         inspector?.leave()
     }
 
